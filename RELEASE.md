@@ -1,0 +1,137 @@
+# Linux releases
+
+Cheat Star 0.1.38 is a preview for x86_64 Linux. The build targets a Debian 12 glibc 2.36 baseline. A graphical session needs Wayland or X11, OpenGL, libgcc_s and a file chooser portal. Desktop drivers come from the host. A successful command-line check alone does not establish graphical compatibility on another distribution.
+
+## Using the AppImage
+
+Run these commands from the directory containing both artifacts and SHA256SUMS. The checksums detect damaged downloads. They are unsigned.
+
+```sh
+sha256sum -c SHA256SUMS
+chmod +x Cheat_Star-0.1.38-x86_64.AppImage
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run
+```
+
+With a working FUSE mount you can omit `--appimage-extract-and-run`. Without FUSE the runtime extracts to a temporary directory that must allow execution. Pass a table path to open it. Use `--` before a filename beginning with a dash.
+
+```sh
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --install-desktop
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --uninstall-desktop
+```
+
+The first command adds or updates an independent copy in `$XDG_DATA_HOME/cheat-star` and a launcher in `$XDG_DATA_HOME/applications`. The default base is `~/.local/share`. The second removes the managed files. Neither command changes file associations, preferences or tables. Run as your desktop user. The installer refuses unmanaged destinations and paths containing control characters, double quotes, backslashes, dollar signs, backticks or percent signs.
+
+## Checking projects on the desktop
+
+Press **Ctrl+P** to create a game project. Link the bundled `examples/tour.CT` using **Browse…**. Open it, change the snapshot limit and quit. Relaunch without a file argument. Check that the start screen previews the project. Open the linked demo and verify the restored limit. Relaunch with the demo as a command-line argument and verify that it opens directly outside the project. Relaunch without arguments and open the project again. Clear the recent list and check that the link still opens the demo. Delete the test project and verify that the demo file is unchanged. For an isolated test, set `XDG_CONFIG_HOME` to the same temporary directory for both launches.
+
+## Checking the table library
+
+With a temporary configuration directory, copy `examples/tour.CT` twice under different names in a test folder. Press **Ctrl+B**, import the folder and wait for both files to appear. **Duplicates** should list both paths. Search for `energy` and check for row #11 and five total entries in the preview. Mark a favorite, restart and verify that the favorite returns. Remove its import and confirm that both files still match the original.
+
+## Comparing versions
+
+In **Library**, select the demo, click **Compare…** and choose a saved copy. An identical copy should show five unchanged entries. Change one description in the copy and save under another name. Compare again and verify the before and after values. **Swap** reverses the two sides. The command below produces the same data in JSON without starting the desktop app.
+
+```sh
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --compare-tables before.CT after.CT
+```
+
+A completed comparison exits with code 0 even if the files differ. A file or output error returns 1 and invalid arguments return 2. Reports can include addresses and excerpts of scripts. Review them before sharing.
+
+## Checking a table without a desktop
+
+```sh
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --check-table examples/tour.CT
+```
+
+Use `--check-aa TABLE.CT` for Auto Assembler declarations, data offsets, symbol dependencies and cleanup. Add `--memory IMAGE.json` to validate `assert` patterns and `readmem` spans against an immutable snapshot. The checker never runs scripts. The fictional tour contains no AA scripts. Package tests use separate tables to verify scoped aliases, alignment, mixed scripts, allocation overflow and snapshot checks. A mismatch, missing span or unresolved check with an explicit image returns 1 after writing the JSON report. Unsupported lines alone allow status 0. Review `coverage` by phase and `lifecycle_warnings` for possible cleanup issues. The package checks exercise cleanup lists, duplicate symbol releases and negative relative offsets. Lifecycle warnings alone allow status 0.
+
+The release checks exercise numeric base expressions, lookup failure modes and name resolution. Module and region queries use only the supplied JSON image. The test verifies that modifying a Lua result leaves the underlying metadata unchanged.
+
+The package checks include a synthetic Lua converter, a private memory stream and an authorized dependency with automatic cleanup. Inspect `record_references` in a single-table audit for literal record IDs. The runtime reports actual dependency transitions separately. The source archive includes the fictional demo and a synthetic XML test fixture.
+
+## Checking mixed Lua and AA records
+
+Version 0.1.38 inventories direct Lua calls in each record prepared with read-only local data. Run this command from the source directory.
+
+```sh
+./dist/Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --check-mixed tests/fixtures/local-data.xml --local-data
+```
+
+Expect `prepared_records` to be zero and `local_prepared_records` to be one. The `local_api` inventory should show five available calls, including three local reads. Package checks also exercise a helper assigned in a different record, an unknown name, image reads and simulated writes without executing the fixture. They break a Lua block on line 9 and verify that the local preflight reports the syntax error while the default result still identifies `alloc`.
+
+To test execution, explicitly selected Lua records can read their own local exports. Run `cheat-star --run-lua tests/fixtures/local-data.xml 41 --local-data 41@0` from the extracted sources. The AppImage check verifies output 1 and 2, rejection without the flag and rejection with an image. [Nineteen tests](tests/lua_local_data.rs) cover selection, lifetime, callbacks, read limits and the local API inventory.
+
+The `--check-mixed` report includes a local memory model for data and declaration candidates. The package checks compare a valid eight-byte model with a conflicting initialization. [Ten tests](tests/lua_local_memory.rs) exercise numeric widths, bounds, aliasing, independent activations and release. To verify the exports of eligible records in a local table, run `cargo run --locked --offline --example local_memory -- TABLE.CT`. This example only edits temporary Rust buffers. The summary appears under `mixed_summary.local_models` in the roadmap report. A ready model does not permit execution of an AA directive.
+
+The command also includes an allocation review for every record first rejected at `alloc`. The source archive includes [eight allocation tests](tests/lua_allocations.rs). Package checks verify that a synthetic record with eight bytes of data has a matching release and a second blocker at `label`. The strict runtime still rejects the original declaration. See `mixed_summary.allocations` in the roadmap report for aggregate counts. From the source directory, check the synthetic fixture with the local AppImage.
+
+```sh
+./dist/Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --check-mixed tests/fixtures/lifecycle.xml
+```
+
+Expect three prepared records and zero partial records. Package checks also use a synthetic record with two different findings. Static AA analysis reports line 6 and the offline planner rejects line 5. [Fourteen regression tests](tests/lua_mixed.rs) cover duplicate IDs, phase and line attribution, invalid input and the distinction between analysis and execution. `packaging/roadmap.py` includes each table’s `mixed_check` and a combined `mixed_summary`. Counts in this summary refer to records, while `aa_blockers` counts affected hotkey bindings.
+
+## Checking the Lua lifecycle
+
+The 0.1.38 build runs [five integration tests](tests/lua_matrix.rs) before moving the packages into `dist/`. The Rust library, local CLI and AppImage replay the same [synthetic XML table](tests/fixtures/lifecycle.xml) at three virtual deadlines. Each deadline runs twice. The test compares complete JSON reports or full Lua errors, including the traceback. The CLI must exit with status 1 and write no partial JSON on failure.
+
+To repeat this comparison from the source directory with a local AppImage, run the following command. Without the environment variable the test compares just the library and local CLI.
+
+```sh
+CHEAT_STAR_TEST_APPIMAGE="$PWD/dist/Cheat_Star-0.1.38-x86_64.AppImage" \
+  cargo test --locked --offline --test lua_matrix
+```
+
+The default runtime directives remain `define` and `assert`. The [roadmap](ROADMAP.md) tracks offline checks, limitations and planned milestones. The source archive includes `packaging/roadmap.py` for comparing reports across builds.
+
+XML actions require `--allow-hotkey RECORD_ID`. A virtual key can activate a trusted Lua record or change a numeric value in a private image with `--simulate-writes`. The package checks exercise two bindings on the same virtual F5, ordered AA byte assertions, a deliberate mismatch and record cleanup. Keyboard input stays inside the session. Opening the editor leaves all script bindings inactive.
+
+Lua 5.3 is bundled. Virtual keyboard, component and dialog calls appear separately in `--audit-lua` as `virtual_calls`. For trusted scripts, `--run-lua TABLE.CT --responses INPUT.json` replays a bounded list of answers. Package checks exercise cancellation, explicit replies, virtual timers and clipboard isolation without using a desktop. From the extracted source tree, check the demo using the AppImage path on your system.
+
+```sh
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --check-lua examples/tour.CT
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --audit-lua examples/tour.CT
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 250
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 500
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 750
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1000 --simulate-writes
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1250
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1500
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1750
+./Cheat_Star-0.1.38-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1750 --simulate-writes
+```
+
+Expect one table script and no compiler errors. The audit should report 34 direct calls and zero unresolved calls. Pass multiple files to rank unresolved names without running their Lua scripts. Without an image the initializer prints nothing. With the bundled fictional image the JSON output shows Energy 100 and Movement speed 1.5. The latter follows two pointers. Advancing the virtual clock by 250 ms adds one timer callback and an Energy sample of 100. At 500 ms the second callback starts at the second pointer and rebuilds the final offset. Movement speed should read 3FC00000 in hexadecimal and 1.5 as a number. At 750 ms the third callback reads Nova from UTF-16LE data and looks up the label Full for energy 100. At 1,000 ms with simulation enabled, the final callback reads 64 00 00 00 and changes five bits to obtain 676. The report shows one write spanning two bytes. A new run starts at 100. At 1,250 ms a temporary group is duplicated. The callback deletes the original, reads Nova from its copy and deletes the copy. The final count should be five. At 1,500 ms the byte pattern and UTF-16 scans agree on address 00001400 for Nova. Expect five callbacks at 1,500 ms without simulation. At 1,750 ms the demo scans for the Single value 1.5, the Double value 12 and a five-bit field starting at bit 6. The last output ends in 00001 for a read-only run or 01010 with simulated writes. All record and list changes stay in Lua. Use `--run-lua` only with trusted scripts. To permit an additional script dependency append `--allow-record ID` after the selected record’s decimal ID. The package checks exercise a two-record table with a synthetic memory image. They verify denial without the extra ID, then activation, context restoration and automatic cleanup with it. See README for the offline API subset and limits.
+
+The demo is in the source archive. Check **Ctrl+I → Graph** with the demo to follow the Lua references to #11 and #12. The CLI reports indexed Lua calls, skipped arguments, partial indexing, graph targets and ambiguities. Counts are static and apply to one table at a time. The output also counts scripts containing Lua, distinct Auto Assembler names, potential dependent rows, names declared by multiple scripts and partial indexes. This command reports static compatibility counts without reading game memory, running scripts or saving settings. Exit code 0 means the XML loaded, even if some entries are unsupported. Codes 1 and 2 indicate a load error and invalid arguments respectively.
+
+## Building the release
+
+Use a current stable Rust toolchain for x86_64-unknown-linux-gnu, a C compiler and linker, Bash, GNU coreutils, binutils, GNU tar, gzip, xz, curl, Python 3 and desktop-file-utils. Run from the project root.
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo run --locked --example check -- examples/tour.CT
+packaging/build.sh --fetch
+packaging/verify.sh
+```
+
+The first build downloads locked Cargo dependencies and verifies the files listed in `packaging/inputs.txt` under `target/appimage-tools`. Later builds use `packaging/build.sh` offline. The Debian packages supply a temporary linker sysroot and loader for the headless check. They are never installed or shipped. The build rejects glibc symbol versions above 2.36.
+
+The AppImage tool and runtime come from moving upstream continuous releases. The pinned builds correspond to [appimagetool 11d54c9](https://github.com/AppImage/appimagetool/commit/11d54c9acc7f246df1398050a4b880314ac76862) and [type2-runtime fedfad5](https://github.com/AppImage/type2-runtime/commit/fedfad51acc2860b2916a1eef32ba4a500ff31ef). If files change or disappear, recover the matching cached inputs or review new upstream release digests, license notices and Debian package metadata before updating the pins. Keep the checksum checks enabled.
+
+To refresh the application icon after editing the SVG, run `rsvg-convert packaging/cheat-star.svg -o packaging/cheat-star.png`.
+
+## Before publishing
+
+1. Update the version in Cargo.toml, Cargo.lock and the example commands. Refresh the measurements and next milestone in ROADMAP.md. Build from a clean source tree.
+2. Run the tests and packaging commands above. Verification runs without a display or FUSE in a temporary user profile. It checks loading, error handling, launcher installation, updates, removal and checksums.
+3. Launch on representative Wayland and X11 systems. Check the icon, demo, file chooser, saving a copy and reopening it. The optional live tests require a separate suitable session.
+4. Inspect the source archive and the AppImage's `usr/share/doc/cheat-star` directory. Run `--appimage-extract` in an empty directory to inspect the contents. Review LICENSE, the generated THIRD-PARTY.txt inventory, embedded fonts and the runtime's linked library notices and source obligations before redistribution.
+5. The three release files in `dist/` are the AppImage, source tarball and SHA256SUMS. The build neither signs nor uploads them. Keep third-party tables, game data and local settings out of releases.

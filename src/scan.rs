@@ -1,0 +1,541 @@
+//! Read-only value scans of same-user Linux games.
+use anyhow::{Context, Result, ensure};
+use std::{
+    fs::{self, File},
+    io::ErrorKind,
+    ops::Range,
+    os::unix::fs::{FileExt, MetadataExt},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+};
+
+const BLOCK: usize = 256 * 1024;
+const MAX_HITS: usize = 1_000_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Process {
+    pub pid: u32,
+    pub name: String,
+    pub(crate) started: u64,
+    image: (u64, u64),
+}
+
+impl Process {
+    fn identify(pid: u32, uid: u32) -> Result<Self> {
+        let root = format!("/proc/{pid}");
+        ensure!(
+            pid != std::process::id() && fs::metadata(&root)?.uid() == uid,
+            "Select a game owned by the current user"
+        );
+        let exe = fs::metadata(format!("{root}/exe"))?;
+        let stat = fs::read_to_string(format!("{root}/stat"))?;
+        let (prefix, fields) = stat
+            .rsplit_once(')')
+            .context("Invalid process information")?;
+        let name = prefix
+            .split_once('(')
+            .context("No process name")?
+            .1
+            .to_owned();
+        let started = fields
+            .split_whitespace()
+            .nth(19)
+            .context("No process start time")?
+            .parse()?;
+        Ok(Self {
+            pid,
+            name,
+            started,
+            image: (exe.dev(), exe.ino()),
+        })
+    }
+
+    pub fn list() -> Result<Vec<Self>> {
+        let uid = fs::metadata("/proc/self")?.uid();
+        let mut items = Vec::new();
+        for entry in fs::read_dir("/proc")?.flatten() {
+            if let Ok(pid) = entry.file_name().to_string_lossy().parse()
+                && let Ok(process) = Self::identify(pid, uid)
+            {
+                items.push(process);
+            }
+        }
+        items.sort_by_cached_key(|p| (p.name.to_lowercase(), p.pid));
+        Ok(items)
+    }
+
+    fn check(&self) -> Result<()> {
+        let uid = fs::metadata("/proc/self")?.uid();
+        let current = Self::identify(self.pid, uid).context("Game no longer available")?;
+        ensure!(
+            current.started == self.started && current.image == self.image,
+            "Process changed. Select the game again."
+        );
+        Ok(())
+    }
+
+    fn ranges(&self) -> Result<Vec<Range<u64>>> {
+        let maps = fs::read(format!("/proc/{}/maps", self.pid))?;
+        let ranges = regions(&String::from_utf8_lossy(&maps));
+        ensure!(!ranges.is_empty(), "No private writable regions");
+        Ok(ranges)
+    }
+
+    pub fn coverage_mib(&self) -> Result<u64> {
+        self.check()?;
+        Ok(self
+            .ranges()?
+            .iter()
+            .map(|r| r.end - r.start)
+            .sum::<u64>()
+            .div_ceil(1024 * 1024))
+    }
+
+    pub fn attach(&self) -> Result<Session> {
+        self.check()?;
+        let memory = File::open(format!("/proc/{}/mem", self.pid))
+            .context("Cannot open game memory for reading")?;
+        self.check()?;
+        Ok(Session {
+            process: self.clone(),
+            memory,
+        })
+    }
+}
+
+mod baseline;
+pub mod memory;
+pub(crate) mod offline;
+mod resolve;
+pub use resolve::{MemoryImage, Reading, Watch};
+pub(crate) use resolve::{Offline, OfflineTarget, StaticExpr};
+mod value;
+use baseline::Page;
+pub(crate) use value::DisplayMode;
+use value::{Exact, Sample};
+pub use value::{Filter, Kind};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub address: u64,
+    previous: Sample,
+    value: Sample,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScanOptions {
+    pub limit_mib: usize,
+    /// Try every starting byte for numbers. Refinements inherit the first scan's stride.
+    pub unaligned: bool,
+}
+
+impl From<usize> for ScanOptions {
+    fn from(limit_mib: usize) -> Self {
+        Self {
+            limit_mib,
+            unaligned: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Snapshot {
+    hits: Vec<Hit>,
+    pages: Vec<Page>,
+    count: usize,
+    kind: Kind,
+    width: usize,
+    stride: usize,
+    pub skipped_bytes: u64,
+    pub lost: usize,
+    process: Process,
+}
+impl Snapshot {
+    fn new(process: Process, kind: Kind, width: usize) -> Self {
+        Self {
+            process,
+            kind,
+            width,
+            stride: if kind.text() { 1 } else { width },
+            hits: vec![],
+            pages: vec![],
+            count: 0,
+            skipped_bytes: 0,
+            lost: 0,
+        }
+    }
+    pub fn record(&self, index: usize, description: String) -> Option<crate::Record> {
+        let hit = self.hits.get(index)?;
+        Some(crate::Record {
+            description,
+            address: crate::Address {
+                location: hit.address,
+                kind: self.kind,
+                bytes: self.width,
+            },
+        })
+    }
+
+    pub fn hits(&self) -> &[Hit] {
+        &self.hits
+    }
+    pub fn count(&self) -> usize {
+        self.count
+    }
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+    pub fn unaligned(&self) -> bool {
+        !self.kind.text() && self.stride < self.width
+    }
+    /// Conservative history budget. Shared pages count once per retained snapshot.
+    pub fn estimated_bytes(&self) -> usize {
+        let extra = if self.width > 8 {
+            2 * (self.width + 32)
+        } else {
+            0
+        };
+        self.hits.capacity() * std::mem::size_of::<Hit>()
+            + self.hits.len() * extra
+            + self.pages.capacity() * std::mem::size_of::<Page>()
+            + self.pages.len() * (4096 + 512 + 64)
+    }
+    pub fn display(&self, index: usize) -> (String, String) {
+        let h = &self.hits[index];
+        (
+            self.kind.format(h.previous.bytes(self.width)),
+            self.kind.format(h.value.bytes(self.width)),
+        )
+    }
+    fn check_next(&self, filter: &Filter) -> Result<()> {
+        match filter {
+            Filter::Between(b) => ensure!(b.kind == self.kind, "Next scan requires the same type"),
+            Filter::Exact(e) => ensure!(
+                e.kind == self.kind && e.data.len() == self.width,
+                "Next scan requires the same type and encoded length ({} bytes)",
+                self.width
+            ),
+            Filter::Unknown(_) => anyhow::bail!("Unknown is only available for the first scan"),
+            Filter::Increased | Filter::Decreased if self.kind.text() => {
+                anyhow::bail!("Text supports Exact, Changed and Unchanged")
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct Progress {
+    done: AtomicU64,
+    total: AtomicU64,
+    cancelled: AtomicBool,
+}
+
+impl Progress {
+    pub fn fraction(&self) -> f32 {
+        self.done.load(Relaxed) as f32 / self.total.load(Relaxed).max(1) as f32
+    }
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Relaxed);
+    }
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(!self.cancelled(), "Scan cancelled");
+        Ok(())
+    }
+}
+
+fn regions(maps: &str) -> Vec<Range<u64>> {
+    maps.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (start, end) = parts.next()?.split_once('-')?;
+            if parts.next()? != "rw-p" || parts.nth(3).is_some_and(|path| path.starts_with("/dev/"))
+            {
+                return None;
+            }
+            let start = u64::from_str_radix(start, 16).ok()?;
+            let end = u64::from_str_radix(end, 16).ok()?;
+            (start < end && start % 4 == 0 && end % 4 == 0).then_some(start..end)
+        })
+        .collect()
+}
+
+pub struct Session {
+    process: Process,
+    // Pin the original address space across filters, including after PID reuse.
+    memory: File,
+}
+impl Session {
+    pub fn process(&self) -> &Process {
+        &self.process
+    }
+
+    /// Only direct, user-selected values inside eligible game data mappings.
+    /// A stale individual address must not hide other live values.
+    pub fn sample(&self, addresses: &[crate::Address]) -> Result<Vec<Option<String>>> {
+        let watches: Vec<_> = addresses.iter().copied().map(Watch::from).collect();
+        let results = self.observe(&watches.iter().collect::<Vec<_>>(), &Default::default())?;
+        Ok(results
+            .into_iter()
+            .map(|r| r.ok().map(|v| v.value))
+            .collect())
+    }
+
+    pub fn run(
+        &self,
+        before: Option<&Snapshot>,
+        filter: Filter,
+        progress: &Progress,
+    ) -> Result<Snapshot> {
+        self.scan(before, filter, progress, 512)
+    }
+
+    pub fn scan(
+        &self,
+        before: Option<&Snapshot>,
+        filter: Filter,
+        progress: &Progress,
+        options: impl Into<ScanOptions>,
+    ) -> Result<Snapshot> {
+        self.process.check()?;
+        if let Some(old) = before {
+            ensure!(
+                old.process == self.process,
+                "Results belong to a different process"
+            );
+        }
+        let ranges = self.process.ranges()?;
+        let out = search(
+            &self.memory,
+            self.process.clone(),
+            &ranges,
+            before,
+            filter,
+            progress,
+            options,
+        )?;
+        self.process.check()?;
+        progress.check()?;
+        Ok(out)
+    }
+}
+
+fn search(
+    file: &File,
+    process: Process,
+    ranges: &[Range<u64>],
+    before: Option<&Snapshot>,
+    filter: Filter,
+    progress: &Progress,
+    options: impl Into<ScanOptions>,
+) -> Result<Snapshot> {
+    progress.check()?;
+    let options = options.into();
+    if matches!(filter, Filter::Between(_)) {
+        ensure!(
+            (1..=4096).contains(&options.limit_mib),
+            "Snapshot limit must be 1–4096 MiB"
+        );
+    }
+    if let Some(old) = before {
+        old.check_next(&filter)?;
+        let mut out = Snapshot::new(process, old.kind, old.width);
+        out.stride = old.stride;
+        if old.pages.is_empty() {
+            refine(file, ranges, &old.hits, &filter, progress, &mut out)?;
+            out.count = out.hits.len();
+        } else {
+            baseline::refine(
+                file,
+                ranges,
+                old,
+                &filter,
+                progress,
+                &mut out,
+                options.limit_mib,
+            )?;
+        }
+        return Ok(out);
+    }
+    let kind = match &filter {
+        Filter::Exact(e) if e.kind.text() => {
+            let mut out = Snapshot::new(process, e.kind, e.data.len());
+            first_text(file, ranges, e, progress, &mut out)?;
+            out.count = out.hits.len();
+            return Ok(out);
+        }
+        Filter::Exact(e) => e.kind,
+        Filter::Between(b) => b.kind,
+        Filter::Unknown(kind) => {
+            ensure!(!kind.text(), "Unknown requires a numeric type");
+            *kind
+        }
+        _ => anyhow::bail!("Start with Exact, Between or Unknown"),
+    };
+    let mut out = Snapshot::new(process, kind, kind.width());
+    if options.unaligned {
+        out.stride = 1;
+    }
+    baseline::first(file, ranges, &filter, progress, options.limit_mib, &mut out)?;
+    Ok(out)
+}
+
+// Short reads are consumed before advancing. Never join text across read errors
+// or mapping boundaries. Each block starts at a page-aligned address on Linux.
+fn blocks(
+    file: &File,
+    ranges: &[Range<u64>],
+    progress: &Progress,
+    mut visit: impl FnMut(u64, &[u8], bool) -> Result<()>,
+) -> Result<u64> {
+    let total = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+    progress.total.store(total, Relaxed);
+    let mut buffer = vec![0; BLOCK];
+    let mut skipped = 0;
+    for range in ranges {
+        let mut at = range.start;
+        let mut contiguous = false;
+        while at < range.end {
+            progress.check()?;
+            let len = (range.end - at).min(BLOCK as u64) as usize;
+            let step = match file.read_at(&mut buffer[..len], at) {
+                Ok(0) => anyhow::bail!("Game exited or replaced its address space"),
+                Ok(n) => {
+                    visit(at, &buffer[..n], contiguous)?;
+                    contiguous = true;
+                    n
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.raw_os_error() == Some(5) => {
+                    let skip = len.min(4096);
+                    skipped += skip as u64;
+                    contiguous = false;
+                    skip
+                }
+                Err(e) => return Err(e.into()),
+            };
+            at += step as u64;
+            progress.done.fetch_add(step as u64, Relaxed);
+        }
+    }
+    ensure!(skipped < total, "No region could be read");
+    Ok(skipped)
+}
+
+fn first_text(
+    file: &File,
+    ranges: &[Range<u64>],
+    needle: &Exact,
+    progress: &Progress,
+    out: &mut Snapshot,
+) -> Result<()> {
+    let value = Sample::new(&needle.data);
+    let mut found = |address: u64| -> Result<()> {
+        ensure!(
+            out.hits.len() < MAX_HITS,
+            "More than one million matches. Choose a less common value."
+        );
+        out.hits.push(Hit {
+            address,
+            previous: value.clone(),
+            value: value.clone(),
+        });
+        Ok(())
+    };
+    let finder = memchr::memmem::Finder::new(&needle.data);
+    let mut joined = Vec::new();
+    let width = needle.data.len();
+    out.skipped_bytes = blocks(file, ranges, progress, |at, data, contiguous| {
+        if !contiguous {
+            joined.clear();
+        }
+        let start = at - joined.len() as u64;
+        joined.extend_from_slice(data);
+        let mut pos = 0;
+        while let Some(i) = finder.find(&joined[pos..]) {
+            pos += i;
+            found(start + pos as u64)?;
+            pos += 1; // Overlapping substring matches are valid.
+        }
+        let keep = (width - 1).min(joined.len());
+        let offset = joined.len() - keep;
+        joined.copy_within(offset.., 0);
+        joined.truncate(keep);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn refine(
+    file: &File,
+    ranges: &[Range<u64>],
+    old: &[Hit],
+    filter: &Filter,
+    progress: &Progress,
+    out: &mut Snapshot,
+) -> Result<()> {
+    progress.total.store(old.len() as u64, Relaxed);
+    let mut region = 0;
+    let mut i = 0;
+    let mut bytes = [0; 8192];
+    let width = out.width;
+    while i < old.len() {
+        progress.check()?;
+        let start = old[i].address;
+        while region < ranges.len() && ranges[region].end <= start {
+            region += 1;
+        }
+        if region == ranges.len()
+            || !ranges[region].contains(&start)
+            || start + width as u64 > ranges[region].end
+        {
+            out.lost += 1;
+            i += 1;
+        } else {
+            // Coalesce nearby candidates within the same page and mapping.
+            let end = ranges[region].end.min((start | 4095) + 1);
+            let mut j = i + 1;
+            while j < old.len()
+                && old[j].address < end
+                && old[j].address + width as u64 <= ranges[region].end
+            {
+                j += 1;
+            }
+            let n = (old[j - 1].address + width as u64 - start) as usize;
+            match file.read_exact_at(&mut bytes[..n], start) {
+                Ok(()) => {
+                    for hit in &old[i..j] {
+                        let pos = (hit.address - start) as usize;
+                        let value = &bytes[pos..pos + width];
+                        if filter.accepts(out.kind, hit.value.bytes(width), value) {
+                            ensure!(
+                                (out.hits.len() + 1) * width <= 64 * 1024 * 1024,
+                                "Too many long text matches to keep. Choose a more specific string."
+                            );
+                            out.hits.push(Hit {
+                                address: hit.address,
+                                previous: hit.value.clone(),
+                                value: Sample::new(value),
+                            });
+                        }
+                    }
+                }
+                Err(e) if e.raw_os_error() == Some(5) => out.lost += j - i,
+                Err(e) => return Err(e.into()),
+            }
+            i = j;
+        }
+        progress.done.store(i as u64, Relaxed);
+    }
+    ensure!(
+        old.is_empty() || out.lost < old.len(),
+        "All candidate addresses are unavailable"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case ${1-} in
+    --install-desktop|--uninstall-desktop)
+        [ "$#" -eq 1 ] || exit 2
+        exec "$root/usr/bin/desktop-integration" "$1" ;;
+    --help|-h)
+        echo "AppImage: --install-desktop | --uninstall-desktop" ;;
+esac
+exec "$root/usr/bin/cheat-star" "$@"

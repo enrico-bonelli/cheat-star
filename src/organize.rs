@@ -1,0 +1,415 @@
+//! Selection, table commands and bounded, document-local undo.
+use crate::Editor;
+use crate::i18n::tr;
+use cheat_star::{Arrange, Entry, Outline, Table};
+use eframe::egui::{self, Context, Key, Modifiers, Ui};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
+#[derive(Clone, Copy)]
+pub enum Command {
+    Arrange(Arrange),
+    NewGroup,
+    Duplicate,
+    Edit,
+    Undo,
+}
+
+pub struct Snapshot {
+    outline: Outline,
+    collapsed: Vec<bool>,
+    selected: Option<usize>,
+    extra: BTreeSet<usize>,
+}
+
+enum Undo {
+    Structure(Snapshot, Option<Box<Entry>>),
+    Value(usize, Box<Entry>),
+    Fields(usize, String, String),
+}
+
+#[derive(Default)]
+pub struct State {
+    pub extra: BTreeSet<usize>,
+    anchor: Option<usize>,
+    pub pending: Option<Command>,
+    history: VecDeque<Undo>,
+    focus: Option<egui::Id>,
+    editing: Option<egui::Id>,
+}
+
+impl State {
+    fn push(&mut self, undo: Undo) {
+        self.history.push_back(undo);
+        self.editing = None;
+        // Limit both the number of commands and retained outlines on big tables.
+        let mut cost = 0usize;
+        let mut keep = 0;
+        for change in self.history.iter().rev() {
+            cost += match change {
+                Undo::Structure(snapshot, _) => {
+                    snapshot.collapsed.len() * 32 + snapshot.extra.len() * 32
+                }
+                Undo::Value(_, e) => {
+                    std::mem::size_of::<Entry>()
+                        + e.description.value.len() * 2
+                        + e.address.value.len() * 2
+                        + e.offsets.iter().map(String::len).sum::<usize>()
+                }
+                Undo::Fields(_, desc, addr) => desc.len() + addr.len(),
+            };
+            if keep == 64 || (keep > 0 && cost > 16 * 1024 * 1024) {
+                break;
+            }
+            keep += 1;
+        }
+        self.history.drain(..self.history.len() - keep);
+    }
+
+    pub fn fields(
+        &mut self,
+        index: usize,
+        before: (String, String),
+        focus: Option<egui::Id>,
+        changed: bool,
+    ) {
+        if self.focus != focus {
+            self.editing = None;
+        }
+        self.focus = focus;
+        if changed && (focus.is_none() || self.editing != focus) {
+            self.push(Undo::Fields(index, before.0, before.1));
+            self.editing = focus;
+        }
+    }
+
+    pub fn remember_value(&mut self, index: usize, entry: Entry) {
+        self.push(Undo::Value(index, Box::new(entry)));
+    }
+
+    pub fn remember(&mut self, before: Snapshot, removed: Option<Entry>) {
+        self.push(Undo::Structure(before, removed.map(Box::new)));
+    }
+
+    pub fn reset_selection(&mut self) {
+        self.extra.clear();
+        self.anchor = None;
+        self.editing = None;
+    }
+
+    pub fn click(
+        &mut self,
+        primary: &mut Option<usize>,
+        index: usize,
+        visible: &[usize],
+        modifiers: Modifiers,
+        right: bool,
+    ) {
+        let included = *primary == Some(index) || self.extra.contains(&index);
+        let anchor = self.anchor.or(*primary).unwrap_or(index);
+        if right && included {
+            if let Some(old) = *primary {
+                self.extra.insert(old);
+            }
+        } else if !right && modifiers.shift {
+            if !modifiers.command {
+                self.extra.clear();
+            }
+            let range = anchor.min(index)..=anchor.max(index);
+            self.extra
+                .extend(visible.iter().copied().filter(|i| range.contains(i)));
+            self.anchor = Some(anchor);
+        } else if !right && modifiers.command {
+            self.anchor = Some(index);
+            if included {
+                if *primary == Some(index) {
+                    *primary = self.extra.pop_first();
+                } else {
+                    self.extra.remove(&index);
+                }
+                return;
+            }
+            if let Some(old) = *primary {
+                self.extra.insert(old);
+            }
+        } else {
+            self.extra.clear();
+            self.anchor = Some(index);
+        }
+        *primary = Some(index);
+        self.extra.remove(&index);
+        self.editing = None;
+    }
+
+    pub fn actions(&mut self, ui: &mut Ui, table: &Table, selected: Option<usize>) {
+        let Some(index) = selected else { return };
+        if self.extra.is_empty()
+            && table.entries[index].can_configure()
+            && ui
+                .button(tr("Edit type & pointer"))
+                .on_hover_text("Ctrl+E")
+                .clicked()
+        {
+            self.pending = Some(Command::Edit);
+            ui.close();
+        }
+        if ui.button(tr("Duplicate")).on_hover_text("Ctrl+D").clicked() {
+            self.pending = Some(Command::Duplicate);
+            ui.close();
+        }
+        for (title, action, hint) in [
+            (tr("Group selection"), Arrange::Group, "Ctrl+G"),
+            (tr("Move up"), Arrange::Up, "Alt+Up"),
+            (tr("Move down"), Arrange::Down, "Alt+Down"),
+        ] {
+            if ui.button(title).on_hover_text(hint).clicked() {
+                self.pending = Some(Command::Arrange(action));
+                ui.close();
+            }
+        }
+        ui.menu_button(tr("Move to"), |ui| {
+            let mut destination = |ui: &mut Ui, target, label: String| {
+                if ui.button(label).clicked() {
+                    self.pending = Some(Command::Arrange(Arrange::MoveTo(target)));
+                    ui.close();
+                }
+            };
+            destination(ui, None, tr("Top level").into());
+            egui::ScrollArea::vertical()
+                .max_height(220.)
+                .show(ui, |ui| {
+                    let mut skip = 0;
+                    for (i, e) in table.entries.iter().enumerate() {
+                        if i < skip {
+                            continue;
+                        }
+                        if index == i || self.extra.contains(&i) {
+                            skip = e.end;
+                            continue;
+                        }
+                        if e.kind == "Group" {
+                            destination(
+                                ui,
+                                Some(i),
+                                format!(
+                                    "{}{}  ·  #{}",
+                                    "  ".repeat(e.depth.min(5)),
+                                    e.description.value,
+                                    e.id
+                                ),
+                            );
+                        }
+                    }
+                });
+        });
+    }
+
+    pub fn menu(&mut self, ui: &mut Ui, table: &Table, selected: Option<usize>) {
+        let wide = ui.available_width() >= 640.;
+        if wide {
+            ui.strong(tr("Address table"));
+        }
+        ui.menu_button(tr("Organize"), |ui| {
+            if ui
+                .add_enabled(!self.history.is_empty(), egui::Button::new(tr("Undo edit")))
+                .on_hover_text("Ctrl+Z")
+                .clicked()
+            {
+                self.pending = Some(Command::Undo);
+                ui.close();
+            }
+            if ui
+                .button(tr("New group"))
+                .on_hover_text(tr("Create an empty top-level group"))
+                .clicked()
+            {
+                self.pending = Some(Command::NewGroup);
+                ui.close();
+            }
+            ui.separator();
+            self.actions(ui, table, selected);
+        })
+        .response
+        .on_hover_text(tr("Ctrl+click to toggle rows · Shift+click for a range"));
+        if wide {
+            if ui
+                .add_enabled(selected.is_some(), egui::Button::new(tr("Group")))
+                .on_hover_text(tr("Group selection · Ctrl+G"))
+                .clicked()
+            {
+                self.pending = Some(Command::Arrange(Arrange::Group));
+            }
+            if ui
+                .add_enabled(!self.history.is_empty(), egui::Button::new(tr("Undo edit")))
+                .on_hover_text("Ctrl+Z")
+                .clicked()
+            {
+                self.pending = Some(Command::Undo);
+            }
+        }
+    }
+
+    pub fn shortcuts(&mut self, ctx: &Context) {
+        let typing = ctx.text_edit_focused();
+        let inspector = self.focus.is_some() && self.focus == ctx.memory(|m| m.focused());
+        ctx.input_mut(|input| {
+            if (!typing || inspector) && input.consume_key(Modifiers::COMMAND, Key::Z) {
+                self.pending = Some(Command::Undo);
+            } else if !typing {
+                if input.consume_key(Modifiers::COMMAND, Key::D) {
+                    self.pending = Some(Command::Duplicate);
+                } else if input.consume_key(Modifiers::COMMAND, Key::E) {
+                    self.pending = Some(Command::Edit);
+                }
+                for (mods, key, action) in [
+                    (Modifiers::COMMAND, Key::G, Arrange::Group),
+                    (Modifiers::ALT, Key::ArrowUp, Arrange::Up),
+                    (Modifiers::ALT, Key::ArrowDown, Arrange::Down),
+                ] {
+                    if input.consume_key(mods, key) {
+                        self.pending = Some(Command::Arrange(action));
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl Editor {
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            outline: self.table.outline(),
+            collapsed: self.collapsed.clone(),
+            selected: self.selected,
+            extra: self.organization.extra.clone(),
+        }
+    }
+
+    pub(super) fn reveal_selection(&mut self) {
+        self.organization.anchor = None;
+        self.organization.editing = None;
+        self.show_lua = false;
+        self.query.clear();
+        self.reveal_added = true;
+        for i in self
+            .selected
+            .into_iter()
+            .chain(self.organization.extra.iter().copied())
+        {
+            let mut parent = self.table.entries[i].parent;
+            while let Some(p) = parent {
+                self.collapsed[p] = false;
+                parent = self.table.entries[p].parent;
+            }
+        }
+    }
+
+    pub fn execute_command(&mut self, command: Command) -> anyhow::Result<()> {
+        if matches!(command, Command::Undo) {
+            return self.undo();
+        }
+        if matches!(command, Command::Edit) {
+            if self.organization.extra.is_empty()
+                && let Some(i) = self.selected
+            {
+                self.dialog = self.table.entries[i]
+                    .settings()
+                    .map(|settings| crate::value_editor::Dialog::new(i, settings));
+            }
+            return Ok(());
+        }
+        if self.selected.is_none() && !matches!(command, Command::NewGroup) {
+            return Ok(());
+        }
+        let before = self.snapshot();
+        let keys: Vec<_> = self.table.entries.iter().map(Entry::key).collect();
+        let indices: Vec<_> = self
+            .selected
+            .into_iter()
+            .chain(self.organization.extra.iter().copied())
+            .collect();
+        let mut copies = Vec::new();
+        match command {
+            Command::Duplicate => copies = self.table.duplicate(&indices)?,
+            Command::NewGroup => {
+                self.table.arrange(&[], Arrange::Group)?;
+            }
+            Command::Arrange(action) => {
+                if !self.table.arrange(&indices, action)? {
+                    return Ok(());
+                }
+            }
+            Command::Undo | Command::Edit => unreachable!(),
+        }
+        let positions: HashMap<_, _> = self
+            .table
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.key(), i))
+            .collect();
+        self.collapsed = vec![false; self.table.entries.len()];
+        for (old, key) in keys.iter().enumerate() {
+            self.collapsed[positions[key]] = before.collapsed[old];
+        }
+        self.watches.remap(&keys, &self.table);
+        self.organization.reset_selection();
+        if let Some((&first, others)) = copies.split_first() {
+            self.selected = Some(first);
+            self.organization.extra.extend(others.iter().copied());
+        } else if matches!(
+            command,
+            Command::NewGroup | Command::Arrange(Arrange::Group)
+        ) {
+            self.selected = self
+                .table
+                .entries
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, e)| e.key())
+                .map(|(i, _)| i);
+            self.rename = true;
+        } else {
+            self.selected = self.selected.map(|i| positions[&keys[i]]);
+            self.organization
+                .extra
+                .extend(before.extra.iter().map(|&i| positions[&keys[i]]));
+        }
+        self.organization.remember(before, None);
+        self.reveal_selection();
+        Ok(())
+    }
+
+    fn undo(&mut self) -> anyhow::Result<()> {
+        let Some(change) = self.organization.history.pop_back() else {
+            return Ok(());
+        };
+        self.rename = false;
+        match change {
+            Undo::Structure(snapshot, removed) => {
+                let keys: Vec<_> = self.table.entries.iter().map(Entry::key).collect();
+                self.table
+                    .restore(snapshot.outline, removed.map(|entry| *entry))?;
+                self.collapsed = snapshot.collapsed;
+                self.selected = snapshot.selected;
+                self.organization.extra = snapshot.extra;
+                self.watches.remap(&keys, &self.table);
+            }
+            Undo::Value(index, old) => {
+                self.table.entries[index] = *old;
+                self.watches.revalidate(&self.table);
+                self.selected = Some(index);
+                self.organization.extra.clear();
+            }
+            Undo::Fields(index, desc, addr) => {
+                let e = &mut self.table.entries[index];
+                e.description.value = desc;
+                e.address.value = addr;
+                self.watches.revalidate(&self.table);
+                self.selected = Some(index);
+                self.organization.extra.clear();
+            }
+        }
+        self.reveal_selection();
+        Ok(())
+    }
+}

@@ -1,0 +1,429 @@
+//! Prepare exactly the records requested by the caller before any user Lua runs.
+use super::{Block, Error, Lua, Phase, Script, Table, compile};
+use super::{RecordSelector, Session, bindings};
+mod inventory;
+mod mixed;
+use crate::compat::plan::{ConditionError, Conditions, Finding, LocalLayout, LocalModel};
+use anyhow::{Context, Result, ensure};
+pub use inventory::{HotkeyCheck, HotkeyOwner};
+pub use mixed::{MixedCheck, MixedRecord, Preflight};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// First AA rejection from the offline Lua runner, distinct from static AA support.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AaBlocker {
+    #[serde(flatten)]
+    pub finding: Finding,
+    pub lua_blocks: usize,
+    pub selector: String,
+}
+
+impl std::fmt::Display for AaBlocker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Finding {
+            phase,
+            line,
+            code,
+            operation,
+        } = &self.finding;
+        write!(
+            f,
+            "Record #{}: Auto Assembler {phase:?} line {line}: {code} ({operation}). ",
+            self.selector
+        )?;
+        if self.lua_blocks == 0 {
+            write!(f, "This record has no Lua block. ")?;
+        }
+        write!(
+            f,
+            "Only expression defines and image assertions can accompany offline Lua. Inspect with --check-aa"
+        )
+    }
+}
+impl std::error::Error for AaBlocker {}
+
+struct Program<'a> {
+    id: u32,
+    blocks: Vec<Block<'a>>,
+    conditions: Conditions,
+    direct: bool,
+}
+
+pub(super) struct Plan<'a> {
+    root: Option<usize>,
+    pub qualified: bool,
+    init: Option<Block<'a>>,
+    hotkeys: BTreeSet<usize>,
+    pub(super) locals: BTreeMap<usize, LocalLayout>,
+    programs: BTreeMap<usize, Program<'a>>,
+}
+
+// Only accept models which the static inventory can fully validate. The
+// runner consumes the layout and aliases, never the AA source as code.
+fn local_layout(
+    table: &Table,
+    aa: &mut crate::compat::plan::Report,
+    source: &str,
+    index: usize,
+    id: u32,
+    local_bytes: &mut u64,
+) -> Result<(LocalLayout, Conditions)> {
+    let key = format!("Record #{id}@{index}");
+    let Err(ConditionError::Rejected(finding)) = table.lua_conditions(source) else {
+        anyhow::bail!("{key}: --local-data requires a mixed record with alloc");
+    };
+    ensure!(
+        finding.operation == "alloc",
+        "{key}: expected alloc, found {} at line {}",
+        finding.operation,
+        finding.line
+    );
+    let pos = aa
+        .records
+        .binary_search_by_key(&index, |r| r.entry)
+        .ok()
+        .with_context(|| format!("{key}: missing AA inventory"))?;
+    let record = &mut aa.records[pos];
+    let review = record.review_allocations(table, &aa.symbol_links, finding.line);
+    let layout = match record.local_model(table, &review) {
+        Some(LocalModel::Ready(layout)) => layout,
+        Some(LocalModel::Rejected { code, line }) => {
+            anyhow::bail!("{key}: {code} at line {line}")
+        }
+        None => {
+            anyhow::bail!("{key}: unsupported local allocation ({:?})", review.class)
+        }
+    };
+    *local_bytes += review.declared_bytes;
+    ensure!(
+        *local_bytes <= 8 * 1024 * 1024,
+        "Local data exceeds 8 MiB per session"
+    );
+    Ok((
+        layout,
+        Conditions {
+            definitions: std::mem::take(&mut record.definitions),
+            assertions: vec![],
+        },
+    ))
+}
+
+impl<'a> Plan<'a> {
+    pub fn prepare<T: Copy + Into<RecordSelector>>(
+        table: &'a Table,
+        options: &Session<'_, T>,
+    ) -> Result<Self> {
+        Self::prepare_with_local_data(table, options, &[])
+    }
+
+    pub fn prepare_with_local_data<T: Copy + Into<RecordSelector>>(
+        table: &'a Table,
+        options: &Session<'_, T>,
+        local_data: &[RecordSelector],
+    ) -> Result<Self> {
+        Self::prepare_using(table, options, local_data, None)
+    }
+
+    // Batch preflight can lend its existing AA inventory. Each root consumes
+    // only its own definitions, exactly once, and gets a fresh session budget.
+    fn prepare_using<T: Copy + Into<RecordSelector>>(
+        table: &'a Table,
+        options: &Session<'_, T>,
+        local_data: &[RecordSelector],
+        inventory: Option<&mut crate::compat::plan::Report>,
+    ) -> Result<Self> {
+        ensure!(
+            local_data.len() <= 32,
+            "At most 32 local data records are allowed"
+        );
+        ensure!(
+            local_data.is_empty() || (options.image.is_none() && !options.simulate),
+            "Local data cannot be combined with --memory or --simulate-writes"
+        );
+        let (root, allowed, hotkeys) = (options.id, options.allowed, options.hotkeys);
+        ensure!(hotkeys.len() <= 32, "At most 32 hotkey IDs are allowed");
+        ensure!(
+            allowed.is_empty() || root.is_some() || !hotkeys.is_empty(),
+            "Dependency IDs require a root record or hotkey target"
+        );
+        ensure!(allowed.len() <= 32, "At most 32 dependency IDs are allowed");
+        let mut qualified = false;
+        let mut resolve = |value: T| {
+            let selector = value.into();
+            qualified |= selector.entry.is_some();
+            selector.resolve(table)
+        };
+        let root = root.map(&mut resolve).transpose()?;
+        let mut requested = BTreeSet::new();
+        requested.extend(root);
+        for &value in allowed {
+            let record = resolve(value)?;
+            ensure!(
+                requested.insert(record),
+                "Duplicate requested record ID {}",
+                record.1
+            );
+        }
+        let mut bindings = BTreeSet::new();
+        for &value in hotkeys {
+            let record = resolve(value)?;
+            ensure!(bindings.insert(record), "Duplicate hotkey record ID");
+            ensure!(
+                Some(record) != root,
+                "A root record cannot also be a hotkey target"
+            );
+        }
+        let mut local = BTreeSet::new();
+        for selector in local_data {
+            qualified |= selector.entry.is_some();
+            let key = selector.resolve(table)?;
+            ensure!(
+                requested.contains(&key),
+                "--local-data requires a root or --allow-record for #{}@{}",
+                key.1,
+                key.0
+            );
+            ensure!(
+                local.insert(key),
+                "Duplicate --local-data for #{}@{}",
+                key.1,
+                key.0
+            );
+        }
+        let mut fresh = (inventory.is_none() && !local.is_empty())
+            .then(|| table.check_aa())
+            .transpose()?;
+        let mut inventory = inventory.or(fresh.as_mut());
+        let mut local_bytes = 0u64;
+        let mut plan = Self {
+            locals: BTreeMap::new(),
+            root: root.map(|(i, _)| i),
+            qualified,
+            hotkeys: BTreeSet::new(),
+            init: table.lua_table(),
+            programs: BTreeMap::new(),
+        };
+        let mut total = 0;
+        let mut binding_count = 0usize;
+        for &(index, id) in requested.union(&bindings) {
+            let entry = &table.entries[index];
+            if bindings.contains(&(index, id)) {
+                let list = entry.hotkeys.as_deref().unwrap_or_default();
+                binding_count += list.len();
+                ensure!(binding_count <= 256, "Too many XML hotkeys");
+                bindings::validate(list, entry.script.is_some(), options.simulate, entry.layout)
+                    .map_err(|e| anyhow::anyhow!("Record #{id}: {e:#}"))?;
+                plan.hotkeys.insert(index);
+                if entry.script.is_none() && !requested.contains(&(index, id)) {
+                    continue;
+                }
+            }
+            let source = entry
+                .script
+                .as_deref()
+                .with_context(|| format!("Record #{id} has no script"))?;
+            let (blocks, mixed) = Script::lua_blocks(source)?;
+            let conditions = if local.contains(&(index, id)) {
+                let (layout, conditions) = local_layout(
+                    table,
+                    inventory.as_deref_mut().expect("local inventory"),
+                    source,
+                    index,
+                    id,
+                    &mut local_bytes,
+                )?;
+                plan.locals.insert(index, layout);
+                conditions
+            } else if mixed {
+                table.lua_conditions(source).map_err(|error|match error {
+                    ConditionError::Rejected(finding) => anyhow::Error::new(AaBlocker {
+                        finding, lua_blocks:blocks.len(), selector:format!("{id}@{index}"),
+                    }),
+                    ConditionError::Incomplete => anyhow::anyhow!(
+                        "Record #{id}@{index}: Incomplete Auto Assembler source. Inspect with --check-aa"
+                    ),
+                })?
+            } else {
+                Conditions::default()
+            };
+            total += conditions.assertions.len();
+            ensure!(!blocks.is_empty(), "Record #{id} has no Lua block");
+            total += blocks.len();
+            ensure!(
+                total <= 4096,
+                "Too many Lua sections across selected records"
+            );
+            plan.programs.insert(
+                index,
+                Program {
+                    id,
+                    blocks,
+                    conditions,
+                    direct: requested.contains(&(index, id)),
+                },
+            );
+        }
+        ensure!(
+            root.is_some() || plan.init.is_some() || !plan.hotkeys.is_empty(),
+            "No table Lua script"
+        );
+        Ok(plan)
+    }
+
+    pub fn image_required_by(&self) -> Option<u32> {
+        self.programs
+            .values()
+            .find(|p| !p.conditions.assertions.is_empty())
+            .map(|p| p.id)
+    }
+
+    /// Compiled functions are kept on the private host table, never in _G.
+    pub fn install(&self, lua: &Lua, host: &mlua::Table, env: &mlua::Table) -> Result<()> {
+        let prepare = |b: Block<'_>| -> Result<mlua::Function> {
+            let f = compile(lua, b).map_err(|e| {
+                anyhow::anyhow!("{:?} block at line {}: {e}", b.phase, b.first_line)
+            })?;
+            ensure!(f.set_environment(env.clone())?, "Missing Lua environment");
+            Ok(f)
+        };
+        if let Some(init) = self.init {
+            host.set("init", prepare(init)?)?;
+        }
+        host.set(
+            "hotkeySlots",
+            lua.create_sequence_from(self.hotkeys.iter().copied())?,
+        )?;
+        host.set("qualified", self.qualified)?;
+        let all = lua.create_table()?;
+        for (&index, program) in &self.programs {
+            let actions = lua.create_table()?;
+            let enable = lua.create_table()?;
+            let disable = lua.create_table()?;
+            for phase in [Phase::Shared, Phase::Enable, Phase::Disable] {
+                let seq = if phase == Phase::Disable {
+                    &disable
+                } else {
+                    &enable
+                };
+                let mut entries = Vec::new();
+                for (n, check) in program
+                    .conditions
+                    .assertions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.phase == phase)
+                {
+                    let part = lua.create_table()?;
+                    part.set("assertion", n)?;
+                    part.set(
+                        "label",
+                        format!("{phase:?} AA assert at line {}", check.line),
+                    )?;
+                    entries.push((check.line, part));
+                }
+                for (n, &block) in program
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.phase == phase)
+                {
+                    let part = lua.create_table()?;
+                    part.set("index", n)?;
+                    part.set("line", block.first_line)?;
+                    part.set(
+                        "label",
+                        format!("{phase:?} block at line {}", block.first_line),
+                    )?;
+                    let f = prepare(block)
+                        .map_err(|e| anyhow::anyhow!("Record #{}@{index}: {e:#}", program.id))?;
+                    part.set("run", f)?;
+                    entries.push((block.first_line, part));
+                }
+                entries.sort_by_key(|(line, _)| *line);
+                for (_, part) in entries {
+                    seq.push(part)?;
+                }
+            }
+            actions.set("direct", program.direct)?;
+            actions.set("localData", self.locals.contains_key(&index))?;
+            actions.set(true, enable)?;
+            actions.set(false, disable)?;
+            all.raw_set(index, actions)?;
+        }
+        host.set("programs", all)?;
+        host.set("root", self.root)?;
+        Ok(())
+    }
+
+    pub fn binding<'b>(
+        &self,
+        table: &'b Table,
+        slot: usize,
+        index: usize,
+    ) -> mlua::Result<&'b crate::record::Hotkey> {
+        table
+            .entries
+            .get(slot)
+            .filter(|_| self.hotkeys.contains(&slot))
+            .and_then(|entry| entry.hotkeys.as_ref())
+            .and_then(|list| list.get(index))
+            .filter(|binding| matches!(binding.action, Some(5..=7)))
+            .ok_or_else(|| Error::runtime("Unapproved value binding"))
+    }
+
+    pub fn assertion(
+        &self,
+        index: usize,
+        number: usize,
+        state: &mut crate::scan::Offline,
+    ) -> mlua::Result<&crate::compat::plan::Assertion> {
+        let check = self
+            .programs
+            .get(&index)
+            .and_then(|p| p.conditions.assertions.get(number))
+            .ok_or_else(|| Error::runtime("Unknown AA assertion"))?;
+        self.bind_at(
+            index,
+            check.phase,
+            check.line,
+            &mut state.aliases,
+            &state.symbols,
+        )?;
+        Ok(check)
+    }
+
+    pub fn bind(
+        &self,
+        index: usize,
+        part: usize,
+        aliases: &mut BTreeMap<String, String>,
+        symbols: &BTreeMap<String, u64>,
+    ) -> mlua::Result<()> {
+        let program = &self.programs[&index];
+        let block = program.blocks[part];
+        self.bind_at(index, block.phase, block.first_line, aliases, symbols)
+    }
+
+    fn bind_at(
+        &self,
+        index: usize,
+        phase: Phase,
+        line: usize,
+        aliases: &mut BTreeMap<String, String>,
+        symbols: &BTreeMap<String, u64>,
+    ) -> mlua::Result<()> {
+        aliases.clear();
+        for def in &self.programs[&index].conditions.definitions {
+            if def.visible(phase, line) {
+                if symbols.contains_key(&def.name) {
+                    return Err(Error::runtime(format!(
+                        "AA define at line {} conflicts with Lua symbol '{}'",
+                        def.line, def.name
+                    )));
+                }
+                def.bind(aliases);
+            }
+        }
+        Ok(())
+    }
+}

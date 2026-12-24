@@ -1,0 +1,675 @@
+//! Only application UI strings are translated. CT data and process names stay verbatim.
+use std::cell::Cell;
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    English,
+    Italian,
+}
+thread_local! {static LANGUAGE:Cell<Language>=const{Cell::new(Language::English)};}
+pub fn with_language<R>(lang: Language, draw: impl FnOnce() -> R) -> R {
+    let old = LANGUAGE.replace(lang);
+    let result = draw();
+    LANGUAGE.set(old);
+    result
+}
+pub fn italian() -> bool {
+    LANGUAGE.get() == Language::Italian
+}
+macro_rules! localized_format {
+    ($en:literal, $it:literal $(,$arg:expr)* $(,)?) => {
+        if crate::i18n::italian(){format!($it $(,$arg)*)}else{format!($en $(,$arg)*)}
+    };
+}
+
+pub fn tr(s: &str) -> &str {
+    if !italian() {
+        return s;
+    }
+    match s {
+        "Show start screen at launch" => "Mostra la schermata iniziale all’avvio",
+        "Workspace" => "Area di lavoro",
+        "Recent projects" => "Progetti recenti",
+        "Manage projects" => "Gestisci progetti",
+        "Open project" => "Apri progetto",
+        "No project" => "Senza progetto",
+        "New table" => "Nuova tabella",
+        "Open a table" => "Apri tabella",
+        "Group your tables by game and save your scanner settings." => {
+            "Organizza le tabelle per gioco e salva le impostazioni dello scanner."
+        }
+        "Drop a .CT file here" => "Trascina qui un file .CT",
+        "or click to browse" => "oppure clicca per cercarlo",
+        "Open this project to link your first table." => {
+            "Apri il progetto per collegare la prima tabella."
+        }
+        "Library" => "Libreria",
+        "Matching entries" => "Voci trovate",
+        "Compare…" => "Confronta…",
+        "Compare tables" => "Confronta tabelle",
+        "Choose the second table" => "Scegli la seconda tabella",
+        "Back to library" => "Torna alla libreria",
+        "Select another" => "Cambia tabella",
+        "Swap" => "Scambia",
+        "Search changes" => "Cerca nelle differenze",
+        "All changes" => "Tutte",
+        "Added" => "Aggiunte",
+        "Removed" => "Rimosse",
+        "Modified" => "Modificate",
+        "Review" => "Da verificare",
+        "Table data" => "Tabella",
+        "Table version" => "Versione tabella",
+        "Other XML" => "Altri dati XML",
+        "Custom type" => "Tipo personalizzato",
+        "Parent group" => "Gruppo padre",
+        "Assembler script" => "Script assembler",
+        "No changes detected." => "Nessuna differenza rilevata.",
+        "No matching changes." => "Nessuna differenza corrispondente.",
+        "Matched by name in the same group" => "Abbinate per nome nello stesso gruppo",
+        "Ambiguous match. Entries are shown separately." => {
+            "Abbinamento incerto. Le voci sono mostrate separatamente."
+        }
+        "Saved files only. Long values show an excerpt." => {
+            "Solo file salvati. Per i valori lunghi viene mostrato un estratto."
+        }
+        "No other tables. Choose a file from disk." => {
+            "Nessun’altra tabella. Scegli un file dal disco."
+        }
+        "Choose a different file." => "Scegli un file diverso.",
+        "Comparing…" => "Confronto in corso…",
+        "Table library" => "Libreria tabelle",
+        "Import files…" => "Importa file…",
+        "Import folder…" => "Importa cartella…",
+        "Includes .CT files in subfolders" => "Include i file .CT nelle sottocartelle",
+        "No .CT files found." => "Nessun file .CT trovato.",
+        "Analysis interrupted." => "Analisi interrotta.",
+        "File, folder, project, entry or address" => "File, cartella, progetto, voce o indirizzo",
+        "All tables" => "Tutte",
+        "Favorites" => "Preferite",
+        "Duplicates" => "Duplicati",
+        "Errors" => "Errori",
+        "Favorite" => "Preferita",
+        "Add to favorites" => "Aggiungi alle preferite",
+        "Remove from library" => "Rimuovi dalla libreria",
+        "Remove this import only. Files and project links stay intact." => {
+            "Rimuove solo l’importazione. File e collegamenti ai progetti restano intatti."
+        }
+        "Link to project" => "Collega al progetto",
+        "Only project links remain. Manage them in Projects." => {
+            "Gestisci i collegamenti in Progetti."
+        }
+        "Import files or a folder to start." => "Importa file o una cartella per iniziare.",
+        "No matching tables." => "Nessuna tabella corrispondente.",
+        "Static analysis. Scripts stay inactive." => {
+            "Analisi statica. Gli script restano inattivi."
+        }
+        "Partial entry index" => "Indice delle voci parziale",
+        "Identical files" => "File identici",
+        "Analyzing…" => "Analisi in corso…",
+        "Cannot read the library. The file was left unchanged." => {
+            "Impossibile leggere la libreria. Il file è rimasto invariato."
+        }
+        "Projects" => "Progetti",
+        "Game projects" => "Progetti di gioco",
+        "No projects yet." => "Nessun progetto.",
+        "New game name" => "Nome del gioco",
+        "Choose a unique name." => "Scegli un nome univoco.",
+        "Create project" => "Crea progetto",
+        "One workspace per game" => "Uno spazio per ogni gioco",
+        "Choose a project or create one from the current workspace." => {
+            "Scegli un progetto o creane uno dalla sessione corrente."
+        }
+        "Link tables and keep separate recent files, scanner options and panel layouts." => {
+            "Collega le tabelle e conserva per ogni gioco i file recenti, le opzioni dello scanner e la disposizione dei pannelli."
+        }
+        "Projects never save scan values, memory or process IDs." => {
+            "I progetti non salvano valori cercati, dati in memoria o PID."
+        }
+        "Projects not saved" => "Progetti non salvati",
+        "Cannot read projects. The file was left unchanged." => {
+            "Impossibile leggere i progetti. Il file è rimasto invariato."
+        }
+        "Delete this project?" => "Eliminare questo progetto?",
+        "This removes links and history. Table files stay on disk." => {
+            "I collegamenti e la cronologia verranno rimossi. Le tabelle resteranno sul disco."
+        }
+        "Delete project" => "Elimina progetto",
+        "Delete" => "Elimina",
+        "Leave project" => "Esci dal progetto",
+        "Process filter" => "Filtro processo",
+        "Optional game name" => "Nome del gioco facoltativo",
+        "Scanner options and panels are saved automatically." => {
+            "Le opzioni dello scanner e i pannelli vengono salvati automaticamente."
+        }
+        "Linked tables" => "Tabelle collegate",
+        "Recent files" => "File recenti",
+        "Link current table" => "Collega tabella aperta",
+        "Open or save a table first." => "Prima apri o salva una tabella.",
+        "Browse…" => "Sfoglia…",
+        "Link" => "Collega",
+        "Unlink" => "Scollega",
+        "No linked tables." => "Nessuna tabella collegata.",
+        "Wait for the scan to finish before changing projects." => {
+            "Attendi la fine della scansione per cambiare progetto."
+        }
+        "Switching or leaving closes the table, disconnects the game and clears scan results." => {
+            "Se cambi progetto o esci, la tabella si chiude, il gioco viene scollegato e i risultati vengono cancellati."
+        }
+        "Preferences" => "Preferenze",
+        "Recent" => "Recenti",
+        "No recent tables" => "Nessuna tabella recente",
+        "Remove from list" => "Rimuovi dall’elenco",
+        "Clear recent tables" => "Svuota l’elenco dei recenti",
+        "Restore window and panel layout" => "Ricorda dimensioni e disposizione dei pannelli",
+        "Reset layout" => "Ripristina disposizione",
+        "Snapshot limit" => "Limite per istantanea",
+        "Remember recent tables" => "Ricorda le tabelle recenti",
+        "Only file paths are remembered. Games and tables never reopen automatically." => {
+            "Si salvano solo i percorsi dei file. Giochi e tabelle non si riaprono automaticamente."
+        }
+        "Done" => "Fine",
+        "Preferences · Ctrl+," => "Preferenze · Ctrl+,",
+        "Untitled.CT" => "Senza titolo.CT",
+        "Not yet saved" => "Non ancora salvata",
+        "Save a copy" => "Salva copia",
+        "Open table" => "Apri",
+        "New" => "Nuova",
+        "New table · Ctrl+N" => "Nuova tabella · Ctrl+N",
+        "Toggle the read-only resource monitor" => {
+            "Mostra o nascondi il monitor delle risorse in sola lettura"
+        }
+        "Show or hide the scanner" => "Mostra o nascondi lo scanner",
+        "Compatibility" => "Compatibilità",
+        "Check entries and symbols · Ctrl+I" => "Verifica voci e simboli · Ctrl+I",
+        "Unsaved" => "Non salvata",
+        "Dismiss" => "Chiudi",
+        "Address table" => "Indirizzi",
+        "New group" => "Nuovo gruppo",
+        "Add address" => "Aggiungi",
+        "Add scan results or drop a .CT file here." => {
+            "Aggiungi risultati o trascina qui un file .CT."
+        }
+        "Explore the example" => "Esplora l’esempio",
+        "Inspector" => "Dettagli",
+        "Select a table entry to view its address, type and live value." => {
+            "Seleziona una voce per vedere indirizzo, tipo e valore attuale."
+        }
+        "Discard unsaved edits?" => "Scartare le modifiche non salvate?",
+        "Cancel to save a copy first." => "Per salvare prima una copia, scegli Annulla.",
+        "Cancel" => "Annulla",
+        "Discard edits" => "Scarta modifiche",
+        "Entry" => "Voce",
+        "Table Lua" => "Lua della tabella",
+        "Find   Ctrl+F" => "Cerca  Ctrl+F",
+        "Clear" => "Pulisci",
+        "Expand all" => "Espandi tutto",
+        "Collapse all" => "Comprimi tutto",
+        "Description" => "Descrizione",
+        "Address" => "Indirizzo",
+        "Type" => "Tipo",
+        "Value" => "Valore",
+        "Add scan results or enter an address." => "Aggiungi risultati o inserisci un indirizzo.",
+        "No matching entries." => "Nessuna voce corrispondente.",
+        "(unnamed)" => "(senza nome)",
+        "Browse memory" => "Esplora memoria",
+        "Rename" => "Rinomina",
+        "Copy address" => "Copia indirizzo",
+        "Copy value" => "Copia valore",
+        "Copy resolved address" => "Copia indirizzo risolto",
+        "No entry selected." => "Nessuna voce selezionata.",
+        "Edit type & pointer" => "Tipo e puntatore",
+        "Remove new entry" => "Rimuovi voce",
+        "Offsets in table order" => "Offset in ordine di tabella",
+        "Revert entry" => "Ripristina voce",
+        "Read-only preview • first 8 KiB" => "Anteprima in sola lettura • primi 8 KiB",
+        "Read-only preview" => "Anteprima in sola lettura",
+        "Duplicate" => "Duplica",
+        "Group selection" => "Raggruppa selezione",
+        "Move up" => "Sposta su",
+        "Move down" => "Sposta giù",
+        "Move to" => "Sposta in",
+        "Top level" => "Livello principale",
+        "Group" => "Gruppo",
+        "Organize" => "Organizza",
+        "Undo edit" => "Annulla modifica",
+        "Create an empty top-level group" => "Crea un gruppo vuoto al livello principale",
+        "Ctrl+click to toggle rows · Shift+click for a range" => {
+            "Ctrl+clic per singole voci · Maiusc+clic per un intervallo"
+        }
+        "Group selection · Ctrl+G" => "Raggruppa selezione · Ctrl+G",
+        "Unavailable" => "Non disponibile",
+        "Watch limit reached. Other entries are saved without monitoring." => {
+            "Limite raggiunto. Le altre voci vengono salvate senza monitoraggio."
+        }
+        "Stop all" => "Ferma tutto",
+        "Stop watching" => "Interrompi",
+        "Watch value" => "Monitora valore",
+        "Stop a watch to free a slot" => "Interrompi un monitoraggio per liberare un posto",
+        "Unbind" => "Scollega",
+        "Session symbol" => "Simbolo di sessione",
+        "Hex base address" => "Base esadecimale",
+        "Bind" => "Associa",
+        "Use this address for this symbol across the current table until disconnect" => {
+            "Usa questo indirizzo per il simbolo in tutta la tabella fino alla disconnessione"
+        }
+        "Select a process in Scanner and click Use for table to watch this address." => {
+            "Seleziona un processo nello scanner e scegli Usa per tabella per monitorare l’indirizzo."
+        }
+        "Absolute addresses can change when a game restarts." => {
+            "Gli indirizzi assoluti possono cambiare al riavvio del gioco."
+        }
+        "Optional" => "Facoltativa",
+        "Hexadecimal address" => "Indirizzo esadecimale",
+        "e.g. 0x1234ABCD" => "es. 0x1234ABCD",
+        "Length in UTF-16 units" => "Lunghezza in unità UTF-16",
+        "Length in bytes" => "Lunghezza in byte",
+        "Add to table" => "Aggiungi alla tabella",
+        "Address too high to display a full row" => {
+            "Indirizzo troppo alto per mostrare una riga intera"
+        }
+        "Read only" => "Sola lettura",
+        "Refresh" => "Aggiorna",
+        "Changed" => "Variato",
+        "??  Unavailable" => "??  Non disponibile",
+        "Hex address" => "Indirizzo esadecimale",
+        "Go" => "Vai",
+        "Previous page" => "Pagina prima",
+        "Next page" => "Pagina dopo",
+        "Enter a hexadecimal address or right-click a scan result or table row and choose Browse memory." => {
+            "Inserisci un indirizzo esadecimale o fai clic destro su un risultato o una voce e scegli Esplora memoria."
+        }
+        "(empty)" => "(vuoto)",
+        "Add this absolute address and type to the current table" => {
+            "Aggiungi l’indirizzo assoluto e il tipo alla tabella corrente"
+        }
+        "Selected byte unavailable. Only private, writable game data is readable." => {
+            "Byte non disponibile. Si possono leggere solo i dati privati e scrivibili del gioco."
+        }
+        "The value crosses a page or mapping boundary. Choose Go to center the page here." => {
+            "Il valore attraversa più pagine o regioni. Scegli Vai per centrare qui la pagina."
+        }
+        "Text preview · up to 16 bytes or the first null terminator. Click the value to copy." => {
+            "Anteprima testo · fino a 16 byte o al primo byte nullo. Clic sul valore per copiarlo."
+        }
+        "Little-endian · Select a byte in either column. Click the value to copy." => {
+            "Little-endian · Seleziona un byte in una colonna. Clic sul valore per copiarlo."
+        }
+        "Memory viewer" => "Esplora memoria",
+        "Length" => "Lunghezza",
+        "code units" => "unità",
+        "Base address" => "Indirizzo base",
+        "Hex address, module or symbol" => "Indirizzo esadecimale, modulo o simbolo",
+        "Pointer chain" => "Catena di puntatori",
+        "Add offset" => "Aggiungi offset",
+        "No extra reads. The base expression gives the final address." => {
+            "L’espressione di base indica direttamente l’indirizzo finale."
+        }
+        "Read each pointer, then add its offset. Use hex or #decimal." => {
+            "A ogni puntatore si somma l’offset in esadecimale o #decimale."
+        }
+        "e.g. 20, -10 or stride*2" => "es. 20, -10 o stride*2",
+        "Up" => "Su",
+        "Down" => "Giù",
+        "Remove" => "Rimuovi",
+        "Apply" => "Applica",
+        "Find a script or declared symbol" => "Cerca uno script o un simbolo dichiarato",
+        "No literal declarations" => "Nessuna dichiarazione esplicita",
+        "Partial index" => "Indice parziale",
+        "1 row" => "1 voce",
+        "1 dependent row" => "1 voce dipendente",
+        "Ambiguous" => "Ambiguo",
+        "Table definition" => "Definizione CT",
+        "Possible source · Scripts remain inactive." => {
+            "Possibile origine · Gli script restano inattivi."
+        }
+        "Multiple scripts declare this name. None is selected automatically." => {
+            "Più script dichiarano questo nome. La scelta resta manuale."
+        }
+        "The table definition takes priority over these script declarations." => {
+            "La definizione nella tabella ha precedenza su queste dichiarazioni."
+        }
+        "Symbol" => "Simbolo",
+        "Graph" => "Grafo",
+        "Prev" => "Indietro",
+        "Next" => "Avanti",
+        "View graph" => "Mostra grafo",
+        "Sources" => "Origini",
+        "Uses" => "Utilizzi",
+        "Static links · No execution" => "Analisi statica · Nessuna esecuzione",
+        "Missing ID" => "ID mancante",
+        "Entry ID" => "ID voce",
+        "No indexed source" => "Nessuna origine rilevata",
+        "No indexed use" => "Nessun utilizzo rilevato",
+        "Find a script, call or target" => "Cerca uno script, una chiamata o una destinazione",
+        "Find a symbol, module or #ID" => "Cerca un simbolo, un modulo o un #ID",
+        "No matching symbols or IDs." => "Nessun simbolo o ID corrispondente.",
+        "Select the source for a preview or the target for the graph." => {
+            "Seleziona l’origine per l’anteprima o la destinazione per il grafo."
+        }
+        "No matching literal calls." => "Nessuna chiamata con valori espliciti corrispondente.",
+        "CT compatibility" => "Compatibilità CT",
+        "Entries" => "Voci",
+        "Close" => "Chiudi",
+        "Table Lua inactive" => "Lua inattivo",
+        "No matching symbols." => "Nessun simbolo corrispondente.",
+        "Select a symbol to inspect its dependencies and session binding." => {
+            "Seleziona un simbolo per vedere voci dipendenti e associazione di sessione."
+        }
+        "Quoted module" => "Modulo tra virgolette",
+        "Session binding" => "Associazione di sessione",
+        "Symbol or module" => "Simbolo o modulo",
+        "Use for table in Scanner enables session bindings." => {
+            "Scegli Usa per tabella nello scanner per associare i simboli."
+        }
+        "Quoted filenames require a unique mapped module." => {
+            "Il nome tra virgolette deve indicare un solo modulo caricato."
+        }
+        "Rows with a current value from an active watch or game monitor" => {
+            "Voci con un valore attuale dal monitoraggio o dal gioco"
+        }
+        "Select an entry to open it in the inspector." => {
+            "Seleziona una voce per aprirne i dettagli."
+        }
+        "Live" => "Attive",
+        "Find a symbol or definition" => "Cerca un simbolo o una definizione",
+        "Find an entry, address or diagnostic" => "Cerca una voce, un indirizzo o un errore",
+        "Standalone" => "Autonome",
+        "External" => "Esterne",
+        "Unsupported" => "Non supportate",
+        "Scripts" => "Script",
+        "Groups" => "Gruppi",
+        "Exact" => "Esatto",
+        "Between" => "Intervallo",
+        "Unchanged" => "Invariato",
+        "Increased" => "Aumentato",
+        "Decreased" => "Diminuito",
+        "Restore a scan and discard later steps" => {
+            "Ripristina una scansione e scarta i passaggi successivi"
+        }
+        " · unaligned" => " · non allineata",
+        "Clear history" => "Svuota cronologia",
+        "Select a game first" => "Seleziona prima un gioco",
+        "Scan already running" => "Scansione già in corso",
+        "Use the same type and alignment for Next scan" => {
+            "Mantieni tipo e allineamento per la scansione successiva"
+        }
+        "Unknown" => "Sconosciuto",
+        "Run a first scan" => "Esegui una prima scansione",
+        "Scan cancelled. Previous results kept." => {
+            "Scansione annullata. I risultati precedenti sono disponibili."
+        }
+        "Scan worker stopped unexpectedly" => "La scansione si è interrotta in modo imprevisto",
+        "Process" => "Processo",
+        "Select a game" => "Seleziona gioco",
+        "Game name or PID" => "Nome del gioco o PID",
+        "No matching process" => "Nessun processo corrispondente",
+        "Use for table" => "Usa per tabella",
+        "Memory" => "Memoria",
+        "Open memory viewer · Ctrl+M" => "Esplora memoria · Ctrl+M",
+        "Disconnect" => "Disconnetti",
+        "Value scanner" => "Scanner valori",
+        "Limit" => "Limite",
+        "MiB of address space per snapshot. Undo and the current search may coexist." => {
+            "MiB di memoria per istantanea. La cronologia richiede memoria aggiuntiva."
+        }
+        "of matching pages" => "di pagine con risultati",
+        "Choose Exact or Between for a first scan, or narrow existing matches" => {
+            "Scegli Esatto o Intervallo per iniziare, oppure filtra i risultati"
+        }
+        "Minimum" => "Minimo",
+        "Maximum" => "Massimo",
+        "Exact value · e.g. 1.125" => "Valore esatto · es. 1.125",
+        "Exact value · e.g. 1.00025" => "Valore esatto · es. 1.00025",
+        "Search text" => "Testo da cercare",
+        "Exact value" => "Valore esatto",
+        "Unknown initial value" => "Valore sconosciuto",
+        "Unaligned" => "Non allineata",
+        "Check every byte. This may find more results and take longer." => {
+            "Controlla ogni byte. Può trovare più risultati e richiedere più tempo."
+        }
+        "Case sensitive" => "Distingui maiuscole e minuscole",
+        "First scan" => "Prima scansione",
+        "Start over with an exact value, inclusive interval or unknown value" => {
+            "Ricomincia con valore esatto, intervallo inclusivo o valore sconosciuto"
+        }
+        "Next scan" => "Successiva",
+        "Filter the previous results" => "Filtra i risultati precedenti",
+        "Undo" => "Indietro",
+        "Scan results" => "Risultati",
+        "Searching…" => "Ricerca in corso…",
+        "Select a process above to start scanning." => "Seleziona un processo per iniziare.",
+        "Run First scan to see matching addresses." => {
+            "Avvia Prima scansione per trovare gli indirizzi."
+        }
+        "1 match" => "1 risultato",
+        "Restore the previous type and alignment to refine, or start a new scan." => {
+            "Ripristina tipo e allineamento per filtrare o avvia una nuova scansione."
+        }
+        "Snapshot ready. Use Next scan to narrow the results." => {
+            "Istantanea pronta. Scegli Successiva per filtrare i risultati."
+        }
+        "No matches. Undo or run a new first scan." => {
+            "Nessun risultato. Torna indietro o avvia una nuova scansione."
+        }
+        "Previous" => "Prima",
+        "At scan" => "Alla scansione",
+        "Resource" => "Risorsa",
+        "Select for table · Shift+click for a range" => {
+            "Seleziona per la tabella · Maiusc+clic per un intervallo"
+        }
+        "Find entries · Ctrl+F" => "Cerca voci · Ctrl+F",
+        "Clear filter · Esc" => "Rimuovi filtro · Esc",
+        "Previous match · Shift+Enter" => "Precedente · Maiusc+Invio",
+        "Next match · Enter" => "Seguente · Invio",
+        "Focus value · Ctrl+L" => "Seleziona valore · Ctrl+L",
+        "Enter to select this process" => "Invio per scegliere il processo",
+        "Capture a baseline, then change the value in game." => {
+            "Crea un’istantanea e cambia il valore nel gioco."
+        }
+        "Compare with the last scan. No value needed." => {
+            "Confronto con l’ultima scansione, senza inserire valori."
+        }
+        "Choose Exact, Between or Unknown to start over." => {
+            "Per ricominciare scegli Esatto, Intervallo o valore sconosciuto."
+        }
+        "All" => "Tutti",
+        "Select all results" => "Seleziona tutti i risultati",
+        "Narrow the results to 256 or fewer to select all." => {
+            "Riduci i risultati a 256 o meno per selezionarli tutti."
+        }
+        "Select up to 256 results at a time." => {
+            "Puoi selezionare fino a 256 risultati alla volta."
+        }
+        "No human nation" => "Nessuna nazione umana",
+        "Connect" => "Connetti",
+        "Start the native Linux game, then refresh." => "Avvia il gioco Linux e aggiorna l’elenco.",
+        "Waiting for a game with a human player…" => {
+            "In attesa di una partita con un giocatore umano…"
+        }
+        "Gold" => "Oro",
+        "Fire gems" => "Gemme di fuoco",
+        "Air gems" => "Gemme d’aria",
+        "Blood slaves" => "Schiavi di sangue",
+        "1 byte · signed" => "1 byte · con segno",
+        "1 byte · unsigned" => "1 byte · senza segno",
+        "2 bytes · signed" => "2 byte · con segno",
+        "2 bytes · unsigned" => "2 byte · senza segno",
+        "4 bytes · signed" => "4 byte · con segno",
+        "4 bytes · unsigned" => "4 byte · senza segno",
+        "8 bytes · signed" => "8 byte · con segno",
+        "8 bytes · unsigned" => "8 byte · senza segno",
+        "Text · UTF-8" => "Testo · UTF-8",
+        "Text · UTF-16LE" => "Testo · UTF-16LE",
+        "Fixed 64 · x100000" => "Fisso 64 · x100000",
+        "Fixed 32 · x100000" => "Fisso 32 · x100000",
+        "Fixed 32 · x1000" => "Fisso 32 · x1000",
+        "whole part" => "parte intera",
+        "raw hex" => "esadecimale grezzo",
+        "to" => "a",
+        "Unsupported type" => "Tipo non supportato",
+        "Unsupported value type" => "Tipo di valore non supportato",
+        "Auto Assembler · preserved, never executed" => {
+            "Auto Assembler · conservato senza esecuzione"
+        }
+        "Minimum exceeds maximum" => "Il minimo supera il massimo",
+        "Invalid minimum" => "Minimo non valido",
+        "Invalid maximum" => "Massimo non valido",
+        "Enter a hexadecimal address" => "Inserisci un indirizzo esadecimale",
+        "Address exceeds 64 bits" => "L’indirizzo supera 64 bit",
+        "Invalid address range" => "Intervallo di indirizzi non valido",
+        "Invalid length" => "Lunghezza non valida",
+        "Text must occupy 1–4096 bytes" => "Il testo deve occupare da 1 a 4096 byte",
+        "No parent address" => "Indirizzo della voce superiore mancante",
+        "Missing or oversized address" => "Indirizzo mancante o troppo lungo",
+        "Address too long" => "Indirizzo troppo lungo",
+        "Address chain too long" => "Catena di indirizzi troppo lunga",
+        "Missing address base" => "Indirizzo di base mancante",
+        "Null base address" => "Indirizzo base nullo",
+        "Unknown target pointer width" => "Dimensione dei puntatori sconosciuta",
+        "Unsupported address expression" => "Espressione di indirizzo non supportata",
+        "Unexpected address suffix" => "Suffisso dell’indirizzo non valido",
+        "Unexpected relative address suffix" => "Suffisso dell’indirizzo relativo non valido",
+        "Unclosed pointer bracket" => "Parentesi quadra non chiusa",
+        "Unclosed module name" => "Nome modulo senza virgolette di chiusura",
+        "Unclosed address group" => "Parentesi non chiusa nell’indirizzo",
+        "Unclosed numeric group" => "Parentesi non chiusa nell’espressione numerica",
+        "Missing symbol name" => "Nome del simbolo mancante",
+        "Symbol name is interpreted as a number" => {
+            "Il nome del simbolo viene interpretato come numero"
+        }
+        "Expected a module filename" => "Inserisci il nome del file del modulo",
+        "Expected hexadecimal digits" => "Inserisci cifre esadecimali",
+        "Expected decimal digits after #" => "Inserisci cifre decimali dopo #",
+        "Missing offset" => "Offset mancante",
+        "Offset too long" => "Offset troppo lungo",
+        "Offset too large" => "Offset troppo grande",
+        "Offset overflow" => "Offset fuori intervallo",
+        "Unexpected offset suffix" => "Suffisso dell’offset non valido",
+        "Invalid address after offset" => "Indirizzo non valido dopo l’offset",
+        "Address overflow" => "Indirizzo fuori intervallo",
+        "Address expression too complex" => "Espressione di indirizzo troppo complessa",
+        "Address nested too deeply" => "Troppi livelli di annidamento nell’indirizzo",
+        "Too many relative entries" => "Troppe voci relative",
+        "Script addresses are unsupported" => "Indirizzi definiti da script non supportati",
+        "Enter a decimal number using a dot" => "Usa il punto come separatore decimale",
+        "Enter a finite float" => "Inserisci un numero finito a precisione singola",
+        "Enter a finite double" => "Inserisci un numero finito a doppia precisione",
+        "Enter between 1 and 4096 encoded bytes" => "Inserisci da 1 a 4096 byte codificati",
+        "Snapshot limit must be 1–4096 MiB" => {
+            "Il limite dell’istantanea deve essere tra 1 e 4096 MiB"
+        }
+        "All candidate addresses are unavailable" => "Nessun indirizzo candidato disponibile",
+        "Game exited or replaced its address space" => "Gioco chiuso o spazio di memoria cambiato",
+        "No region could be read" => "Nessuna regione leggibile",
+        "Select at least one result" => "Seleziona almeno un risultato",
+        "Choose a group" => "Scegli un gruppo",
+        "Choose a new file name in a writable directory" => {
+            "Scegli un nuovo nome in una cartella scrivibile"
+        }
+        "Expected a UTF-8 XML table" => "È richiesta una tabella XML in UTF-8",
+        "File exceeds 64 MiB" => "Il file supera 64 MiB",
+        "Expected a CheatTable root" => "L’elemento radice deve essere CheatTable",
+        "Missing configuration directory" => "Cartella di configurazione non disponibile",
+        "Settings file too large" => "File delle preferenze troppo grande",
+        _ => s,
+    }
+}
+
+/// Translate diagnostics emitted by the core without touching CT contents.
+pub fn diagnostic(message: &str) -> String {
+    if !italian() {
+        return message.to_owned();
+    }
+    if message.contains(": ") {
+        return message
+            .split(": ")
+            .map(diagnostic)
+            .collect::<Vec<_>>()
+            .join(": ");
+    }
+    for (prefix, translated) in [
+        ("Invalid value for ", "Valore non valido per "),
+        ("Invalid offset at step ", "Offset non valido al passaggio "),
+        ("Unknown numeric symbol ", "Simbolo numerico sconosciuto "),
+        ("Unknown module or symbol ", "Modulo o simbolo sconosciuto "),
+        ("Ambiguous module ", "Modulo ambiguo "),
+        ("Cyclic symbol ", "Riferimento ciclico al simbolo "),
+        (
+            "Duplicate or incomplete table symbol ",
+            "Simbolo duplicato o incompleto ",
+        ),
+        ("Invalid definition of ", "Definizione non valida di "),
+        (
+            "Missing or oversized definition of ",
+            "Definizione mancante o troppo lunga per ",
+        ),
+        ("Null pointer at ", "Puntatore nullo a "),
+        (
+            "Outside readable game data at ",
+            "Fuori dai dati leggibili del gioco a ",
+        ),
+        ("Cannot read ", "Impossibile leggere "),
+    ] {
+        if let Some(rest) = message.strip_prefix(prefix) {
+            return format!("{translated}{}", tr(rest));
+        }
+    }
+    if let Some(n) = message.strip_suffix(" nested entries") {
+        return format!("{n} voci annidate");
+    }
+    if tr(message) != message {
+        return tr(message).to_owned();
+    }
+    if let Some(name) = message.strip_prefix("Unsupported type · ") {
+        return format!("Tipo non supportato · {name}");
+    }
+    for kind in cheat_star::scan::Kind::ALL {
+        let Some(details) = message
+            .strip_prefix(kind.name())
+            .and_then(|s| s.strip_prefix(" · "))
+        else {
+            continue;
+        };
+        let mut result = tr(kind.name()).to_owned();
+        for part in details.split(" · ") {
+            result.push_str(" · ");
+            let (prefix, data) = [
+                ("symbol or module ", "simbolo o modulo "),
+                ("module ", "modulo "),
+                ("table ", "tabella "),
+            ]
+            .into_iter()
+            .find_map(|(prefix, localized)| part.strip_prefix(prefix).map(|name| (localized, name)))
+            .unwrap_or(("", part));
+            result.push_str(prefix);
+            result.push_str(data);
+        }
+        return result;
+    }
+    message.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn translation_scope_keeps_data_and_technical_names() {
+        with_language(Language::Italian, || {
+            assert_eq!(tr("Open table"), "Apri");
+            assert_eq!(
+                diagnostic("Invalid minimum: Invalid value for 4 bytes · signed"),
+                "Minimo non valido: Valore non valido per 4 byte · con segno"
+            );
+            assert_eq!(
+                diagnostic("4 bytes · unsigned · symbol or module base"),
+                "4 byte · senza segno · simbolo o modulo base"
+            );
+            assert_eq!(
+                with_language(Language::English, || tr("Open table")),
+                "Open table"
+            );
+            assert_eq!(tr("Open table"), "Apri");
+        });
+        assert_eq!(tr("Open table"), "Open table");
+    }
+}

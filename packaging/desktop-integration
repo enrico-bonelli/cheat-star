@@ -1,0 +1,59 @@
+#!/bin/sh
+# Install a self-contained user copy so the launcher also works without FUSE.
+set -eu
+fail() { echo "$*" >&2; exit 1; }
+case ${XDG_DATA_HOME-} in
+    /*) data=$XDG_DATA_HOME ;;
+    *) data=${HOME:?}/.local/share ;;
+esac
+case "$data" in
+    /*) ;;
+    *) fail "An absolute home directory is required" ;;
+esac
+# Desktop Exec has its own quoting, backslash and field-code rules.
+case "$data" in
+    *[[:cntrl:]]*|*'"'*|*'\'*|*'$'*|*'%'*|*'`'*) fail "Unsupported desktop path: $data" ;;
+esac
+dir=$data/cheat-star
+entry=$data/applications/cheat-star.desktop
+marker=X-Cheat-Star-Managed=true
+if [ -L "$dir" ] || [ -L "$entry" ]; then
+    fail "Refusing to replace a symlink"
+fi
+if [ -e "$entry" ]; then
+    [ -f "$entry" ] && grep -Fxq "$marker" "$entry" || fail "Unmanaged launcher: $entry"
+fi
+if [ -e "$dir" ]; then
+    [ -f "$dir/.managed" ] && [ ! -L "$dir/.managed" ] &&
+        grep -Fxq "$marker" "$dir/.managed" || fail "Unmanaged directory: $dir"
+fi
+case ${1-} in
+    --install-desktop)
+        usr=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+        mkdir -p "$data/applications" "$dir"
+        tmp=$(mktemp -d "$data/.cheat-star.XXXXXXXX")
+        trap 'rm -rf -- "$tmp"' EXIT
+        printf '%s\n' "$marker" > "$tmp/.managed"
+        cp "$usr/bin/cheat-star" "$tmp/cheat-star"
+        cp "$usr/share/icons/hicolor/256x256/apps/cheat-star.png" "$tmp/cheat-star.png"
+        cp "$usr/share/doc/cheat-star/"* "$tmp/"
+        {
+            grep -vE '^(Exec|Icon)=' "$usr/share/applications/cheat-star.desktop"
+            printf 'Exec="%s/cheat-star" %%f\nIcon=%s/cheat-star.png\n%s\n' "$dir" "$dir" "$marker"
+        } > "$tmp/launcher"
+        for name in .managed LICENSE README.md THIRD-PARTY.txt cheat-star.png cheat-star; do
+            mv -fT "$tmp/$name" "$dir/$name"
+        done
+        mv -fT "$tmp/launcher" "$entry"
+        echo "Installed $entry" ;;
+    --uninstall-desktop)
+        rm -f -- "$entry"
+        if [ -d "$dir" ]; then
+            for name in LICENSE README.md THIRD-PARTY.txt cheat-star.png cheat-star .managed; do
+                rm -f -- "$dir/$name"
+            done
+            rmdir "$dir" 2>/dev/null || echo "Kept other files in $dir"
+        fi
+        echo "Removed Cheat Star launcher" ;;
+    *) exit 2 ;;
+esac

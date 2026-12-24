@@ -1,0 +1,5 @@
+/target/
+*.ct
+*.CT
+!examples/*.CT
+/dist/

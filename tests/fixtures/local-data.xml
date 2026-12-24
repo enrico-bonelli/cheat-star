@@ -1,0 +1,14 @@
+<CheatTable><CheatEntries><CheatEntry><ID>41</ID><AssemblerScript>[ENABLE]
+alloc(Pool,8)
+label(Item)
+registersymbol(Item)
+Pool:
+Item: dd 1,2
+{$lua}
+assert(writeInteger==nil and readByte('Item+8')==nil)
+print(readInteger('Item'),readInteger('Item+4'))
+{$asm}
+[DISABLE]
+unregistersymbol(Item)
+dealloc(Pool)
+</AssemblerScript></CheatEntry></CheatEntries></CheatTable>

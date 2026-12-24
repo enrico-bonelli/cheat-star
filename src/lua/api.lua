@@ -1,0 +1,614 @@
+-- Cheat Star's offline CE adapter. Private construction helpers never enter _ENV.
+local host, rows, version, lifecycle, timers, clock, addresses, types, addressList, dropdowns, virtual, search, custom, hotkeys, streams = ...
+local env = {
+  _VERSION = _VERSION, assert = assert, error = error, ipairs = ipairs,
+  pairs = pairs, next = next, select = select, tonumber = tonumber,
+  tostring = tostring, type = type, rawequal = rawequal, rawget = rawget,
+  math = math, table = table, string = string, utf8 = utf8,
+  syntaxcheck = false,
+  vtByte = 0, vtWord = 1, vtDword = 2, vtQword = 3, vtSingle = 4,
+  vtDouble = 5, vtString = 6, vtUnicodeString = 7, vtByteArray = 8, vtBinary = 9,
+  vtAutoAssembler = 11, vtPointer = 12, vtCustom = 13, vtCodePageString = 16,
+}
+string.dump = nil
+env._G = env
+local function checked(...)
+  host.check()
+  return ...
+end
+env.pcall = function(...) return checked(pcall(...)) end
+env.xpcall = function(...) return checked(xpcall(...)) end
+-- Keep the standard Lua globals case-sensitive. CE registers its own
+-- functions under both first-letter spellings, including legacy names.
+local standard = {}
+for k in pairs(env) do standard[k] = true end
+env.getOpenedProcessID = function() return 0 end
+env.showMessage = function(...)
+  local n = select('#', ...)
+  if n > 0 then host.print('[showMessage] '..tostring(select(n, ...))) end
+end
+env.print = function(...)
+  local parts = {}
+  for i = 1, select('#', ...) do parts[i] = tostring(select(i, ...)) end
+  host.print(table.concat(parts, '\t'))
+end
+local function resolve(value, localProcess)
+  if localProcess then error('Local process unavailable offline', 2) end
+  if math.type(value) == 'integer' then return value end
+  return host.resolve(value)
+end
+local strictLookup = true
+env.errorOnLookupFailure = function(enabled)
+  if type(enabled)~='boolean' then error('Expected boolean lookup mode', 2) end
+  local previous = strictLookup
+  strictLookup = enabled
+  return previous
+end
+env.getAddress = function(value, localProcess)
+  if strictLookup or localProcess or type(value)~='string' then return resolve(value, localProcess) end
+  local ok, at = env.pcall(resolve, value)
+  if ok then return at end
+  return 0
+end
+env.getAddressSafe = function(...)
+  local ok, value = env.pcall(resolve, ...)
+  if ok then return value end
+  return nil
+end
+env.registerSymbol = function(name, value)
+  host.register(name, resolve(value))
+end
+env.unregisterSymbol = host.unregister
+env.getNameFromAddress = function(value, modules, symbols, sections)
+  if sections then error('Section names unavailable offline', 2) end
+  return host.describe(resolve(value), modules~=false, symbols~=false)
+end
+
+-- Bind reads to the executing block or callback installer. memrec is mutable
+-- and for hooks describes the target, which may be a different record.
+local readOwner
+local function callAs(owner, fn, ...)
+  if not host.localBytes then return pcall(fn, ...) end
+  local previous = readOwner
+  readOwner = owner
+  local ok, result = pcall(fn, ...)
+  readOwner = previous
+  return ok, result
+end
+
+if host.width then
+  env.enumModules = function(pid)
+    if pid~=nil and pid~=0 then error('Process IDs unavailable offline', 2) end
+    return host.modules()
+  end
+  env.getMemoryRegion = function(value)
+    local at=env.getAddressSafe(value)
+    if not at or at<=0 then return nil end
+    return host.region(at)
+  end
+  env.inModule = function(value)
+    local at=env.getAddressSafe(value)
+    return at~=nil and at>0 and host.inModule(at)
+  end
+  env.getModuleSize = function(name) return host.moduleSize(name) end
+  env.targetIs64Bit = function() return host.width == 8 end
+  env.readString = function(address, limit, wide)
+    local at = env.getAddressSafe(address)
+    if not at or at <= 0 then return nil end
+    return host.text(at, limit or 50, not not wide)
+  end
+end
+
+if host.width or host.localBytes then
+  local integer = math.tointeger
+  local unpack, byte = string.unpack, string.byte
+  local function bytes(address, count)
+    if host.localBytes then
+      local cycle = readOwner and readOwner.cycle
+      if not cycle or cycle.closed or not cycle.localLine or type(address) ~= 'string' then return nil end
+      if type(count) ~= 'number' or not integer(count) then error('Expected integer byte count', 3) end
+      return host.localBytes(readOwner.index, cycle.localLine, address, count)
+    end
+    local at = env.getAddressSafe(address)
+    if not at or at <= 0 then return nil end
+    return host.bytes(at, count)
+  end
+  local function scalar(width, format, signedFormat)
+    return function(address, signed)
+      local data = bytes(address, width)
+      if not data then return nil end
+      return (unpack(signed and signedFormat or format, data))
+    end
+  end
+  env.readShortInteger = scalar(1, '<I1', '<i1')
+  env.readByte = env.readShortInteger
+  env.readSmallInteger = scalar(2, '<I2', '<i2')
+  env.readInteger = scalar(4, '<I4', '<i4')
+  env.readQword = scalar(8, '<i8')
+  if host.width then env.readPointer = host.width == 8 and env.readQword or scalar(4, '<I4') end
+  env.readFloat = scalar(4, '<f')
+  env.readDouble = scalar(8, '<d')
+  env.readBytes = function(address, count, asTable)
+    if host.localBytes and count == false then error('Expected integer byte count', 2) end
+    local data = bytes(address, count or 1)
+    if not data then return nil end
+    if asTable then return {byte(data, 1, #data)} end
+    return byte(data, 1, #data)
+  end
+end
+
+-- Only explicit simulations have a patch function. It accepts bytes for
+-- existing spans of the per-run image and cannot open a process or file.
+if host.patch then
+  env.cheatStarSimulation = true
+  local pack, char, unpack = string.pack, string.char, table.unpack
+  local integer = math.tointeger
+  local function patch(address, data)
+    host.patch(resolve(address), data)
+    return true
+  end
+  env.writeString = function(address, text, wide)
+    if type(text) ~= 'string' then error('Expected string', 2) end
+    return patch(address, host.encodeString(text, not not wide))
+  end
+  env.writeBytes = function(address, ...)
+    local n, values = select('#', ...), ...
+    if n == 1 and type(values) == 'table' then
+      n = rawlen(values)
+      for k in next, values do
+        if type(k) ~= 'number' or not integer(k) or k < 1 or k > n then
+          error('Expected dense byte list', 2)
+        end
+      end
+    else
+      values = {...}
+    end
+    if n < 1 or n > 4096 then error('Expected 1..4096 bytes', 2) end
+    for i = 1, n do
+      local v = rawget(values, i)
+      if type(v) ~= 'number' or not integer(v) or v < 0 or v > 255 then error('Invalid byte', 2) end
+    end
+    patch(address, char(unpack(values, 1, n)))
+    return n
+  end
+  local function scalar(signed, unsigned)
+    return function(address, value)
+      if type(value) ~= 'number' then error('Expected number', 2) end
+      return patch(address, pack(unsigned and value >= 0 and unsigned or signed, value))
+    end
+  end
+  env.writeShortInteger = scalar('<i1', '<I1')
+  env.writeByte = env.writeShortInteger
+  env.writeSmallInteger = scalar('<i2', '<I2')
+  env.writeInteger = scalar('<i4', '<I4')
+  env.writeQword = scalar('<i8')
+  env.writePointer = host.width == 8 and env.writeQword or env.writeInteger
+  env.writeFloat = scalar('<f')
+  env.writeDouble = scalar('<d')
+  env.memoryrecord_setValue = function(r, value) r.Value = value end
+end
+
+local function proxy(data, fallback, assign, length)
+  return setmetatable({}, {
+    __index = function(_, k)
+      local value = data[k]
+      if value ~= nil then return value end
+      if fallback then return fallback(k) end
+    end,
+    __newindex = assign or function() error('Read-only Cheat Star record', 2) end,
+    __len = length or function() return data.Count or 0 end,
+    __metatable = false,
+  })
+end
+local function method(owner, fn)
+  return function(first, ...)
+    if first == owner then return fn(...) end
+    return fn(first, ...)
+  end
+end
+local tree = addressList(host, rows, env, proxy, method, version)
+local records = tree.records
+local attachAddress = addresses(host, proxy, method)
+local attachType, setType = types(env, proxy, method, host.width)
+local attachList, getListProperty, setListProperty, copyList, stringList =
+  dropdowns(env, proxy, method, tree.row, tree.findName)
+if host.width then search(env, host, proxy, method, stringList) end
+local toInteger = math.tointeger
+local change, readValue, writeCustom, current, invoke
+local cycles = {}
+local scope = lifecycle(function() return current end)
+-- Keep the two CE event globals in managed slots, so every assignment,
+-- including replacement by a different cycle, goes through scope.assign.
+local hooks = {}
+setmetatable(env, {
+  __index=hooks, __metatable=false,
+  __newindex=function(target, key, value)
+    if key == 'onMemRecPreExecute' or key == 'onMemRecPostExecute' then
+      scope.assign(hooks, key, value)
+    else
+      rawset(target, key, value)
+    end
+  end,
+})
+
+local emptyHotkeys = proxy({})
+local unpackKeys = table.unpack
+local xmlBindings = setmetatable({}, {__mode="k"})
+local function bindingProxy(data, codes)
+  local state = {}
+  local obj = proxy(data, function(k)
+    if k == 'Keys' then return {unpackKeys(codes)} end
+  end, function(_, k, value)
+    if not state.assign then error('XML hotkey requires --allow-hotkey',2) end
+    state.assign(k,value)
+  end)
+  state.data = data
+  xmlBindings[obj] = state
+  return obj
+end
+local function attachHotkeys(row, record)
+  local bindings = row.bindings
+  row.bindings = nil
+  row.HotkeyCount, row.Hotkey = 0, emptyHotkeys
+  if bindings then
+    local items, count = {}, #bindings
+    for i, info in ipairs(bindings) do
+      local codes = info.Keys
+      local data = {ID=info.ID, Owner=record, Action=info.Action, action=info.Action,
+                    Value=info.Value, value=info.Value, Description=info.Description}
+      items[i-1] = bindingProxy(data, codes)
+    end
+    row.HotkeyCount = count
+    row.Hotkey = proxy(items, nil, nil, function() return count end)
+  end
+  row.getHotkeyCount = function() return row.HotkeyCount end
+  row.getHotkey = method(record, function(i) return row.Hotkey[i] end)
+  row.getHotkeyByID = method(record, function(id)
+    if type(id) ~= 'number' then return end
+    for i=0,row.HotkeyCount-1 do
+      if row.Hotkey[i].ID == id then return row.Hotkey[i] end
+    end
+  end)
+end
+
+local function makeRecord(row, index, nested)
+  row.Child = proxy({}, function(i)
+    if type(i) == 'number' and i >= 0 and i < row.Count then return nested[i] end
+  end, nil, function() return row.Count end)
+  local function address()
+    if row.Index == nil then error('Missing memory record', 2) end
+    return host.current(index, false)
+  end
+  local record, lastValue, notifying
+  row.IsReadable = false
+  local function value(numerical)
+    if row.IsGroupHeader or row.IsAddressGroupHeader then error('Groups have no value', 2) end
+    local ok, result, decimal = pcall(readValue, index, row)
+    row.IsReadable = ok
+    if not ok then error(result, 0) end
+    local old = lastValue
+    lastValue = result
+    if old ~= nil and old ~= result and row.OnValueChanged and not notifying then
+      notifying = true
+      local owner = scope.owner(row, 'OnValueChanged')
+      local success, err
+      if owner then
+        local callback = row.OnValueChanged
+        success, err = pcall(invoke, owner, function() return callback(record, old, result) end, nil, 'OnValueChanged')
+      else
+        success, err = callAs(nil, row.OnValueChanged, record, old, result)
+      end
+      notifying = false
+      host.check()
+      if not success then error(err, 0) end
+    end
+    if numerical then return tonumber(decimal or result) end
+    return result
+  end
+  record = proxy(row, function(k)
+    if type(k) == 'number' then return nested[k] end
+    if k == 'CurrentAddress' then return address() end
+    if host.value and k == 'Value' then return value() end
+    if host.value and k == 'NumericalValue' then return value(true) end
+    if k == 'Value' or k == 'NumericalValue' then
+      error('Live property unavailable offline: '..k, 2)
+    end
+    return getListProperty(row, k)
+  end, function(_, k, value)
+    if k == 'Active' then
+      change(index, value)
+    elseif k == 'Parent' then
+      tree.reparent(record, value)
+    elseif k == 'IsGroupHeader' or k == 'IsAddressGroupHeader' then
+      if type(value) ~= 'boolean' or row.Script or row.Type == 11 then error('Invalid group flag', 2) end
+      if value then
+        row.IsGroupHeader, row.IsAddressGroupHeader = k == 'IsGroupHeader', k == 'IsAddressGroupHeader'
+      else
+        row[k] = false
+        if row.VarType == 'Group' and not row.IsGroupHeader and not row.IsAddressGroupHeader then
+          row.Type, row.VarType, row.VariableType = 2, '4 Bytes', '4 Bytes'
+        end
+      end
+    elseif k == 'Address' then
+      row.setAddress(value)
+    elseif k == 'OffsetCount' then
+      row.setOffsetCount(value)
+    elseif k == 'Type' or k == 'VarType' or k == 'VariableType' or k == 'CustomTypeName' then
+      setType(row, k, value)
+    elseif host.writeRecord and (k == 'Value' or k == 'NumericalValue') then
+      if type(value) ~= 'string' and type(value) ~= 'number' then error('Expected number or text', 2) end
+      if row.IsGroupHeader or row.IsAddressGroupHeader then error('Groups have no value', 2) end
+      if writeCustom(index,row,value) then return end
+      if type(value) == 'number' then value = toInteger(value) or error('Expected integer', 2) end
+      host.writeRecord(index, row, tostring(value), k == 'NumericalValue')
+    elseif k == 'ShowAsBinary' and row.Type == 9 then
+      if type(value) ~= 'boolean' then error('Expected boolean ShowAsBinary', 2) end
+      row.ShowAsBinary = value
+    elseif k == 'ShowAsSigned' or k == 'ShowAsHex' then
+      if type(value) ~= 'boolean' then error('Expected boolean '..k, 2) end
+      local limit = k == 'ShowAsHex' and 5 or 3
+      if not row.Type or (row.Type > limit and not (k == 'ShowAsHex' and row.Type == 8)) then error('Unsupported format for this record', 2) end
+      row[k] = value
+    elseif k == 'Description' then
+      if type(value) ~= 'string' then error('Expected string Description', 2) end
+      tree.rename(record, value)
+    elseif k == 'Color' then
+      local color = toInteger(value)
+      if not color or color < -0x80000000 or color > 0xffffffff then error('Invalid Color', 2) end
+      row.Color = color
+    elseif k == 'NoCheckbox' then
+      if type(value) ~= 'boolean' then error('Expected boolean NoCheckbox', 2) end
+      row.NoCheckbox = value
+    elseif k == 'OnActivate' or k == 'OnDeactivate' or k == 'OnValueChanged' then
+      if value ~= nil and type(value) ~= 'function' then error('Expected callback or nil', 2) end
+      scope.assign(row, k, value, k == 'OnValueChanged' and function() lastValue = nil end or nil)
+    elseif not setListProperty(row, k, value) then
+      error('Read-only Cheat Star record', 2)
+    end
+  end)
+  row.getActive = function() return row.Active end
+  row.setActive = method(record, function(value) return change(index, value) end)
+  attachType(row, record)
+  attachList(row)
+  row.getScript = function() return row.Script end
+  if host.value then row.getValue = function() return value() end end
+  if host.writeRecord then row.setValue = method(record, function(v) record.Value = v end) end
+  row.getCurrentAddress = address
+  row.getDescription = function() return row.Description end
+  row.setDescription = method(record, function(name) record.Description = name end)
+  attachHotkeys(row, record)
+  attachAddress(row, record, index)
+  row.getChild = method(record, function(i) return row.Child[i] end)
+  row.getChildCount = function() return row.Count end
+  return record
+end
+tree.start(makeRecord, copyList)
+
+env.memoryrecord_getID = function(r) return r.ID end
+env.memoryrecord_getDescription = function(r) return r.Description end
+env.memoryrecord_setDescription = function(r,name) r.Description = name end
+env.memoryrecord_setColor = function(r,color) r.Color = color end
+env.memoryrecord_getAddress = function(r)
+  local at = r.CurrentAddress
+  if r.OffsetCount == 0 then return at end
+  local path = {host.current(tree.slot(r), true)}
+  for i = 0, r.OffsetCount-1 do path[i+2] = r.Offset[i] end
+  return at, path
+end
+env.memoryrecord_setAddress = function(r, address, ...) r.setAddress(address, {...}) end
+env.memoryrecord_getType = function(r) return r.Type end
+env.memoryrecord_getScript = function(r) return r.Script end
+env.memoryrecord_getValue = function(r) return r.Value end
+env.memoryrecord_isActive = function(r) return r.Active end
+-- Transitions and callbacks live only in this VM. The caller precompiled
+-- every allowed script. No lookup can add a program to the private map.
+local chunks, changes, depth = 0, 0, 0
+local busy, order, path = {}, {}, {}
+local join = table.concat
+local closing
+local function selector(index)
+  return 'Record #'..tostring(rows[index+1].ID)..'@'..index
+end
+local function origin(owner)
+  return owner and (selector(owner.index)..' '..owner.label) or 'Table block at line 1'
+end
+invoke = function(owner, callback, sender, event)
+  scope.check()
+  local caller, syntax, previous = env.memrec, env.syntaxcheck, current
+  current = owner
+  env.memrec, env.syntaxcheck = owner and records[owner.index] or nil, false
+  host.enter()
+  local ok, result = callAs(owner, function()
+    if owner and owner.part then host.bind(owner.index, owner.part) end
+    return callback(sender)
+  end)
+  env.memrec, env.syntaxcheck, current = caller, syntax, previous
+  host.leave()
+  host.check()
+  if not ok or scope.failure then
+    scope.raise(event..' ('..origin(owner)..')', result)
+  end
+  return result
+end
+readValue, writeCustom = custom(host,env,proxy,method,scope,invoke)
+streams(host,env,method)
+local virtuals, timerOwner, finish = virtual(host, method, stringList, scope, invoke)
+local keys = hotkeys(virtuals, host, env, clock, method, scope, invoke)
+local dispatch, pump = timers(env, clock, method, scope, invoke, timerOwner, keys)
+virtuals.processMessages = pump
+host.virtuals = {}
+for name, value in pairs(virtuals) do
+  env[name] = value
+  if type(value)=='function' then host.virtuals[value] = true end
+end
+
+local function execute(index, wanted)
+  local record = records[index]
+  local program, cycle = host.programs[index], cycles[index]
+  if wanted and program.localData then
+    host.localState(index, true)
+    scope.own(current, function() host.localState(index, false) end)
+  end
+  for _, part in ipairs(program[wanted]) do
+    local ok, result
+    if part.assertion ~= nil then
+      ok, result = pcall(host.assertAA, index, part.assertion)
+    else
+      current = {index=index, part=part.index, label=part.label, cycle=cycles[index]}
+      host.bind(index, part.index)
+      env.memrec, env.syntaxcheck = record, false
+      chunks = chunks + 1
+      if program.localData then cycle.localLine = part.line end
+      ok, result = callAs(current, part.run)
+    end
+    host.check()
+    if not ok or scope.failure then scope.raise(part.label, result) end
+    if result ~= nil then error('Auto Assembler output from Lua is unsupported', 0) end
+  end
+  -- Zero denotes a fully enabled record between blocks. A stopped cycle
+  -- loses access before its post hooks and cannot follow a later activation.
+  if program.localData then cycle.localLine = wanted and 0 or nil end
+end
+
+-- Record hooks run with the target's memrec, even when installed elsewhere.
+local function notify(target, key, stage, ...)
+  local owner, prior = scope.owner(target, key), scope.failure
+  local ok, result = callAs(owner, target[key], ...)
+  host.check()
+  if not ok or scope.failure ~= prior then
+    local source = owner and (' ('..origin(owner)..')') or ''
+    local frame = key..stage..source
+    if not prior then scope.raise(frame, result) end
+    if result == prior then error(prior, 0) end
+    error(frame..': '..tostring(result), 0)
+  end
+  return result
+end
+
+local function perform(index, wanted, callerID, callerIndex)
+  local record, row = records[index], rows[index+1]
+  local callback = wanted and 'OnActivate' or 'OnDeactivate'
+  if env.onMemRecPreExecute then notify(hooks, 'onMemRecPreExecute', '', record, wanted) end
+  if row[callback] and notify(row, callback, ' before', record, true, row.Active) ~= true then return false end
+  local ok, err = pcall(execute, index, wanted)
+  host.check()
+  env.memrec, env.syntaxcheck = record, false
+  if ok then
+    row.Active = wanted
+    if index ~= host.root then host.dependency(callerID,row.ID,wanted,closing,callerIndex,index) end
+    if wanted then order[#order+1] = index end
+  end
+  local function post()
+    if env.onMemRecPostExecute then notify(hooks, 'onMemRecPostExecute', '', record, wanted, ok) end
+    if row[callback] then notify(row, callback, ' after', record, false, row.Active) end
+  end
+  if ok then
+    post()
+  else
+    -- Post hooks must see the failed state, but cannot replace its cause.
+    local primary = scope.failure or tostring(err)
+    local notified, secondary = pcall(post)
+    host.check()
+    if not notified and secondary ~= primary then
+      primary = primary..'\nAlso failed: '..tostring(secondary)
+    end
+    scope.failure = primary
+    error(primary, 0)
+  end
+  return true
+end
+
+change = function(index, wanted, internal)
+  local row = rows[index+1]
+  if not row then error('Memory record was deleted', 2) end
+  if type(wanted) ~= 'boolean' then error('Active expects a boolean', 2) end
+  scope.check()
+  if row.Active == wanted then return true end
+  -- Use the same stable slots as the dependency log, even after reparenting.
+  local step = host.qualified and (tostring(row.ID)..'@'..index) or row.ID
+  if busy[index] then
+    error('Cyclic activation of record #'..row.ID..'@'..index..' ('..join(path,' -> ')..' -> '..step..')', 0)
+  end
+  if not host.programs[index] or (not internal and (index == host.root or not host.programs[index].direct)) then
+    error(selector(index)..' is not an allowed Lua dependency', 2)
+  end
+  if closing and wanted then error('Cannot activate a record during cleanup', 2) end
+  if depth >= 16 or changes >= 256 then error('Record transition limit exceeded', 2) end
+  depth, changes, busy[index] = depth+1, changes+1, true
+  path[depth] = step
+  local caller, syntax, previous = env.memrec, env.syntaxcheck, current
+  if wanted then cycles[index] = scope.new() end
+  local cycle = cycles[index]
+  local phase = wanted and 'Enable' or 'Disable'
+  current = {index=index, cycle=cycle, label=phase}
+  host.enter()
+  env.memrec, env.syntaxcheck = records[index], false
+  local callerID = previous and rows[previous.index+1].ID or nil
+  local ok, result = pcall(perform, index, wanted, callerID, previous and previous.index)
+  env.memrec, env.syntaxcheck, current = caller, syntax, previous
+  host.leave()
+  -- Discard a vetoed start, but keep the running cycle after a vetoed stop.
+  if ok and not row.Active then
+    cycles[index] = nil
+    scope.close(cycle)
+  end
+  path[depth], busy[index], depth = nil, nil, depth-1
+  host.check()
+  if not ok or scope.failure then
+    local frame = (closing and 'Cleanup ' or '')..selector(index)..' '..phase
+    scope.raise(frame, result, true)
+  end
+  return result
+end
+
+local function arm(index)
+  local row = rows[index+1]
+  for i=0,row.HotkeyCount-1 do
+    local binding = row.Hotkey[i]
+    local action = binding.Action
+    keys.arm(binding, xmlBindings[binding], index, function() return rows[index+1] == row end, function()
+      if action >= 5 then
+        host.hotkeyValue(index, i, row)
+        return true
+      end
+      return change(index, action == 3 or (action == 0 and not row.Active), true)
+    end)
+  end
+end
+
+local function run()
+  for _, index in ipairs(host.hotkeySlots) do arm(index) end
+  if host.init then
+    chunks = chunks+1
+    local ok, err = pcall(host.init)
+    host.check()
+    if not ok or scope.failure then scope.raise('Table block at line 1', err) end
+  end
+  if host.root ~= nil then
+    if not change(host.root, true, true) then error('Root activation vetoed by '..selector(host.root)..' OnActivate before', 0) end
+  end
+  dispatch()
+  if host.root ~= nil then
+    if not change(host.root, false, true) then error('Root deactivation vetoed by '..selector(host.root)..' OnDeactivate before', 0) end
+  end
+  -- Release still-active dependencies in reverse order of successful activation.
+  closing = true
+  for i = #order, 1, -1 do
+    local index = order[i]
+    if rows[index+1].Active and not change(index, false, true) then
+      error('Cleanup vetoed by '..selector(index)..' OnDeactivate before', 0)
+    end
+  end
+  scope.check()
+  finish()
+  return chunks
+end
+local aliases = {}
+for name, fn in pairs(env) do
+  if type(fn)=='function' and not standard[name] then
+    local first = name:sub(1,1)
+    aliases[(first==first:upper() and first:lower() or first:upper())..name:sub(2)] = fn
+  end
+end
+for name, fn in pairs(aliases) do env[name] = fn end
+return env, run

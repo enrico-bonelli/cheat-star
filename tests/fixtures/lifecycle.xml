@@ -1,0 +1,117 @@
+<CheatTable>
+  <CheatEntries>
+    <CheatEntry>
+      <ID>41</ID><Description>"Root"</Description>
+      <AssemblerScript><![CDATA[[ENABLE]
+define(LocalName,#10)
+{$lua}
+assert(memrec==root and not child.Active and not leaf.Active)
+child.Active=true
+assert(not child.Active and not leaf.Active)
+child.Active=true
+assert(child.Active and leaf.Active)
+createTimer(1,function()
+  child.Active=false
+  assert(child.Active and leaf.Active)
+  tap(VK_F1)
+  child.Active=false
+  assert(not child.Active and not leaf.Active and button.OnClick==nil)
+  button.doClick()
+  tap(VK_F1)
+  assert(memrec==root and getAddress('LocalName')==10)
+end)
+createTimer(2,function()
+  -- Reverse the visible order before reactivation. Selectors keep the original slots.
+  leaf.Parent=root
+  assert(leaf.Index==1 and child.Index==2)
+  child.Active=true
+  assert(child.Active and leaf.Active)
+  button.doClick()
+end)
+createTimer(6,function() tap(VK_F2) end)
+[DISABLE]
+{$lua}
+assert(child.Active and leaf.Active)
+print('root off',getTickCount())]]></AssemblerScript>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>41</ID><Description>"Child"</Description>
+      <AssemblerScript><![CDATA[[ENABLE]
+define(LocalName,#20)
+{$lua}
+generation=generation+1
+local n=generation
+leaf.Active=true
+assert(memrec==child and getAddress('LocalName')==20)
+print('child on',n,getTickCount())
+button.OnClick=function()
+  assert(memrec==child and getAddress('LocalName')==20)
+  print('click',n,getTickCount())
+end
+[DISABLE]
+{$lua}
+if root.Active then leaf.Active=false end
+print('child off',generation,getTickCount())]]></AssemblerScript>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>41</ID><Description>"Leaf"</Description>
+      <AssemblerScript><![CDATA[[ENABLE]
+define(LocalName,#30)
+{$lua}
+if isKeyPressed(VK_F2) then child.Active=true end
+local n=generation
+print('leaf on',n,getTickCount())
+createHotkey(function()
+  assert(memrec==leaf and getAddress('LocalName')==30)
+  print('key',n,getTickCount())
+end,VK_F1)
+createHotkey(function()
+  child.Active=false
+  child.Active=true
+end,VK_F2)
+createTimer(3,function()
+  assert(memrec==leaf and getAddress('LocalName')==30)
+  ready=n
+  print('tick',n,getTickCount())
+  tap(VK_F1)
+end)
+[DISABLE]
+{$lua}
+if not root.Active and ready~=generation then error('leaf stopped before tick') end
+print('leaf off',generation,getTickCount())]]></AssemblerScript>
+    </CheatEntry>
+  </CheatEntries>
+  <LuaScript><![CDATA[
+root,child,leaf=AddressList[0],AddressList[1],AddressList[2]
+assert(getMemoryRecordByID(41)==nil and ready==nil)
+button=createButton(MainForm)
+generation=0
+function tap(vk) keyDown(vk) keyUp(vk) end
+local started,stopped=false,false
+child.OnActivate=function(_,before)
+  if before and not started then
+    started=true
+    createTimer(1,function() error('vetoed timer survived') end)
+    createHotkey(function() error('vetoed hotkey survived') end,VK_F1)
+    print('veto start',getTickCount())
+    return false
+  end
+  return true
+end
+child.OnDeactivate=function(_,before)
+  if before and not stopped then
+    stopped=true
+    print('veto stop',getTickCount())
+    return false
+  end
+  return true
+end
+function onMemRecPostExecute(r,wanted,ok)
+  if r==leaf and not wanted and not root.Active then
+    if not ok then error('leaf release notification') end
+    assert(not child.Active and not leaf.Active and button.OnClick==nil)
+    print('final',root.Active,child.Active,leaf.Active)
+  end
+end
+]]></LuaScript>
+</CheatTable>

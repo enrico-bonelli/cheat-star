@@ -1,0 +1,28 @@
+[package]
+name = "cheat-star"
+version = "0.1.38"
+edition = "2024"
+license = "MIT"
+description = "Native Linux editor for Cheat Engine XML tables"
+publish = false
+
+[dependencies]
+anyhow = "1"
+memchr = "2"
+eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+quick-xml = "0.42"
+rfd = "0.17"
+roxmltree = "0.21"
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+mlua = { version = "0.11", features = ["lua53", "vendored", "error-send"] }
+
+# Keep the integer search loop responsive in debug builds too.
+[profile.dev.package.cheat-star]
+opt-level = 1
+
+# Text matching and the exact-filter precheck are hot loops in debug builds.
+[profile.dev.package.memchr]
+opt-level = 3

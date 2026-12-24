@@ -1,0 +1,141 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CheatTable CheatEngineTableVersion="45">
+  <CheatEntries>
+    <CheatEntry>
+      <ID>10</ID>
+      <Description>"Player"</Description>
+      <GroupHeader>1</GroupHeader>
+      <CheatEntries>
+        <CheatEntry>
+          <ID>11</ID>
+          <Description>"Energy"</Description>
+          <VariableType>4 Bytes</VariableType>
+          <Address>"demo"+100</Address>
+        </CheatEntry>
+        <CheatEntry>
+          <ID>12</ID>
+          <Description>"Movement speed"</Description>
+          <VariableType>Float</VariableType>
+          <Address>"demo"+128</Address>
+          <Offsets><Offset>20</Offset><Offset>8</Offset></Offsets>
+        </CheatEntry>
+      </CheatEntries>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>20</ID>
+      <Description>"World"</Description>
+      <GroupHeader>1</GroupHeader>
+      <CheatEntries>
+        <CheatEntry>
+          <ID>21</ID>
+          <Description>"Time of day"</Description>
+          <VariableType>Double</VariableType>
+          <Address>12345678</Address>
+        </CheatEntry>
+      </CheatEntries>
+    </CheatEntry>
+  </CheatEntries>
+  <LuaScript>-- Example table notes. Opening this table leaves the script inactive.
+local function example(list)
+  return list.getMemoryRecordByID(11), list.getMemoryRecordByID(12)
+end
+if readInteger then
+  local energy, speed = example(getAddressList())
+  print(energy.Description, readInteger(energy.CurrentAddress))
+  print(speed.Description, speed.Value)
+  createTimer(250, function()
+    energy.Description = 'Energy sample'
+    print(getTickCount(), energy.Description, energy.Value)
+  end)
+  createTimer(500, function()
+    -- Start at the second pointer and rebuild only the final step.
+    speed.Address = readPointer('"demo"+128') + 8
+    speed.OffsetCount = 1
+    speed.OffsetText[0] = '#32'
+    speed.ShowAsHex = true
+    print(getTickCount(), speed.Description, speed.Value, speed.NumericalValue)
+  end)
+  createTimer(750, function()
+    -- Use the speed record to read the fictional player's name.
+    speed.Address = '"demo"+400'
+    speed.Type = vtUnicodeString
+    speed.String.Size = 5
+    energy.VariableType = 'Byte'
+    energy.DropDownList.Text = '0:Empty\n100:Full'
+    for i = 0, energy.DropDownCount - 1 do
+      if energy.DropDownValue[i] == energy.Value then
+        print(getTickCount(), speed.Value, energy.NumericalValue, energy.DropDownDescription[i])
+      end
+    end
+  end)
+  if cheatStarSimulation then
+    createTimer(1000, function()
+      energy.Type = vtByteArray
+      energy.Aob.Size = 4
+      energy.ShowAsHex = true
+      local before = energy.Value
+      energy.Type = vtBinary
+      energy.Binary.Startbit = 6
+      energy.Binary.Size = 5
+      energy.NumericalValue = 10
+      print(getTickCount(), before, readInteger(energy.CurrentAddress))
+    end)
+  end
+  local list = getAddressList()
+  if list.duplicateMemoryRecord then
+    createTimer(1250, function()
+      local group = list.createMemoryRecord()
+      group.Description = 'Temporary group'
+      group.IsGroupHeader = true
+      local name = speed.duplicate(false)
+      name.Description = 'Name'
+      name.appendToEntry(group)
+      local copy = list.duplicateMemoryRecord(group)
+      group.delete()
+      local value = copy[0].Value
+      copy.destroy()
+      print(getTickCount(), value, list.Count)
+    end)
+  end
+  createTimer(1500, function()
+    -- Compare two ways of finding the same name in the demo image.
+    local matches = AOBScan('4E 00 ?? 00 76 00 61 00', '+W-C', fsmAligned, '2')
+    local scan = createMemScan()
+    local found = createFoundList(scan)
+    scan.firstScan(soExactValue, vtString, rtRounded, 'Nova', nil,
+      0x1000, 0x1500, '+W-C', fsmAligned, '2', false, false, true, true)
+    scan.waitTillDone()
+    found.initialize()
+    local names = createStringList()
+    for i = 0, found.Count - 1 do
+      if matches and matches.indexOf(found.Address[i]) >= 0 then
+        names.add(found.Value[i])
+      end
+    end
+    if names.Count > 0 then print(getTickCount(), matches[0], names[0]) end
+    names.destroy()
+    if matches then matches.destroy() end
+    found.destroy()
+    scan.destroy()
+  end)
+  createTimer(1750, function()
+    -- Compare two numeric scans with the five-bit energy field at bit 6.
+    local scan = createMemScan()
+    local found = createFoundList(scan)
+    local function locate(kind, target, start, stop)
+      scan.firstScan(soExactValue, kind, rtRounded, target, nil, start, stop,
+        '', fsmAligned, '4', false, false, false, false)
+      scan.waitTillDone()
+      found.initialize()
+    end
+    locate(vtSingle, '1.50', 0x3020, 0x3024)
+    local movement = found.Value[0]
+    locate(vtDouble, '12.0', 0x12345678, 0x12345680)
+    local hour = found.Value[0]
+    locate(vtBinary, '?????', 0x1100, 0x1104)
+    print(getTickCount(), movement, hour, found.BitStart[6], found.Value[6])
+    found.destroy()
+    scan.destroy()
+  end)
+end</LuaScript>
+</CheatTable>

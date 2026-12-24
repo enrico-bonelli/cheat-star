@@ -1,0 +1,477 @@
+//! Floating, read-only memory viewer owned by a single scanner session.
+use crate::i18n::tr;
+use crate::{ACCENT, INK, MUTED, SURFACE, TEXT, kind_picker, primary};
+use cheat_star::{
+    Address, Record,
+    scan::{
+        Kind, Session,
+        memory::{MemoryPage, ROW_BYTES, VIEW_BYTES},
+    },
+};
+use eframe::egui::{self, Align2, Color32, Context, FontId, Key, RichText, Sense, Ui, pos2, vec2};
+use std::time::{Duration, Instant};
+
+const INTERVAL: Duration = Duration::from_secs(1);
+const STEP: u64 = VIEW_BYTES as u64;
+const LAST_PAGE: u64 = (u64::MAX - STEP) & !0xf;
+const CHANGED: Color32 = Color32::from_rgb(255, 190, 94);
+
+#[derive(Default)]
+pub struct Viewer {
+    open: bool,
+    paused: bool,
+    input: String,
+    selected: Option<u64>,
+    kind: Kind,
+    start: u64,
+    page: Option<MemoryPage>,
+    previous: Option<MemoryPage>,
+    last: Option<Instant>,
+    error: Option<String>,
+}
+
+impl Viewer {
+    pub fn open(&mut self) {
+        self.open = true;
+        self.last = None;
+    }
+
+    pub fn browse(&mut self, at: u64, kind: Kind) {
+        self.open();
+        self.kind = kind;
+        self.jump(at);
+    }
+
+    fn jump(&mut self, at: u64) {
+        if at >= LAST_PAGE + STEP {
+            self.error = Some(tr("Address too high to display a full row").into());
+            return;
+        }
+        let start = (at & !0xf)
+            .saturating_sub(3 * ROW_BYTES as u64)
+            .min(LAST_PAGE);
+        self.move_page(start, at);
+    }
+
+    fn move_page(&mut self, start: u64, at: u64) {
+        self.start = start;
+        self.selected = Some(at);
+        self.input = format!("{at:X}");
+        self.error = None;
+        self.page = None;
+        self.previous = None;
+        self.last = None;
+    }
+
+    fn navigate(&mut self, forward: bool) {
+        if let Some(at) = self.selected {
+            let start = if forward {
+                self.start.saturating_add(STEP).min(LAST_PAGE)
+            } else {
+                self.start.saturating_sub(STEP)
+            };
+            self.move_page(start, start + (at - self.start));
+        }
+    }
+
+    fn refresh(&mut self, ctx: &Context, session: &Session) {
+        if self.selected.is_none() {
+            return;
+        }
+        if self
+            .last
+            .is_none_or(|t| !self.paused && t.elapsed() >= INTERVAL)
+        {
+            match session.memory_page(self.start) {
+                Ok(page) => {
+                    if self.page.is_none() {
+                        self.error = None;
+                    }
+                    self.previous = self.page.replace(page);
+                }
+                Err(err) => {
+                    self.page = None;
+                    self.previous = None;
+                    self.error = Some(localized_format!(
+                        "Read stopped. {err:#}",
+                        "Lettura interrotta. {err:#}"
+                    ));
+                    self.paused = true;
+                }
+            }
+            self.last = Some(Instant::now());
+        }
+        if !self.paused {
+            ctx.request_repaint_after(INTERVAL.saturating_sub(self.last.unwrap().elapsed()));
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, session: &Session) {
+        ui.horizontal(|ui| {
+            let p = session.process();
+            ui.colored_label(ACCENT, tr("Read only"));
+            ui.label(format!("{} · PID {}", p.name, p.pid));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(tr("Refresh")).clicked() {
+                    self.last = None;
+                }
+                let mut auto = !self.paused;
+                if ui.checkbox(&mut auto, "Auto · 1 s").changed() {
+                    self.paused = !auto;
+                }
+                ui.colored_label(CHANGED, tr("Changed"));
+                ui.colored_label(MUTED, tr("??  Unavailable"));
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(tr("Address"));
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.input)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(157.)
+                    .hint_text(tr("Hex address")),
+            );
+            if primary(ui, tr("Go")).clicked()
+                || (field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+            {
+                match Address::parse(&self.input, Kind::U8, 1) {
+                    Ok(addr) => self.jump(addr.location),
+                    Err(err) => self.error = Some(err.to_string()),
+                }
+            }
+            if ui
+                .add_enabled(self.start > 0, egui::Button::new(tr("Previous page")))
+                .clicked()
+            {
+                self.navigate(false);
+            }
+            if ui
+                .add_enabled(
+                    self.selected.is_some() && self.start < LAST_PAGE,
+                    egui::Button::new(tr("Next page")),
+                )
+                .clicked()
+            {
+                self.navigate(true);
+            }
+            if ui
+                .add_enabled(
+                    self.selected.is_some(),
+                    egui::Button::new(tr("Copy address")),
+                )
+                .clicked()
+                && let Some(at) = self.selected
+            {
+                ui.ctx().copy_text(format!("{at:X}"));
+            }
+        });
+    }
+
+    fn contents(&mut self, ui: &mut Ui) -> Option<Record> {
+        let (Some(page), Some(at)) = (&self.page, self.selected) else {
+            if self.error.is_none() {
+                ui.label(tr("Enter a hexadecimal address or right-click a scan result or table row and choose Browse memory."));
+            }
+            return None;
+        };
+        let width = page.preview(at, self.kind).map_or(1, |(_, n)| n);
+        let at = if let Some(clicked) = grid(ui, page, self.previous.as_ref(), at, width) {
+            self.selected = Some(clicked);
+            self.input = format!("{clicked:X}");
+            self.error = None;
+            ui.ctx().request_repaint();
+            clicked
+        } else {
+            at
+        };
+        let mut add = None;
+        let mut available = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{at:016X}"))
+                    .monospace()
+                    .color(ACCENT),
+            );
+            kind_picker(ui, "interpret", &mut self.kind, 174.);
+            let preview = page.preview(at, self.kind);
+            available = preview.is_some();
+            let value = preview.as_ref().map(|(s, _)| s.as_str());
+            let label = match value {
+                None => tr("Unavailable").to_owned(),
+                Some("") => tr("(empty)").to_owned(),
+                Some(s) => s.escape_debug().to_string(),
+            };
+            let button = egui::Button::new(RichText::new(&label).monospace()).truncate();
+            if ui
+                .add_sized([210., 26.], button)
+                .on_hover_text(localized_format!(
+                    "{label} · Click to copy value",
+                    "{label} · Clic per copiare il valore"
+                ))
+                .clicked()
+                && let Some(value) = value
+            {
+                ui.ctx().copy_text(value.to_owned());
+            }
+            if ui
+                .add_enabled(
+                    preview.is_some() && at != 0,
+                    egui::Button::new(tr("Add to table")),
+                )
+                .on_hover_text(tr(
+                    "Add this absolute address and type to the current table",
+                ))
+                .clicked()
+                && let Some((_, bytes)) = preview
+            {
+                add = Some(Record {
+                    description: String::new(),
+                    address: Address {
+                        location: at,
+                        kind: self.kind,
+                        bytes,
+                    },
+                });
+            }
+        });
+        if self.error.is_none() {
+            let hint = if page.byte(at).is_none() {
+                tr("Selected byte unavailable. Only private, writable game data is readable.")
+            } else if !available {
+                tr(
+                    "The value crosses a page or mapping boundary. Choose Go to center the page here.",
+                )
+            } else if self.kind.text() {
+                tr(
+                    "Text preview · up to 16 bytes or the first null terminator. Click the value to copy.",
+                )
+            } else {
+                tr("Little-endian · Select a byte in either column. Click the value to copy.")
+            };
+            ui.colored_label(MUTED, hint);
+        }
+        add
+    }
+
+    pub fn draw(&mut self, ctx: &Context, session: &Session) -> Option<Record> {
+        if !self.open {
+            return None;
+        }
+        let mut open = true;
+        let mut add = None;
+        egui::Window::new(tr("Memory viewer"))
+            .default_pos(ctx.content_rect().center() - vec2(349., 215.))
+            .fade_in(false)
+            .fade_out(false)
+            .frame(egui::Frame::window(&ctx.global_style()).fill(SURFACE))
+            .resizable(false)
+            .collapsible(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(680.);
+                ui.spacing_mut().item_spacing = vec2(6., 5.);
+                ui.spacing_mut().button_padding = vec2(8., 4.);
+                self.toolbar(ui, session);
+                self.refresh(ctx, session);
+                add = self.contents(ui);
+                if let Some(err) = &self.error {
+                    ui.colored_label(Color32::LIGHT_RED, crate::i18n::diagnostic(err));
+                }
+            });
+        if !open || add.is_some() {
+            self.open = false;
+            self.page = None;
+            self.previous = None;
+            self.error = None;
+        }
+        add
+    }
+}
+
+fn grid(
+    ui: &mut Ui,
+    page: &MemoryPage,
+    old: Option<&MemoryPage>,
+    at: u64,
+    width: usize,
+) -> Option<u64> {
+    const ROWS: usize = VIEW_BYTES / ROW_BYTES;
+    const H: f32 = 19.;
+    const CELL: f32 = 23.;
+    const ASCII: f32 = 9.;
+    let (area, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), H * (ROWS + 1) as f32),
+        Sense::click(),
+    );
+    let painter = ui.painter_at(area);
+    painter.rect_filled(area, 4., INK);
+    let cell = |row: usize, col: usize, ascii: bool| {
+        let (x, w) = if ascii {
+            (526. + col as f32 * ASCII, ASCII)
+        } else {
+            (
+                136. + col as f32 * CELL + if col >= 8 { 8. } else { 0. },
+                CELL,
+            )
+        };
+        egui::Rect::from_min_size(area.min + vec2(x, row as f32 * H), vec2(w, H))
+    };
+    let text = |p, s: String, color| {
+        painter.text(p, Align2::CENTER_CENTER, s, FontId::monospace(13.), color);
+    };
+    text(
+        pos2(area.left() + 68., area.top() + H / 2.),
+        tr("Address").into(),
+        MUTED,
+    );
+    text(
+        pos2(area.left() + 598., area.top() + H / 2.),
+        "ASCII".into(),
+        MUTED,
+    );
+    for col in 0..ROW_BYTES {
+        text(cell(0, col, false).center(), format!("{col:02X}"), MUTED);
+    }
+    let mut clicked = None;
+    for row in 0..ROWS {
+        let base = page.start() + (row * ROW_BYTES) as u64;
+        let y = area.top() + H * (row + 1) as f32;
+        if row % 2 == 0 {
+            painter.rect_filled(
+                egui::Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), H)),
+                0.,
+                SURFACE,
+            );
+        }
+        text(
+            pos2(area.left() + 68., y + H / 2.),
+            format!("{base:016X}"),
+            MUTED,
+        );
+        for col in 0..ROW_BYTES {
+            let address = base + col as u64;
+            let hex = cell(row + 1, col, false);
+            let ascii = cell(row + 1, col, true);
+            let selected = address.checked_sub(at).is_some_and(|n| n < width as u64);
+            let hovered = response
+                .hover_pos()
+                .is_some_and(|pos| hex.contains(pos) || ascii.contains(pos));
+            if hovered && response.clicked() {
+                clicked = Some(address);
+            }
+            if hovered || selected {
+                let fill = if at == address {
+                    ACCENT
+                } else {
+                    Color32::from_rgb(38, 84, 89)
+                };
+                painter.rect_filled(hex, 2., fill);
+                painter.rect_filled(ascii, 1., fill);
+            }
+            let byte = page.byte(address);
+            let changed = old.is_some_and(|p| page.changed_since(p, address));
+            let color = if at == address {
+                INK
+            } else if changed {
+                CHANGED
+            } else if byte.is_none() {
+                MUTED
+            } else {
+                TEXT
+            };
+            if changed {
+                painter.line_segment([hex.left_bottom(), hex.right_bottom()], (2., CHANGED));
+            }
+            let character = match byte {
+                Some(b @ 32..=126) => char::from(b),
+                Some(_) => '.',
+                None => '?',
+            };
+            text(
+                hex.center(),
+                byte.map_or_else(|| "??".into(), |b| format!("{b:02X}")),
+                color,
+            );
+            text(ascii.center(), character.to_string(), color);
+        }
+    }
+    clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cheat_star::{dom6::Game, scan::Process};
+
+    #[test]
+    fn navigation_at_address_space_edges_never_wraps() {
+        let mut viewer = Viewer::default();
+        for at in [1, 0x1234, LAST_PAGE + STEP - 1] {
+            viewer.browse(at, Kind::U8);
+            for forward in [true, true, false, false] {
+                viewer.navigate(forward);
+                assert!((viewer.start..viewer.start + STEP).contains(&viewer.selected.unwrap()));
+            }
+        }
+        let previous = viewer.selected;
+        viewer.jump(u64::MAX);
+        assert!(viewer.error.is_some());
+        assert_eq!(viewer.selected, previous);
+    }
+
+    #[test]
+    #[ignore = "Requires DOM6_PID. Browse the four resource locations for a single human player."]
+    fn live_memory_viewer() {
+        let pid = std::env::var("DOM6_PID").unwrap().parse::<u32>().unwrap();
+        let game = Game::running()
+            .unwrap()
+            .into_iter()
+            .find(|g| g.pid == pid)
+            .unwrap();
+        let monitor = game.connect().unwrap();
+        let players = monitor.sample().unwrap();
+        assert_eq!(players.len(), 1);
+        let player = &players[0];
+        let process = Process::list()
+            .unwrap()
+            .into_iter()
+            .find(|p| game.same_process(p))
+            .unwrap();
+        let session = process.attach().unwrap();
+        let ctx = Context::default();
+        crate::style(&ctx);
+        let mut viewer = Viewer::default();
+        for (symbol, value) in [
+            "dp6_nation",
+            "dp6_nation+F04",
+            "dp6_nation+F08",
+            "dp6_nation+F24",
+        ]
+        .into_iter()
+        .zip(player.values)
+        {
+            let at = monitor.resource_location(player, symbol).unwrap();
+            viewer.browse(at, Kind::I32);
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(760., 480.),
+                    )),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |_| {
+                    assert!(viewer.draw(&ctx, &session).is_none());
+                })
+                .textures_delta
+                .clear();
+            }
+            let page = viewer.page.as_ref().unwrap();
+            assert_eq!(page.preview(at, Kind::I32), Some((value.to_string(), 4)));
+            for (i, byte) in value.to_le_bytes().iter().enumerate() {
+                assert_eq!(page.byte(at + i as u64), Some(*byte));
+            }
+            println!("{symbol} = {value}");
+        }
+    }
+}

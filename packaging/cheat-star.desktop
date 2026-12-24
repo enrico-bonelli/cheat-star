@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Cheat Star
+GenericName=Cheat table editor
+GenericName[it]=Editor di tabelle Cheat Engine
+Comment=Edit XML cheat tables and monitor game values
+Comment[it]=Modifica tabelle XML e monitora i valori di gioco
+Exec=cheat-star %f
+Icon=cheat-star
+Terminal=false
+Categories=Utility;
+Keywords=Cheat Engine;CT;XML;memory;games;
+Keywords[it]=Cheat Engine;CT;XML;memoria;giochi;
+StartupWMClass=cheat-star

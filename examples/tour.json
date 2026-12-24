@@ -1,0 +1,12 @@
+{
+  "pointer_size": 8,
+  "modules": [{"name": "demo", "base": "1000", "size": "500"}],
+  "segments": [
+    {"address": "1100", "protection": "W", "bytes": "64 00 00 00"},
+    {"address": "1128", "bytes": "00 20 00 00 00 00 00 00"},
+    {"address": "1400", "protection": "W", "bytes": "4E 00 6F 00 76 00 61 00 00 00"},
+    {"address": "2008", "bytes": "00 30 00 00 00 00 00 00"},
+    {"address": "3020", "bytes": "00 00 C0 3F"},
+    {"address": "12345678", "bytes": "00 00 00 00 00 00 28 40"}
+  ]
+}
