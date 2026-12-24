@@ -133,12 +133,22 @@ impl Table {
         let mut aa = self.check_aa()?;
         let lua = vm()?;
         let mut local_catalog = None;
-        let (initializer, initializer_error) =
-            match self.lua_table().map(|block| compile_block(&lua, block)) {
-                Some(Ok(function)) if local => (initializer_assignments(&function)?, None),
-                Some(Err(finding)) => (Default::default(), Some(finding)),
-                _ => (Default::default(), None),
-            };
+        let mut initializer = std::collections::BTreeSet::new();
+        let mut initializer_error = None;
+        for block in self.lua_initializers() {
+            match compile_block(&lua, block) {
+                Ok(function) if local => {
+                    initializer.extend(initializer_assignments(&function)?);
+                    ensure!(initializer.len() <= 16384, "Too many global assignments");
+                }
+                Ok(_) => {}
+                Err(finding) => {
+                    initializer_error = Some(finding);
+                    initializer.clear();
+                    break;
+                }
+            }
+        }
         let mut report = MixedCheck {
             initializer_error,
             partial_records: aa.mixed_partial_records,

@@ -200,6 +200,7 @@ impl Table {
                 template: None,
                 color: 0,
                 no_checkbox: false,
+                options: Default::default(),
                 hotkeys: None,
                 dropdown: None,
                 source_string: None,

@@ -113,6 +113,16 @@ impl Snapshot {
         fields.insert("Table version", Cow::Borrowed(&self.table.version));
         if let Some(lua) = &self.table.lua {
             fields.insert("Table Lua", Cow::Borrowed(lua));
+            if !self.table.lua_tabs().is_empty() {
+                let labels = self
+                    .table
+                    .lua_tabs()
+                    .iter()
+                    .map(|tab| format!("{} {:?}", tab.first_line, tab.name))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                fields.insert("Lua tabs", Cow::Owned(labels));
+            }
         }
         if !self.root.is_empty() {
             fields.insert("Other XML", Cow::Borrowed(&self.root));

@@ -94,7 +94,10 @@ impl Table {
             uses.entry((Origin::Table, key.clone())).or_default();
         }
         let mut scripts = BTreeMap::new();
-        let mut lua = LuaIndex::table(self.lua.as_deref().unwrap_or_default());
+        let mut lua = LuaIndex::default();
+        for block in self.lua_initializers() {
+            lua.chunk(None, block);
+        }
         let mut budget = assembler::MAX_NAMES;
         let mut providers = BTreeMap::<String, Vec<usize>>::new();
         let mut rows = Vec::with_capacity(self.entries.len());

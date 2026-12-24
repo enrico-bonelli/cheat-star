@@ -578,11 +578,11 @@ end
 
 local function run()
   for _, index in ipairs(host.hotkeySlots) do arm(index) end
-  if host.init then
+  for _, tab in ipairs(host.init or {}) do
     chunks = chunks+1
-    local ok, err = pcall(host.init)
+    local ok, err = pcall(tab.run)
     host.check()
-    if not ok or scope.failure then scope.raise('Table block at line 1', err) end
+    if not ok or scope.failure then scope.raise('Table block at line '..tab.line, err) end
   end
   if host.root ~= nil then
     if not change(host.root, true, true) then error('Root activation vetoed by '..selector(host.root)..' OnActivate before', 0) end

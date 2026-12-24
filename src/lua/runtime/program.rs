@@ -52,7 +52,7 @@ struct Program<'a> {
 pub(super) struct Plan<'a> {
     root: Option<usize>,
     pub qualified: bool,
-    init: Option<Block<'a>>,
+    init: Vec<Block<'a>>,
     hotkeys: BTreeSet<usize>,
     pub(super) locals: BTreeMap<usize, LocalLayout>,
     programs: BTreeMap<usize, Program<'a>>,
@@ -200,7 +200,7 @@ impl<'a> Plan<'a> {
             root: root.map(|(i, _)| i),
             qualified,
             hotkeys: BTreeSet::new(),
-            init: table.lua_table(),
+            init: table.lua_initializers().collect(),
             programs: BTreeMap::new(),
         };
         let mut total = 0;
@@ -264,7 +264,7 @@ impl<'a> Plan<'a> {
             );
         }
         ensure!(
-            root.is_some() || plan.init.is_some() || !plan.hotkeys.is_empty(),
+            root.is_some() || !plan.init.is_empty() || !plan.hotkeys.is_empty(),
             "No table Lua script"
         );
         Ok(plan)
@@ -286,8 +286,15 @@ impl<'a> Plan<'a> {
             ensure!(f.set_environment(env.clone())?, "Missing Lua environment");
             Ok(f)
         };
-        if let Some(init) = self.init {
-            host.set("init", prepare(init)?)?;
+        if !self.init.is_empty() {
+            let initializers = lua.create_table()?;
+            for (i, &block) in self.init.iter().enumerate() {
+                let tab = lua.create_table()?;
+                tab.set("run", prepare(block)?)?;
+                tab.set("line", block.first_line)?;
+                initializers.set(i + 1, tab)?;
+            }
+            host.set("init", initializers)?;
         }
         host.set(
             "hotkeySlots",

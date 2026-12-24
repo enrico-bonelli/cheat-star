@@ -35,8 +35,15 @@ impl Table {
     pub fn check_hotkeys(&self) -> Result<HotkeyCheck> {
         let lua = super::super::vm()?;
         let mut report = HotkeyCheck::default();
-        if let Some(init) = self.lua_table() {
-            report.initializer_error = compile(&lua, init).err().map(|e| e.to_string());
+        for init in self.lua_initializers() {
+            if let Err(e) = compile(&lua, init) {
+                report.initializer_error = Some(if self.lua_tabs().is_empty() {
+                    e.to_string()
+                } else {
+                    format!("Table block at line {}: {e}", init.first_line)
+                });
+                break;
+            }
         }
         let mut counts = BTreeMap::new();
         for row in &self.entries {

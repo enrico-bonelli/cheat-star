@@ -53,15 +53,26 @@ fn diagnostic_line(chunk: Block<'_>, error: &mlua::Error) -> Option<usize> {
 }
 
 impl Table {
-    fn lua_table(&self) -> Option<Block<'_>> {
-        self.lua
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|source| Block {
-                phase: Phase::Table,
-                first_line: 1,
-                source,
-            })
+    // CE runs each tab as an independent chunk, sharing globals only. Never
+    // splice source across a return, local declaration or unfinished expression.
+    pub(crate) fn lua_initializers(&self) -> impl Iterator<Item = Block<'_>> {
+        let source = self.lua.as_deref().unwrap_or_default();
+        let tabs = self.lua_tabs();
+        let plain = tabs.is_empty().then_some(Block {
+            phase: Phase::Table,
+            first_line: 1,
+            source,
+        });
+        plain
+            .into_iter()
+            .chain(tabs.iter().filter_map(move |tab| {
+                Some(Block {
+                    phase: Phase::Table,
+                    first_line: tab.first_line,
+                    source: source.get(tab.bytes.clone())?,
+                })
+            }))
+            .filter(|chunk| !chunk.source.trim().is_empty())
     }
 
     /// Only compile, never call, the table script and each Lua section.
@@ -98,7 +109,7 @@ impl Table {
             }
             Ok(())
         };
-        if let Some(chunk) = self.lua_table() {
+        for chunk in self.lua_initializers() {
             check(None, chunk)?;
         }
         for (i, e) in self.entries.iter().enumerate() {

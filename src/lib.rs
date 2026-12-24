@@ -80,6 +80,35 @@ impl Field {
     }
 }
 
+/// Original CE flags. Reading a table never activates children or changes values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EntryOptions {
+    pub hide_children: bool,
+    pub always_hide_children: bool,
+    pub activate_children: bool,
+    pub deactivate_children: bool,
+    pub recursive_set_value: bool,
+    pub allow_manual_collapse_and_expand: bool,
+    pub manual_expand_collapse: bool,
+}
+
+impl EntryOptions {
+    fn read(node: Node) -> Self {
+        let options = child(node, "Options");
+        let enabled = |name: &str| options.is_some_and(|o| o.attribute(name) == Some("1"));
+        let bind = enabled("moBindActivation");
+        Self {
+            hide_children: enabled("moHideChildren"),
+            always_hide_children: enabled("moAlwaysHideChildren"),
+            activate_children: bind || enabled("moActivateChildrenAsWell"),
+            deactivate_children: bind || enabled("moDeactivateChildrenAsWell"),
+            recursive_set_value: enabled("moRecursiveSetValue"),
+            allow_manual_collapse_and_expand: enabled("moAllowManualCollapseAndExpand"),
+            manual_expand_collapse: enabled("moManualExpandCollapse"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     // Stable across moves, even when a CT has duplicate or missing IDs.
@@ -92,6 +121,7 @@ pub struct Entry {
     pub description: Field,
     color: u32,
     no_checkbox: bool,
+    options: EntryOptions,
     hotkeys: Option<std::sync::Arc<[record::Hotkey]>>,
     dropdown: Option<std::sync::Arc<record::DropDown>>,
     source_string: Option<record::StringOptions>,
@@ -109,6 +139,10 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub fn options(&self) -> EntryOptions {
+        self.options
+    }
+
     pub fn key(&self) -> usize {
         self.key
     }
@@ -129,6 +163,14 @@ impl Entry {
     }
 }
 
+/// One LuaScriptEntry in document order. Lines refer to the joined preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaTab {
+    pub name: Option<String>,
+    pub first_line: usize,
+    pub bytes: Range<usize>,
+}
+
 #[derive(Debug)]
 pub struct Table {
     source: std::sync::Arc<String>,
@@ -138,7 +180,9 @@ pub struct Table {
     symbol_spellings: BTreeMap<String, String>,
     pub version: String,
     pub entries: Vec<Entry>,
+    /// Table script preview. Separate tabs are joined by a single newline.
     pub lua: Option<String>,
+    lua_tabs: Vec<LuaTab>,
 }
 
 fn child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
@@ -191,6 +235,7 @@ fn collect_entries(
             color: child(node, "Color")
                 .and_then(|n| u32::from_str_radix(text(n).trim(), 16).ok())
                 .unwrap_or_default(),
+            options: EntryOptions::read(node),
             no_checkbox: node.attribute("NoCheckbox") == Some("1"),
             address: Field::read(node, "Address", source),
             layout: record::layout(node, &kind, custom_type.as_deref(), source_string),
@@ -256,7 +301,36 @@ impl Table {
             .attribute("CheatEngineTableVersion")
             .unwrap_or("unknown")
             .to_owned();
-        let lua = child(root, "LuaScript").map(text);
+        let mut lua_tabs = Vec::new();
+        let lua = if let Some(script) = child(root, "LuaScript") {
+            let mut preview = String::new();
+            let mut first_line = 1;
+            for tab in script
+                .children()
+                .filter(|n| n.has_tag_name("LuaScriptEntry"))
+            {
+                ensure!(lua_tabs.len() < 16384, "Too many Lua table tabs");
+                if !lua_tabs.is_empty() {
+                    preview.push('\n');
+                }
+                let start = preview.len();
+                let body = text(tab);
+                preview.push_str(&body);
+                lua_tabs.push(LuaTab {
+                    name: tab.attribute("Name").map(str::to_owned),
+                    first_line,
+                    bytes: start..preview.len(),
+                });
+                first_line += 1 + body.bytes().filter(|b| *b == b'\n').count();
+            }
+            Some(if lua_tabs.is_empty() {
+                text(script)
+            } else {
+                preview
+            })
+        } else {
+            None
+        };
         let mut entries = Vec::new();
         if let Some(container) = child(root, "CheatEntries") {
             collect_entries(container, &source, &mut entries, None, 0)?;
@@ -289,8 +363,13 @@ impl Table {
             saved_len: entries.len(),
             next_key: entries.len(),
             entries,
+            lua_tabs,
             lua,
         })
+    }
+
+    pub fn lua_tabs(&self) -> &[LuaTab] {
+        &self.lua_tabs
     }
 
     pub fn changed(&self) -> bool {

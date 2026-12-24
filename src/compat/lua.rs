@@ -125,6 +125,7 @@ impl LuaIndex {
         &self.calls[start..]
     }
 
+    #[cfg(test)]
     pub(super) fn table(source: &str) -> Self {
         let mut result = Self::default();
         let mut reader = Reader::default();
