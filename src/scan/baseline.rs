@@ -42,10 +42,7 @@ pub(super) fn first(
     let width = out.width;
     let stride = out.stride;
     let unknown = matches!(filter, Filter::Unknown(_));
-    let pattern: Option<Arc<[u8]>> = match filter {
-        Filter::Exact(e) => Some(Arc::from(e.data.as_slice())),
-        _ => None,
-    };
+    let pattern: Option<Arc<[u8]>> = filter.exact_pattern().map(Arc::from);
     if unknown {
         ensure!(
             (1..=4096).contains(&limit_mib),
@@ -63,7 +60,7 @@ pub(super) fn first(
     let zeros: Arc<[u8]> = Arc::from(vec![0u8; PAGE + width - stride]);
     let zero_matches = filter.accepts(out.kind, &zeros[..width], &zeros[..width]);
     let mut retained = 0u64;
-    let mut joined = Vec::with_capacity(super::BLOCK + width);
+    let mut joined = Vec::new();
     out.skipped_bytes = blocks(file, ranges, progress, |base, buffer, contiguous| {
         // Keep only bytes that could start a value ending in the next read.
         // On a gap or new mapping restart at the next naturally aligned address.
@@ -80,8 +77,16 @@ pub(super) fn first(
         }
         let start = base + offset as u64 - joined.len() as u64;
         let carry = joined.len();
-        joined.extend_from_slice(&buffer[offset..]);
-        let slots = (joined.len() + stride).saturating_sub(width) / stride;
+        // The aligned path normally has no carry. Scan the borrowed block
+        // directly, copying only an incomplete trailing window for the next read.
+        let input = &buffer[offset..];
+        let window = if carry == 0 {
+            input
+        } else {
+            joined.extend_from_slice(input);
+            joined.as_slice()
+        };
+        let slots = (window.len() + stride).saturating_sub(width) / stride;
         // Keep the crossing candidates separate so an unavailable previous
         // block cannot hide an entire page of still-readable addresses.
         let prefix = carry.div_ceil(stride).min(slots);
@@ -93,7 +98,7 @@ pub(super) fn first(
                 (slots - first).min(PAGE / stride)
             };
             let at = start + (first * stride) as u64;
-            let data = &joined[first * stride..(first + count - 1) * stride + width];
+            let data = &window[first * stride..(first + count - 1) * stride + width];
             first += count;
             let zero_page = data == zeros.as_ref();
             if zero_page && !unknown && !zero_matches {
@@ -153,7 +158,7 @@ pub(super) fn first(
                 continue;
             }
             retained += (count * stride) as u64;
-            if pattern.is_some() {
+            if matches!(filter, Filter::Exact(_)) {
                 ensure!(
                     retained <= 4096u64 * 1024 * 1024,
                     "Matches span more than 4 GiB of pages. Choose a less common value."
@@ -179,8 +184,12 @@ pub(super) fn first(
             out.count += matches;
         }
         let consumed = slots * stride;
-        joined.copy_within(consumed.., 0);
-        joined.truncate(joined.len() - consumed);
+        if carry == 0 {
+            joined.extend_from_slice(&input[consumed..]);
+        } else {
+            joined.copy_within(consumed.., 0);
+            joined.truncate(joined.len() - consumed);
+        }
         Ok(())
     })?;
     if !unknown {
@@ -222,14 +231,8 @@ pub(super) fn refine(
     let mut buffered = 0..0;
     let width = old.width;
     let stride = old.stride;
-    let pattern: Option<Arc<[u8]>> = match filter {
-        Filter::Exact(wanted) => Some(Arc::from(wanted.data.as_slice())),
-        _ => None,
-    };
-    let finder = match filter {
-        Filter::Exact(wanted) => Some(memchr::memmem::Finder::new(&wanted.data)),
-        _ => None,
-    };
+    let pattern: Option<Arc<[u8]>> = filter.exact_pattern().map(Arc::from);
+    let finder = pattern.as_deref().map(memchr::memmem::Finder::new);
     for (p, page) in old.pages.iter().enumerate() {
         progress.check()?;
         progress.done.store((p + 1) as u64, Relaxed);

@@ -174,7 +174,9 @@ impl Kind {
                 };
                 match mode {
                     DisplayMode::Standard => format_fixed(raw, self.fixed_decimals().unwrap()),
-                    DisplayMode::Whole => (raw / 100_000).to_string(),
+                    DisplayMode::Whole => {
+                        (raw / 10i64.pow(self.fixed_decimals().unwrap() as u32)).to_string()
+                    }
                     DisplayMode::Hex => unreachable!("hex handled above"),
                 }
             }
@@ -312,11 +314,28 @@ impl Filter {
         Ok(Self::Between(Bounds { kind, low, high }))
     }
 
+    /// Only unique encodings can use the byte prefilter and share the search
+    /// word as their previous sample. Both signs of floating zero compare equal.
+    pub(super) fn exact_pattern(&self) -> Option<&[u8]> {
+        let Self::Exact(e) = self else { return None };
+        if matches!(e.kind, Kind::F32 | Kind::F64)
+            && e.kind
+                .compare(&e.data, &[0; 8][..e.data.len()])
+                .is_some_and(|o| o.is_eq())
+        {
+            return None;
+        }
+        Some(&e.data)
+    }
+
     pub(super) fn accepts(&self, kind: Kind, old: &[u8], now: &[u8]) -> bool {
         match self {
             Self::Between(b) => {
                 kind.compare(&b.low, now).is_some_and(|o| o.is_le())
                     && kind.compare(now, &b.high).is_some_and(|o| o.is_le())
+            }
+            Self::Exact(e) if matches!(kind, Kind::F32 | Kind::F64) => {
+                kind.compare(now, &e.data).is_some_and(|o| o.is_eq())
             }
             Self::Exact(e) => now == e.data,
             Self::Changed => old != now,

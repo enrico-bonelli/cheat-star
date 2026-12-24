@@ -199,6 +199,7 @@ fn scan_child_game() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     assert!(session.sample(&[valid]).is_err());
+    assert!(session.observe(&[&plan], &Default::default()).is_err());
     assert!(session.memory_page(addr).is_err());
     assert!(
         session
@@ -625,4 +626,79 @@ fn interval_budget_counts_matching_pages_only() {
     assert!(find("0").is_err());
     f.write_all_at(&1_i32.to_le_bytes(), 4096).unwrap();
     assert_eq!(find("1").unwrap().count(), 1);
+}
+
+#[test]
+fn float_exact_matches_signed_zero_in_first_and_next_preserving_bits() {
+    for kind in [Kind::F32, Kind::F64] {
+        let width = kind.width();
+        let f = tempfile::tempfile().unwrap();
+        let negative = kind.encode("-0").unwrap();
+        let positive = kind.encode("0").unwrap();
+        let nan = if width == 4 {
+            f32::NAN.to_le_bytes().to_vec()
+        } else {
+            f64::NAN.to_le_bytes().to_vec()
+        };
+        f.write_all_at(
+            &[
+                negative.clone(),
+                positive.clone(),
+                nan,
+                kind.encode("1").unwrap(),
+            ]
+            .concat(),
+            0,
+        )
+        .unwrap();
+        for input in ["0", "-0"] {
+            let first = run(&f, None, exact(kind, input)).unwrap();
+            assert_eq!(first.count(), 2);
+            assert_eq!(first.hits[0].value.bytes(width), negative);
+            assert_eq!(first.hits[1].value.bytes(width), positive);
+            let next = run(&f, Some(&first), exact(kind, input)).unwrap();
+            assert_eq!(next.count(), 2);
+        }
+        let all = run(&f, None, Filter::Unknown(kind)).unwrap();
+        let other = run(&f, Some(&all), exact(kind, "-0")).unwrap();
+        assert_eq!(other.count(), 2);
+        f.write_all_at(&positive, 0).unwrap();
+        let changed = run(&f, Some(&other), Filter::Changed).unwrap();
+        assert_eq!(changed.count(), 1);
+        assert_eq!(changed.hits[0].previous.bytes(width), negative);
+    }
+}
+
+#[test]
+fn float_zero_dense_refinement_keeps_original_sign_and_checks_unaligned_windows() {
+    let f = tempfile::tempfile().unwrap();
+    let len = 4 * (MAX_HITS as u64 + 1);
+    f.set_len(len).unwrap();
+    let neg = (-0f32).to_le_bytes();
+    f.write_all_at(&neg, 0).unwrap();
+    let a = run(&f, None, exact(Kind::F32, "0")).unwrap();
+    assert_eq!(a.count(), MAX_HITS + 1);
+    let b = run(&f, Some(&a), exact(Kind::F32, "-0")).unwrap();
+    assert_eq!(b.count(), a.count());
+    f.write_all_at(&0f32.to_le_bytes(), 0).unwrap();
+    let c = run(&f, Some(&b), Filter::Changed).unwrap();
+    assert_eq!(c.count(), 1);
+    assert_eq!(c.hits[0].previous.bytes(4), neg);
+    f.write_all_at(&neg, 1).unwrap();
+    let unaligned = every_byte(&f, std::slice::from_ref(&(0..5)), exact(Kind::F32, "0"));
+    assert!(unaligned.hits().iter().any(|v| v.address == 1));
+}
+
+#[test]
+fn whole_part_uses_the_declared_fixed_point_scale() {
+    for kind in [
+        Kind::Fixed32x1000,
+        Kind::Fixed32x100000,
+        Kind::Fixed64x100000,
+    ] {
+        for (input, expected) in [("42.999", "42"), ("-42.999", "-42"), ("-0.999", "0")] {
+            let raw = kind.encode(input).unwrap();
+            assert_eq!(kind.format_as(&raw, DisplayMode::Whole), expected);
+        }
+    }
 }
