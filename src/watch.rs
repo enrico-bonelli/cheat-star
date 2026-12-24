@@ -145,6 +145,7 @@ impl Watches {
             }
             Err(err) => {
                 self.items.clear();
+                let err = crate::i18n::engine(&err);
                 self.error = Some(localized_format!(
                     "Monitoring stopped. {err:#}",
                     "Monitoraggio interrotto. {err:#}"
@@ -289,10 +290,7 @@ impl Watches {
                         resolved_address(ui, r.location);
                     }
                     Some(Err(err)) => {
-                        ui.colored_label(
-                            Color32::LIGHT_RED,
-                            crate::i18n::diagnostic(&err.to_string()),
-                        );
+                        ui.colored_label(Color32::LIGHT_RED, crate::i18n::engine(err));
                     }
                     None => {
                         ui.spinner();

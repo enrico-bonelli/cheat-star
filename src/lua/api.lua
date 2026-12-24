@@ -485,16 +485,42 @@ local function notify(target, key, stage, ...)
   return result
 end
 
+-- Only allowlisted children participate. Roll back a veto in reverse order.
+-- A fatal script error discards the entire private VM and image.
+local function executeTree(index, wanted)
+  local program = host.programs[index]
+  execute(index, wanted)
+  if not (wanted and program.activate or not wanted and program.deactivate) then return end
+  local changed = {}
+  for i=1,#program.children do
+    local child = program.children[wanted and i or #program.children+1-i]
+    local row = rows[child+1]
+    if not row then error('Group child was deleted', 0) end
+    if row.Active ~= wanted then
+      if not change(child, wanted, true) then
+        for j=#changed,1,-1 do
+          if not change(changed[j], not wanted, true) then
+            error('Group rollback vetoed by '..selector(changed[j]), 0)
+          end
+        end
+        error('Group transition vetoed by '..selector(child), 0)
+      end
+      changed[#changed+1] = child
+    end
+  end
+end
+
 local function perform(index, wanted, callerID, callerIndex)
   local record, row = records[index], rows[index+1]
   local callback = wanted and 'OnActivate' or 'OnDeactivate'
   if env.onMemRecPreExecute then notify(hooks, 'onMemRecPreExecute', '', record, wanted) end
   if row[callback] and notify(row, callback, ' before', record, true, row.Active) ~= true then return false end
-  local ok, err = pcall(execute, index, wanted)
+  local ok, err = pcall(executeTree, index, wanted)
   host.check()
   env.memrec, env.syntaxcheck = record, false
   if ok then
     row.Active = wanted
+    if host.programs[index].hideInactive then row.Collapsed = not wanted end
     if index ~= host.root then host.dependency(callerID,row.ID,wanted,closing,callerIndex,index) end
     if wanted then order[#order+1] = index end
   end

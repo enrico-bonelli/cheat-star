@@ -306,3 +306,15 @@ impl MemoryImage {
         Ok((value, numeric))
     }
 }
+
+impl MemoryImage {
+    pub(in crate::scan) fn captured(span: std::ops::Range<u64>, bytes: Vec<u8>) -> Self {
+        Self {
+            width: size_of::<usize>(),
+            modules: Default::default(),
+            module_list: vec![],
+            segments: BTreeMap::from([(span.start, bytes)]),
+            regions: vec![(span, 2, 0x20000)],
+        }
+    }
+}

@@ -1,4 +1,4 @@
-//! A bounded read-only view over the same mappings as the scanner.
+//! A bounded read-only view over private, non-executable data.
 use super::{Kind, MemoryImage, Session};
 use anyhow::{Context, Result};
 use std::{fs::File, ops::Range, os::unix::fs::FileExt};
@@ -17,7 +17,8 @@ pub struct MemoryPage {
 impl Session {
     pub fn memory_page(&self, start: u64) -> Result<MemoryPage> {
         self.process.check()?;
-        let ranges = self.process.ranges()?;
+        let maps = std::fs::read(format!("/proc/{}/maps", self.process.pid))?;
+        let ranges = super::mappings(&String::from_utf8_lossy(&maps), true);
         let page = MemoryPage::read(&self.memory, &ranges, start)?;
         self.process.check()?;
         Ok(page)

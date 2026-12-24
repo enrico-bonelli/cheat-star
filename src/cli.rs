@@ -29,9 +29,29 @@ pub fn dispatch() -> Action {
         ""
     };
     let usage = format!(
-        "Usage: cheat-star {desktop}--check-table TABLE.CT | --check-aa TABLE.CT [--memory IMAGE.json] | --check-mixed TABLE.CT [--local-data] | --check-hotkeys TABLE.CT | --check-lua TABLE.CT | --audit-lua TABLE.CT... | --run-lua TABLE.CT [ID[@ENTRY]] [--memory IMAGE.json [--simulate-writes]] [--allow-record ID[@ENTRY]]... [--local-data ID[@ENTRY]]... [--allow-hotkey ID[@ENTRY]]... [--advance-ms N] [--responses INPUT.json] | --compare-tables BEFORE.CT AFTER.CT | --version | --help"
+        "Usage: cheat-star {desktop}--session (--pid PID | --image IMAGE.json) | --capabilities TABLE.CT | --check-table TABLE.CT | --check-aa TABLE.CT [--memory IMAGE.json] | --check-mixed TABLE.CT [--local-data] | --check-hotkeys TABLE.CT | --check-lua TABLE.CT | --audit-lua TABLE.CT... | --run-lua TABLE.CT [ID[@ENTRY]] [--memory IMAGE.json [--simulate-writes]] [--allow-record ID[@ENTRY]]... [--local-data ID[@ENTRY]]... [--allow-hotkey ID[@ENTRY]]... [--advance-ms N] [--responses INPUT.json] | --compare-tables BEFORE.CT AFTER.CT | --version | --help"
     );
     let path = match first.as_deref().and_then(|arg| arg.to_str()) {
+        Some("--session") if args.len() == 2 => {
+            let mode = args.next().unwrap();
+            if let Err(e) =
+                crate::terminal::session(&mode.to_string_lossy(), args.next().unwrap().into())
+            {
+                eprintln!("{e:#}");
+                std::process::exit(1)
+            }
+            return Action::Done;
+        }
+        Some("--capabilities") if args.len() == 1 => {
+            let path = PathBuf::from(args.next().unwrap());
+            let table = Table::open(&path).unwrap_or_else(|e| {
+                eprintln!("{e:#}");
+                std::process::exit(1)
+            });
+            let rows=table.entries.iter().enumerate().map(|(entry,row)|serde_json::json!({"entry":entry,"id":row.id,"capability":table.capability(entry)})).collect::<Vec<_>>();
+            write_json(&serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"entries":rows}));
+            return Action::Done;
+        }
         Some("--version" | "-V") if args.len() == 0 => {
             println!("Cheat Star {}", env!("CARGO_PKG_VERSION"));
             return Action::Done;

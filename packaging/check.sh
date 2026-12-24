@@ -6,7 +6,7 @@ cargo fmt --check
 # The desktop entry point is conditionally included by main.rs.
 rustfmt --edition 2024 --check src/desktop.rs
 deps=$(cargo tree --locked --no-default-features --prefix none)
-if grep -Eq '^(eframe|egui|x11|glutin|wayland|rfd)' <<< "$deps"; then
+if grep -Eq '^(eframe|egui|x11|glutin|wayland|winit|rfd)' <<< "$deps"; then
     echo "CLI build depends on desktop libraries" >&2
     exit 1
 fi

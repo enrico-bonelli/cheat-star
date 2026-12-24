@@ -3,9 +3,7 @@
 use super::{Filter, Hit, MAX_HITS, Progress, Sample, Snapshot, blocks};
 use anyhow::{Result, ensure};
 use std::{
-    fs::File,
     ops::Range,
-    os::unix::fs::FileExt,
     sync::{Arc, atomic::Ordering::Relaxed},
 };
 
@@ -32,7 +30,7 @@ impl Page {
 /// Each page owns at most PAGE starting positions. Overlapping windows share
 /// the trailing bytes with the next page, but never share a start address.
 pub(super) fn first(
-    file: &File,
+    file: &impl super::Source,
     ranges: &[Range<u64>],
     filter: &Filter,
     progress: &Progress,
@@ -216,7 +214,7 @@ fn finish(out: &mut Snapshot) {
 }
 
 pub(super) fn refine(
-    file: &File,
+    file: &impl super::Source,
     ranges: &[Range<u64>],
     old: &Snapshot,
     filter: &Filter,
@@ -268,10 +266,10 @@ pub(super) fn refine(
                 }
                 last = next_end;
             }
-            let mut read = file.read_exact_at(&mut buf[..(last - start) as usize], start);
+            let mut read = file.fill(&mut buf[..(last - start) as usize], start);
             if read.is_err() && last != end {
                 last = end;
-                read = file.read_exact_at(&mut buf[..len], start);
+                read = file.fill(&mut buf[..len], start);
             }
             if let Err(e) = read {
                 if e.raw_os_error() != Some(5) {
@@ -289,7 +287,15 @@ pub(super) fn refine(
         if finder.as_ref().is_some_and(|f| f.find(current).is_none()) {
             continue;
         }
-        let same = page.data.as_ref() == current;
+        // Exact snapshots may store one word for the entire page. Compare
+        // repeated aligned words in bulk, only when every slot is present.
+        let same = len == page.len
+            && (page.data.as_ref() == current
+                || (page.data.len() == width
+                    && width == stride
+                    && page.active.is_none()
+                    && page.data.as_ref() == &current[..width]
+                    && current[width..] == current[..len - width]));
         if same {
             match filter {
                 Filter::Changed | Filter::Increased | Filter::Decreased => continue,

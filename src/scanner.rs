@@ -1,3 +1,7 @@
+#[cfg(test)]
+mod flow;
+mod keyboard;
+mod range;
 use super::{ACCENT, INK, MUTED, watch};
 use crate::i18n::tr;
 use anyhow::{Context, Result};
@@ -170,6 +174,9 @@ pub(super) struct Scanner {
     pub hidden: bool,
     pub viewer: crate::memory::Viewer,
     picker_open: bool,
+    focus_process: bool,
+    range: Option<range::RangeSearch>,
+    last_check: Option<Instant>,
     games: Vec<Process>,
     search: String,
     selected: Option<Process>,
@@ -245,11 +252,13 @@ impl Scanner {
     fn refresh(&mut self) {
         match Process::list() {
             Ok(items) => self.games = items,
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => self.error = Some(crate::i18n::engine(&e)),
         }
     }
 
     fn select(&mut self, process: Option<Process>) {
+        self.range = None;
+        self.last_check = None;
         self.session = None;
         self.viewer = Default::default();
         self.results = None;
@@ -410,6 +419,24 @@ impl Scanner {
     }
 
     pub fn poll(&mut self, ui: &Ui) {
+        if self.job.is_none()
+            && let Some(session) = &self.session
+        {
+            let interval = Duration::from_secs(1);
+            ui.ctx().request_repaint_after(interval);
+            if self.last_check.is_none_or(|t| t.elapsed() >= interval) {
+                self.last_check = Some(Instant::now());
+                if let Err(e) = session.process().check() {
+                    self.select(None);
+                    self.error = Some(format!(
+                        "{} · {}",
+                        tr("Session expired. Select a process again."),
+                        crate::i18n::engine(&e)
+                    ));
+                    return;
+                }
+            }
+        }
         let Some(job) = &self.job else { return };
         if !job.worker.is_finished() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -443,7 +470,7 @@ impl Scanner {
                 self.copied = None;
                 self.selection = Selection::default();
             }
-            Ok(Err(err)) => self.error = Some(format!("{err:#}")),
+            Ok(Err(err)) => self.error = Some(crate::i18n::engine(&err)),
             Err(_) => self.error = Some(tr("Scan worker stopped unexpectedly").into()),
         }
     }
@@ -460,6 +487,13 @@ impl Scanner {
             let spare = if self.selected.is_some() { 192. } else { 0. };
             let width = (ui.available_width() - spare).clamp(110., 330.);
             ui.add_enabled_ui(self.job.is_none(), |ui| {
+                if std::mem::take(&mut self.focus_process) {
+                    egui::Popup::open_id(
+                        ui.ctx(),
+                        ui.make_persistent_id(egui::IdSalt::new("game"))
+                            .with("popup"),
+                    );
+                }
                 let result = egui::ComboBox::from_id_salt("game")
                     .width(width)
                     .height(290.)
@@ -524,7 +558,7 @@ impl Scanner {
                         }
                     });
                 self.picker_open = result.inner.is_some();
-                result.response.on_hover_text(label);
+                result.response.on_hover_text(format!("{label} · Ctrl+K"));
             });
             if selected.is_some() && self.selected != selected {
                 self.select(selected);
@@ -542,7 +576,7 @@ impl Scanner {
                             self.transfer = Some(Transfer::Connect);
                             self.error = None;
                         }
-                        Err(err) => self.error = Some(format!("{err:#}")),
+                        Err(err) => self.error = Some(crate::i18n::engine(&err)),
                     }
                 }
                 if self.session.is_some()
@@ -581,6 +615,13 @@ impl Scanner {
                     self.history_menu(ui);
                 });
                 self.controls(ui);
+                if ui
+                    .add_enabled(!self.busy(), Button::new(tr("Range scan")))
+                    .on_hover_text("AOB · UTF · Float · Bits · Ctrl+R")
+                    .clicked()
+                {
+                    self.range = Some(Default::default());
+                }
                 if let Some(err) = &self.error {
                     ui.colored_label(Color32::LIGHT_RED, crate::i18n::diagnostic(err));
                 }
@@ -828,7 +869,7 @@ impl Scanner {
                 && (first || next || (submit && !focus))
                 && let Err(e) = self.start(first || !can_refine)
             {
-                self.error = Some(format!("{e:#}"));
+                self.error = Some(crate::i18n::engine(&e));
             }
             if ui
                 .add_enabled(

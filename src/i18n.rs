@@ -27,6 +27,36 @@ pub fn tr(s: &str) -> &str {
         return s;
     }
     match s {
+        "Range scan" => "Ricerca per intervallo",
+        "Start (hex)" => "Inizio (hex)",
+        "End (exclusive)" => "Fine (esclusa)",
+        "Expected hexadecimal address" => "Inserisci un indirizzo esadecimale",
+        "End must exceed start." => "La fine deve superare l’inizio.",
+        "Open image…" => "Apri immagine…",
+        "Unload" => "Rimuovi",
+        "Use an image or connect a process." => "Apri un’immagine o collega un processo.",
+        "Rounded" => "Arrotondato",
+        "Extreme" => "Estremo",
+        "Truncated" => "Troncato",
+
+        "Preview only" => "Solo anteprima",
+        "Check entry" => "Verifica voce",
+        "Select results or narrow the scan to one match." => {
+            "Seleziona i risultati o restringi la ricerca a una corrispondenza."
+        }
+        "Group · allow each child explicitly in the CLI." => {
+            "Gruppo · autorizza ogni figlio esplicitamente da terminale."
+        }
+        "Group · folding does not activate children." => {
+            "Gruppo · espandere le voci non le attiva."
+        }
+        "Compiled · offline CLI only. Execution untested." => {
+            "Compilata · solo da terminale offline. Esecuzione non provata."
+        }
+        "Session expired. Select a process again." => {
+            "Sessione scaduta. Seleziona di nuovo un processo."
+        }
+
         "Show start screen at launch" => "Mostra la schermata iniziale all’avvio",
         "Workspace" => "Area di lavoro",
         "Recent projects" => "Progetti recenti",
@@ -647,6 +677,23 @@ pub fn diagnostic(message: &str) -> String {
         return result;
     }
     message.to_owned()
+}
+
+pub fn engine(error: &anyhow::Error) -> String {
+    use cheat_star::scan::AccessError::*;
+    if italian()
+        && let Some(kind) = error.downcast_ref::<cheat_star::scan::AccessError>()
+    {
+        return match kind {
+            Denied => "Accesso alla memoria negato".into(),
+            Closed => "Processo terminato".into(),
+            Replaced => "Il processo è cambiato. Selezionalo di nuovo.".into(),
+            Missing(at) => format!("Indirizzo non disponibile · {at:X}"),
+            Ambiguous(name) => format!("Modulo ambiguo · {name}"),
+            Cancelled => "Scansione annullata".into(),
+        };
+    }
+    diagnostic(&format!("{error:#}"))
 }
 
 #[cfg(test)]

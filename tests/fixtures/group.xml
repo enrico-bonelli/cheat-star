@@ -1,0 +1,42 @@
+<CheatTable><CheatEntries>
+<CheatEntry><ID>10</ID><GroupHeader>1</GroupHeader>
+<Options moHideChildren="1" moActivateChildrenAsWell="1" moDeactivateChildrenAsWell="1"/>
+<CheatEntries>
+<CheatEntry><ID>11</ID><Description>"First"</Description><AssemblerScript>[ENABLE]
+{$lua}
+print('start first')
+local t=createTimer(nil,false)
+t.Interval=1
+t.OnTimer=function() error('leaked timer') end
+t.Enabled=true
+{$asm}
+[DISABLE]
+{$lua}
+print('stop first')
+released=true
+</AssemblerScript></CheatEntry>
+<!-- untouched -->
+<CheatEntry><ID>11</ID><Description>"Second"</Description><Future v="2"/>
+<AssemblerScript>[ENABLE]
+{$lua}
+assert(AddressList[1].Active)
+print('start second')
+{$asm}
+[DISABLE]
+{$lua}
+print('stop second')
+</AssemblerScript></CheatEntry>
+</CheatEntries></CheatEntry></CheatEntries>
+<LuaScript><LuaScriptEntry Name="Init"><![CDATA[
+assert(AddressList[0].Collapsed)
+AddressList[2].OnActivate=function(_,before)
+  if before then return AddressList[2].Description=='Ready' end
+end
+function onMemRecPostExecute(r,on,ok)
+  if r.ID==10 and ok then assert(r.Collapsed ~= on) end
+  if r.ID==10 and not ok then
+    assert(released and not r.Active and not AddressList[1].Active and not AddressList[2].Active)
+    error('verified rollback')
+  end
+end
+]]></LuaScriptEntry></LuaScript></CheatTable>

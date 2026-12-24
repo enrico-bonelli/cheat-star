@@ -246,6 +246,11 @@ impl Settings {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_language(&mut self, language: Language) {
+        self.prefs.language = language;
+    }
+
     pub fn language(&self) -> Language {
         self.prefs.language
     }

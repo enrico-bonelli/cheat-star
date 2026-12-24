@@ -1,6 +1,7 @@
 use crate::i18n::tr;
 #[macro_use]
 mod i18n;
+mod capabilities;
 mod live;
 mod memory;
 mod organize;
@@ -143,6 +144,8 @@ struct App {
     draft: Option<watch::Draft>,
     error: Option<String>,
     closing: bool,
+    #[cfg(test)]
+    file_choices: std::collections::VecDeque<PathBuf>,
 }
 
 impl App {
@@ -219,7 +222,20 @@ impl App {
         self.error = None;
     }
 
+    fn pick_open(&mut self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(path) = self.file_choices.pop_front() {
+            return Some(path);
+        }
+        picker().pick_file()
+    }
+
     fn save(&mut self) {
+        #[cfg(test)]
+        if let Some(path) = self.file_choices.pop_front() {
+            self.save_to(path);
+            return;
+        }
         let Some(doc) = self.doc.as_mut() else { return };
         let stem = doc
             .path
@@ -275,7 +291,8 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.pending = Some(Pending::Close);
         }
-        let active = !self.settings.open
+        let active = !self.scanner.range_open()
+            && !self.settings.open
             && self.project_dialog.is_none()
             && self.library.is_none()
             && self.pending.is_none()
@@ -284,6 +301,9 @@ impl App {
                 .doc
                 .as_ref()
                 .is_none_or(|doc| doc.dialog.is_none() && doc.report.is_none());
+        if active && self.home.is_none() && self.scanner.busy() {
+            self.scanner.shortcuts(&ctx);
+        }
         let shortcut = |k| active && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
         self.settings.open |= shortcut(Key::Comma);
         if shortcut(Key::B) {
@@ -439,7 +459,7 @@ impl App {
             let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
             if let Some(path) = recent
                 .or(dropped)
-                .or_else(|| open.then(|| picker().pick_file()).flatten())
+                .or_else(|| open.then(|| self.pick_open()).flatten())
             {
                 self.request(Pending::Open(path), &ctx);
             } else if new_doc {
@@ -501,7 +521,11 @@ impl App {
             return;
         }
 
+        let was_busy = self.scanner.busy();
         self.scanner.poll(ui);
+        if active && !was_busy {
+            self.scanner.shortcuts(&ctx);
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let mut panes = self.workspace.panes(ui, !self.scanner.hidden);
             if let Some(scan) = &mut panes.scan {
@@ -606,6 +630,9 @@ impl App {
         self.settings_ui(&ctx);
         self.project_ui(&ctx);
         self.library_ui(&ctx);
+        if self.pending.is_none() {
+            self.scanner.range_dialog(&ctx);
+        }
         if self.pending.is_some() {
             let mut discard = false;
             let mut cancel = false;
@@ -669,6 +696,7 @@ struct Editor {
     path: Option<PathBuf>,
     query: String,
     collapsed: Vec<bool>,
+    support: Option<(usize, cheat_star::lua::Capability)>,
     selected: Option<usize>,
     show_lua: bool,
     watches: watch::Watches,
@@ -681,10 +709,12 @@ impl Editor {
     fn new(table: Table, path: Option<PathBuf>) -> Self {
         let count = table.entries.len();
         Self {
+            support: None,
+            collapsed: table.initial_folds(),
             table,
             path,
             query: String::new(),
-            collapsed: vec![false; count],
+
             selected: (count > 0).then_some(0),
             dialog: None,
             report: None,
@@ -1110,6 +1140,7 @@ impl Editor {
             ui.weak(tr("No entry selected."));
             return;
         };
+        self.inspect_support(ui, i);
         let added = self.table.is_new(i);
         let entry = &self.table.entries[i];
         let remove = ui

@@ -413,8 +413,19 @@ fn module_relative_static_and_read_only_page() {
     assert_eq!(result.location, t.fields["score"]);
     assert_eq!(result.value, "713942875");
     assert_eq!(permissions, Some("r--p"));
-    // The current Linux viewer deliberately restricts reads to rw-p.
-    assert_eq!(s.memory_page(readonly).unwrap().byte(readonly), None);
+    assert_eq!(s.memory_page(readonly).unwrap().byte(readonly), Some(0x56));
+    let ro = watch(&format!("{readonly:X}"));
+    assert_eq!(
+        s.observe(&[&ro], &Default::default()).unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .value,
+        0x56565656u32.to_string()
+    );
+    let scan = s
+        .run(None, exact(Kind::U32, "1448498774"), &Progress::default())
+        .unwrap();
+    assert!(!scan.hits().iter().any(|h| h.address == readonly));
     t.quit();
 }
 
@@ -434,4 +445,482 @@ fn sparse_page_preserves_gaps_and_adjacent_region_boundaries() {
     assert_eq!(page.byte(0x1004), None);
     assert_eq!(page.byte(0x1005), Some(9));
     assert!(reference.memory_page(u64::MAX).is_err());
+}
+
+#[test]
+fn numeric_matrix_checks_each_known_address_against_protocol() {
+    let mut t = Target::start();
+    let s = t.session();
+    let a = t.fields["score"];
+    let b = t.fields["reserve"];
+    t.ok("SET score 40");
+    let sample = |n: i32| {
+        image(&[
+            (a, n.to_le_bytes().to_vec()),
+            (b, 612345678i32.to_le_bytes().to_vec()),
+        ])
+    };
+    assert_eq!(t.send("READ score"), "40");
+    assert_eq!(t.send("READ reserve"), "612345678");
+    let original = sample(40);
+    let first = Filter::Unknown(Kind::U32);
+    let linux = s.run(None, first.clone(), &Progress::default()).unwrap();
+    let offline = original.scan(None, first, &Progress::default(), 1).unwrap();
+    t.ok("INC score 2");
+    assert_eq!(t.send("READ score"), "42");
+    let second = sample(42);
+    for (filter, option, score, reserve) in [
+        (Filter::Changed, 9, true, false),
+        (Filter::Unchanged, 10, false, true),
+        (Filter::Increased, 5, true, false),
+        (Filter::Decreased, 7, false, false),
+        (exact(Kind::U32, "42"), 1, true, false),
+        (
+            Filter::between(Kind::U32, "42", "43").unwrap(),
+            2,
+            true,
+            false,
+        ),
+    ] {
+        let live = s
+            .run(Some(&linux), filter.clone(), &Progress::default())
+            .unwrap();
+        let other = second
+            .scan(Some(&offline), filter, &Progress::default(), 1)
+            .unwrap();
+        for (addr, expected, old, new) in [
+            (a, score, "40", "42"),
+            (b, reserve, "612345678", "612345678"),
+        ] {
+            for results in [&live, &other] {
+                assert_eq!(
+                    results.hits().iter().any(|h| h.address == addr),
+                    expected,
+                    "option {option}"
+                );
+                if expected {
+                    assert_eq!(
+                        results.display(row(results, addr)),
+                        (old.into(), new.into())
+                    );
+                }
+            }
+            let mut query = cheat_star::scan::Request {
+                vartype: 2,
+                range: addr..addr + 4,
+                ..Default::default()
+            };
+            let initial = original
+                .query(query.clone(), None, &Progress::default())
+                .unwrap();
+            assert_eq!(initial.rows[0].value, old);
+            query.option = option;
+            query.low = "42".into();
+            query.high = "43".into();
+            let matches = second
+                .query(query, Some(&initial), &Progress::default())
+                .unwrap();
+            assert_eq!(matches.rows.len(), usize::from(expected));
+            if expected {
+                assert_eq!(matches.rows[0].value, new);
+            }
+        }
+    }
+    let live = s
+        .run(Some(&linux), Filter::Changed, &Progress::default())
+        .unwrap();
+    let other = second
+        .scan(Some(&offline), Filter::Changed, &Progress::default(), 1)
+        .unwrap();
+    t.ok("DEC score 3");
+    assert_eq!(t.send("READ score"), "39");
+    for hit in [
+        s.run(Some(&live), Filter::Decreased, &Progress::default())
+            .unwrap(),
+        sample(39)
+            .scan(Some(&other), Filter::Decreased, &Progress::default(), 1)
+            .unwrap(),
+    ] {
+        assert_eq!(hit.display(row(&hit, a)), ("42".into(), "39".into()));
+    }
+    t.quit();
+    assert_eq!(
+        s.memory_page(a)
+            .err()
+            .unwrap()
+            .downcast_ref::<cheat_star::scan::AccessError>(),
+        Some(&cheat_star::scan::AccessError::Closed)
+    );
+}
+
+#[test]
+fn bounded_queries_find_masks_unicode_rounding_and_bits() {
+    use cheat_star::scan::Request;
+    let mut t = Target::start();
+    let s = t.session();
+    for (field, ty, low, n) in [
+        ("pattern", 8, "A? 71 ?? C4 F9 ?B 38 DA", 8),
+        ("utf8", 6, "Caffè-星", 10),
+        ("utf16", 7, "Neve-☃", 12),
+        ("pattern", 9, "10100011", 1),
+        ("f32", 4, "12.3", 4),
+        ("f64", 5, "-12.3", 8),
+    ] {
+        let a = t.fields[field];
+        let q = Request {
+            range: a..a + n,
+            vartype: ty,
+            option: 1,
+            low: low.into(),
+            case_sensitive: true,
+            ..Default::default()
+        };
+        let found = s.query(q.clone(), None, &Progress::default()).unwrap();
+        assert_eq!(found.rows.len(), 1, "{field}");
+        assert_eq!(found.rows[0].address, a);
+        if ty == 9 {
+            assert_eq!(found.rows[0].bit, Some(0));
+        }
+        let mut shorter = q.clone();
+        shorter.range.end -= 1;
+        if n > 1 {
+            assert!(
+                s.query(shorter, None, &Progress::default())
+                    .unwrap()
+                    .rows
+                    .is_empty()
+            );
+        }
+        for option in [9, 10] {
+            let next = s
+                .query(
+                    Request {
+                        option,
+                        ..q.clone()
+                    },
+                    Some(&found),
+                    &Progress::default(),
+                )
+                .unwrap();
+            assert_eq!(next.rows.len(), usize::from(option == 10));
+        }
+    }
+    let a = t.fields["score"];
+    t.ok("SET score 40");
+    let q = Request {
+        range: a..a + 4,
+        vartype: 2,
+        ..Default::default()
+    };
+    let initial = s.query(q.clone(), None, &Progress::default()).unwrap();
+    t.ok("INC score 2");
+    for (option, low, count) in [(3, "41", 1), (4, "42", 0), (6, "2", 1), (8, "2", 0)] {
+        let result = s
+            .query(
+                Request {
+                    option,
+                    low: low.into(),
+                    ..q.clone()
+                },
+                Some(&initial),
+                &Progress::default(),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), count);
+    }
+    let cancelled = Progress::default();
+    cancelled.cancel();
+    assert!(s.query(q.clone(), None, &cancelled).is_err());
+    t.quit();
+    assert!(s.query(q, None, &Progress::default()).is_err());
+}
+
+#[test]
+fn exact_extremes_and_fixed_scales_use_the_same_raw_data() {
+    let mut t = Target::start();
+    let s = t.session();
+    for (key, kind, input, shown, bytes) in [
+        (
+            "i32",
+            Kind::I32,
+            "-2147483648",
+            "-2147483648",
+            i32::MIN.to_le_bytes().to_vec(),
+        ),
+        (
+            "u64",
+            Kind::U64,
+            "18446744073709551615",
+            "18446744073709551615",
+            u64::MAX.to_le_bytes().to_vec(),
+        ),
+        (
+            "score",
+            Kind::Fixed32x1000,
+            "-123500",
+            "-123.5",
+            (-123500i32).to_le_bytes().to_vec(),
+        ),
+        (
+            "score",
+            Kind::Fixed32x100000,
+            "-123500",
+            "-1.235",
+            (-123500i32).to_le_bytes().to_vec(),
+        ),
+        (
+            "i64",
+            Kind::Fixed64x100000,
+            "-123500",
+            "-1.235",
+            (-123500i64).to_le_bytes().to_vec(),
+        ),
+        (
+            "f32",
+            Kind::F32,
+            "12.3",
+            "12.3",
+            12.3f32.to_le_bytes().to_vec(),
+        ),
+        (
+            "zero64",
+            Kind::F64,
+            "-0",
+            "-0",
+            (-0.0f64).to_le_bytes().to_vec(),
+        ),
+    ] {
+        t.ok(&format!("SET {key} {input}"));
+        assert_eq!(t.send(&format!("READ {key}")), input);
+        let at = t.fields[key];
+        let reference = image(&[(at, bytes)]);
+        let f = exact(kind, if shown == "-0" { "0" } else { shown });
+        for results in [
+            reference
+                .scan(None, f.clone(), &Progress::default(), 1)
+                .unwrap(),
+            s.run(None, f, &Progress::default()).unwrap(),
+        ] {
+            assert_eq!(
+                results.display(row(&results, at)),
+                (shown.into(), shown.into())
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "opt-in release measurement"]
+fn child_timing() {
+    use std::time::Instant;
+    let mut samples = [vec![], vec![], vec![], vec![]];
+    for _ in 0..11 {
+        let start = Instant::now();
+        let t = Target::start();
+        let s = t.session();
+        samples[0].push(start.elapsed().as_micros());
+        let start = Instant::now();
+        s.process().coverage_mib().unwrap();
+        samples[1].push(start.elapsed().as_micros());
+        let start = Instant::now();
+        let first = s
+            .run(None, exact(Kind::I32, "713942875"), &Progress::default())
+            .unwrap();
+        samples[2].push(start.elapsed().as_micros());
+        let start = Instant::now();
+        let next = s
+            .run(Some(&first), Filter::Unchanged, &Progress::default())
+            .unwrap();
+        samples[3].push(start.elapsed().as_micros());
+        row(&next, t.fields["score"]);
+        t.quit();
+    }
+    for (name, mut values) in ["start+attach", "maps", "first", "refine"]
+        .into_iter()
+        .zip(samples)
+    {
+        values.remove(0);
+        values.sort_unstable();
+        println!(
+            "{name} us {} [{}..{}]",
+            (values[4] + values[5]) / 2,
+            values[0],
+            values[9]
+        );
+    }
+}
+
+#[test]
+fn cooperative_ticks_commit_only_named_fields_and_follow_repoint() {
+    // The test owns the protocol. Lua only sees a fresh private image on each tick.
+    let mut t = Target::start();
+    let session = t.session();
+    let root = t.fields["root"];
+    let middle = t.fields["middle"];
+    let chain = watch(&format!("[[{root:X}]]"));
+    let source = format!(
+        r#"<CheatTable><CheatEntries><CheatEntry><ID>8</ID><AssemblerScript>[ENABLE]
+{{$lua}}
+local t=createTimer(nil,false)
+t.Interval=1
+t.OnTimer=function() writeInteger('[[{root:X}]]',42) end
+t.Enabled=true
+{{$asm}}
+[DISABLE]
+{{$lua}}
+assert(readInteger('[[{root:X}]]')==42)
+</AssemblerScript></CheatEntry></CheatEntries></CheatTable>"#
+    );
+    let table = Table::parse(source).unwrap();
+    for (field, other) in [("score", "reserve"), ("reserve", "score")] {
+        t.ok(&format!("SET {field} 40"));
+        let previous = t.send(&format!("READ {other}"));
+        for _ in 0..2 {
+            let at = t.fields[field];
+            let live = session
+                .observe(&[&chain], &Default::default())
+                .unwrap()
+                .remove(0)
+                .unwrap();
+            assert_eq!(live.location, at);
+            assert_eq!(live.value, "40");
+            let input = image(&[
+                (root, middle.to_le_bytes().to_vec()),
+                (middle, at.to_le_bytes().to_vec()),
+                (at, 40i32.to_le_bytes().to_vec()),
+            ]);
+            assert!(table.run_lua_with_image(Some(8), Some(&input)).is_err());
+            let (run, output) = table.simulate_image(8.into(), &input, 2).unwrap();
+            assert_eq!(run.timers.unwrap().callbacks, 2);
+            let value = output
+                .observe(&[&chain], &Default::default())
+                .remove(0)
+                .unwrap()
+                .value;
+            assert_eq!(value, "42");
+            assert_eq!(t.send(&format!("READ {field}")), "40");
+            t.ok(&format!("SET {field} {value}"));
+            assert_eq!(t.send(&format!("READ {field}")), "42");
+            assert_eq!(t.send(&format!("READ {other}")), previous);
+            t.ok(&format!("DEC {field} 2"));
+        }
+        t.ok("REPOINT");
+        assert_eq!(t.send(&format!("READ {field}")), "40");
+    }
+    t.quit();
+    assert!(session.observe(&[&chain], &Default::default()).is_err());
+}
+
+#[test]
+fn stale_identity_and_cross_session_results_are_rejected() {
+    let t = Target::start();
+    let s = t.session();
+    let old = s
+        .run(None, exact(Kind::I32, "713942875"), &Progress::default())
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let other = Target::start();
+    assert!(
+        other
+            .session()
+            .run(Some(&old), Filter::Changed, &Progress::default())
+            .is_err()
+    );
+    let a = t.fields["score"];
+    let reference = image(&[(a, 713942875i32.to_le_bytes().to_vec())]);
+    assert!(
+        reference
+            .scan(Some(&old), Filter::Unchanged, &Progress::default(), 1)
+            .is_err()
+    );
+    let mut wrong = s.process().clone();
+    wrong.pid = other.child.id();
+    {
+        assert_eq!(
+            wrong
+                .check()
+                .unwrap_err()
+                .downcast_ref::<cheat_star::scan::AccessError>(),
+            Some(&cheat_star::scan::AccessError::Replaced)
+        );
+    }
+}
+
+#[test]
+fn all_integer_widths_and_float_change_semantics() {
+    let mut t = Target::start();
+    let session = t.session();
+    for (field, kind, ty, width) in [
+        ("u8", Kind::U8, 0, 1),
+        ("u16", Kind::U16, 1, 2),
+        ("u32", Kind::U32, 2, 4),
+        ("u64", Kind::U64, 3, 8),
+    ] {
+        let at = t.fields[field];
+        let q = |option| cheat_star::scan::Request {
+            vartype: ty,
+            option,
+            range: at..at + width,
+            low: "42".into(),
+            high: "43".into(),
+            ..Default::default()
+        };
+        let snapshot = |n: u64| image(&[(at, n.to_le_bytes()[..width as usize].to_vec())]);
+        t.ok(&format!("SET {field} 40"));
+        assert_eq!(t.send(&format!("READ {field}")), "40");
+        let p = Progress::default();
+        let base = snapshot(40).query(q(0), None, &p).unwrap();
+        let live = session.run(None, exact(kind, "40"), &p).unwrap();
+        t.ok(&format!("INC {field} 2"));
+        assert_eq!(t.send(&format!("READ {field}")), "42");
+        for (option, filter, expected) in [
+            (1, exact(kind, "42"), true),
+            (2, Filter::between(kind, "42", "43").unwrap(), true),
+            (5, Filter::Increased, true),
+            (7, Filter::Decreased, false),
+            (9, Filter::Changed, true),
+            (10, Filter::Unchanged, false),
+        ] {
+            let hits = session.run(Some(&live), filter, &p).unwrap();
+            let rows = snapshot(42).query(q(option), Some(&base), &p).unwrap().rows;
+            assert_eq!(hits.hits().iter().any(|h| h.address == at), expected);
+            assert_eq!(rows.len(), usize::from(expected));
+            if expected {
+                assert_eq!(hits.display(row(&hits, at)), ("40".into(), "42".into()));
+                assert_eq!(rows[0].value, "42");
+            }
+        }
+    }
+    for (field, kind, vartype, width) in [("zero32", Kind::F32, 4, 4), ("zero64", Kind::F64, 5, 8)]
+    {
+        let at = t.fields[field];
+        let q = |option| cheat_star::scan::Request {
+            vartype,
+            option,
+            range: at..at + width,
+            low: "0".into(),
+            ..Default::default()
+        };
+        let p = Progress::default();
+        let before = session.query(q(1), None, &p).unwrap();
+        let raw = session.run(None, exact(kind, "0"), &p).unwrap();
+        assert_eq!(before.rows[0].value, "-0");
+        t.ok(&format!("SET {field} 0"));
+        let changed = session.run(Some(&raw), Filter::Changed, &p).unwrap();
+        assert_eq!(
+            changed.display(row(&changed, at)),
+            ("-0".into(), "0".into())
+        );
+        assert!(
+            session
+                .query(q(9), Some(&before), &p)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        assert_eq!(
+            session.query(q(10), Some(&before), &p).unwrap().rows[0].value,
+            "0"
+        );
+    }
 }

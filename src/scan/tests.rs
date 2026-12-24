@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::fs::FileExt;
 
 fn process() -> Process {
     Process {
@@ -585,4 +586,178 @@ fn whole_part_uses_the_declared_fixed_point_scale() {
             assert_eq!(kind.format_as(&raw, DisplayMode::Whole), expected);
         }
     }
+}
+
+// Opt in with cargo test --release --no-default-features
+// --lib measure_snapshots -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore = "opt-in release measurement"]
+fn measure_snapshots() {
+    use std::time::Instant;
+    fn report(name: &str, mut times: Vec<u128>) {
+        times.remove(0);
+        times.sort_unstable();
+        println!(
+            "{name} us {} [{}..{}]",
+            (times[4] + times[5]) / 2,
+            times[0],
+            times[9]
+        );
+    }
+    for mib in [1, 16, 64] {
+        let n = mib * 1024 * 1024;
+        let f = tempfile::tempfile().unwrap();
+        let mut data = vec![7u8; n];
+        data[..4].fill(8);
+        f.write_all_at(&data, 0).unwrap();
+        drop(data);
+        let mut reads = vec![];
+        let mut cancelled = vec![];
+        for _ in 0..11 {
+            let start = Instant::now();
+            blocks(
+                &f,
+                std::slice::from_ref(&(0..n as u64)),
+                &Progress::default(),
+                |_, b, _| {
+                    std::hint::black_box(b);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            reads.push(start.elapsed().as_micros());
+            let progress = Progress::default();
+            let at = std::cell::Cell::new(start);
+            let result = blocks(
+                &f,
+                std::slice::from_ref(&(0..n as u64)),
+                &progress,
+                |_, _, _| {
+                    at.set(Instant::now());
+                    progress.cancel();
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            cancelled.push(at.get().elapsed().as_nanos());
+        }
+        report(&format!("{n} read"), reads);
+        cancelled.remove(0);
+        cancelled.sort_unstable();
+        println!(
+            "cancel ns {} [{}..{}]",
+            (cancelled[4] + cancelled[5]) / 2,
+            cancelled[0],
+            cancelled[9]
+        );
+        for (case, word, count) in [("none", 9, 0), ("rare", 8, 1), ("dense", 7, n / 4 - 1)] {
+            let mut first = vec![];
+            let mut next = vec![];
+            let mut size = 0;
+            for _ in 0..11 {
+                let filter = exact(Kind::U32, &u32::from_le_bytes([word; 4]).to_string());
+                let start = Instant::now();
+                let old = run(&f, None, filter).unwrap();
+                first.push(start.elapsed().as_micros());
+                assert_eq!(old.count(), count);
+                let start = Instant::now();
+                let new = run(&f, Some(&old), Filter::Unchanged).unwrap();
+                next.push(start.elapsed().as_micros());
+                assert_eq!(new.count(), count);
+                size = old.estimated_bytes() + new.estimated_bytes();
+            }
+            report(&format!("{case} {size} B first"), first);
+            report("refine", next);
+        }
+    }
+    println!(
+        "{}",
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with("VmHWM"))
+            .unwrap()
+    );
+}
+
+#[test]
+fn inspect_policy_excludes_shared_executable_and_device_maps() {
+    let maps = "1000-2000 r--p 0 00:00 0\n2000-3000 rw-p 0 00:00 0\n3000-4000 rw-s 0 00:00 0\n4000-5000 rwxp 0 00:00 0\n5000-6000 r--p 0 00:00 0 /dev/example";
+    assert_eq!(mappings(maps, true), vec![0x1000..0x2000, 0x2000..0x3000]);
+    assert_eq!(regions(maps), vec![0x2000..0x3000]);
+    assert_eq!(
+        access::classify(std::io::Error::from(ErrorKind::PermissionDenied).into())
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::Denied)
+    );
+}
+
+#[test]
+fn candidate_chains_need_independent_validation() {
+    // Small exact-pointer experiment. Both roots look valid on the first
+    // image. One follows the field after relocation, the other is incidental.
+    for width in [4usize, 8] {
+        let make = |moved: bool| {
+            let mut segments = vec![];
+            for (at, value) in [
+                (0x1000, 0x2000u64),
+                (0x1100, 0x2100),
+                (0x1200, 0x2200),
+                (0x2000, if moved { 0x3100 } else { 0x3000 }),
+                (0x2100, 0x3000),
+                (0x2200, 0x1200),
+                (0x3000, 40),
+                (0x3100, 42),
+            ] {
+                let bytes = value.to_le_bytes()[..width]
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<String>();
+                segments.push(serde_json::json!({"address":format!("{at:X}"),"bytes":bytes}));
+            }
+            MemoryImage::parse(
+                serde_json::json!({"pointer_size":width,"segments":segments})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap()
+        };
+        let candidates = |image: &MemoryImage, target: u64| {
+            let mut roots = vec![];
+            for start in [0x1000, 0x1100, 0x1200] {
+                let mut at = start;
+                let mut seen = std::collections::BTreeSet::new();
+                while seen.insert(at) && seen.len() <= 4 {
+                    let Some(data) = image.bytes(at, width) else {
+                        break;
+                    };
+                    let mut raw = [0u8; 8];
+                    raw[..width].copy_from_slice(data);
+                    at = u64::from_le_bytes(raw);
+                    if at == target {
+                        roots.push(start);
+                        break;
+                    }
+                }
+            }
+            roots
+        };
+        assert_eq!(candidates(&make(false), 0x3000), [0x1000, 0x1100]);
+        assert_eq!(candidates(&make(true), 0x3100), [0x1000]);
+    }
+}
+
+#[test]
+fn dense_exact_refinement_drops_the_unmapped_tail_of_a_shared_page() {
+    let f = tempfile::tempfile().unwrap();
+    let pages = MAX_HITS.div_ceil(1024);
+    let bytes = pages * 4096;
+    f.set_len((bytes + 4096) as u64).unwrap();
+    let before = run(&f, None, exact(Kind::U32, "0")).unwrap();
+    assert!(before.hits().is_empty());
+    f.set_len((bytes + 4) as u64).unwrap();
+    let after = run(&f, Some(&before), Filter::Unchanged).unwrap();
+    assert_eq!(after.lost, 1023);
+    assert_eq!(after.count(), bytes / 4 + 1);
+    assert_eq!(after.count() + after.lost, before.count());
 }

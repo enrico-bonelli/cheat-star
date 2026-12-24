@@ -1,0 +1,1 @@
+{"pointer_size":8,"modules":[{"name":"Demo.bin","base":"1000","size":"8"}],"segments":[{"address":"1000","bytes":"A3 71 00 C4 28 00 00 00"},{"address":"2000","bytes":"A3 71 00 C4"}]}

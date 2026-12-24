@@ -1,0 +1,314 @@
+//! A separate bounded search. Results never enter the live address table
+//! implicitly, including while switching between a file and an attached game.
+use super::*;
+use cheat_star::scan::{Matches, MemoryImage, Request};
+
+struct Worker {
+    progress: Arc<Progress>,
+    task: JoinHandle<Result<Matches>>,
+}
+impl Drop for RangeSearch {
+    fn drop(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.progress.cancel();
+        }
+    }
+}
+pub(super) struct RangeSearch {
+    image: Option<(String, Arc<MemoryImage>)>,
+    start: String,
+    end: String,
+    request: Request,
+    matches: Option<Arc<Matches>>,
+    worker: Option<Worker>,
+    error: Option<String>,
+}
+impl Default for RangeSearch {
+    fn default() -> Self {
+        Self {
+            image: None,
+            start: String::new(),
+            end: String::new(),
+            request: Request {
+                vartype: 8,
+                option: 1,
+                case_sensitive: true,
+                ..Default::default()
+            },
+            matches: None,
+            worker: None,
+            error: None,
+        }
+    }
+}
+impl RangeSearch {
+    fn run(&mut self, live: Option<Arc<Session>>, refine: bool) -> Result<()> {
+        let image = self.image.as_ref().map(|(_, i)| i.clone());
+        anyhow::ensure!(image.is_some() || live.is_some(), tr("Select a game first"));
+        let hex = |text: &str| {
+            u64::from_str_radix(text.trim().trim_start_matches("0x"), 16)
+                .context(tr("Expected hexadecimal address"))
+        };
+        let mut query = self.request.clone();
+        query.range = hex(&self.start)?..hex(&self.end)?;
+        anyhow::ensure!(!query.range.is_empty(), tr("End must exceed start."));
+        let previous = if refine {
+            Some(self.matches.clone().context(tr("Run a first scan"))?)
+        } else {
+            None
+        };
+        let progress = Arc::new(Progress::default());
+        let control = progress.clone();
+        let task = thread::Builder::new()
+            .name("range-search".into())
+            .spawn(move || {
+                if let Some(image) = image {
+                    image.query(query, previous.as_deref(), &control)
+                } else {
+                    live.unwrap().query(query, previous.as_deref(), &control)
+                }
+            })?;
+        self.worker = Some(Worker { task, progress });
+        self.error = None;
+        Ok(())
+    }
+    fn poll(&mut self) {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|job| job.task.is_finished())
+        {
+            let job = self.worker.take().unwrap();
+            let result = job.task.join();
+            if job.progress.cancelled() {
+                self.error = Some(tr("Scan cancelled. Previous results kept.").into());
+                return;
+            }
+            match result {
+                Ok(Ok(matches)) => self.matches = Some(Arc::new(matches)),
+                Ok(Err(err)) => self.error = Some(crate::i18n::engine(&err)),
+                Err(_) => self.error = Some(tr("Scan worker stopped unexpectedly").into()),
+            }
+        }
+    }
+    fn form(&mut self, ui: &mut Ui, live: Option<&Arc<Session>>) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tr("Open image…")).clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("JSON", &["json"])
+                    .pick_file()
+            {
+                match MemoryImage::open(&path) {
+                    Ok(m) => {
+                        self.image = Some((crate::filename(&path), Arc::new(m)));
+                        self.matches = None;
+                        self.error = None;
+                        self.start = "1".into();
+                        self.end = "8000000000000000".into();
+                    }
+                    Err(e) => self.error = Some(crate::i18n::engine(&e)),
+                }
+            }
+            if let Some((name, _)) = &self.image {
+                ui.colored_label(
+                    ACCENT,
+                    localized_format!("Simulated · {name}", "Simulazione · {name}"),
+                );
+                if ui.button(tr("Unload")).clicked() {
+                    *self = Default::default();
+                }
+            } else if let Some(s) = live {
+                ui.label(format!(
+                    "{} · PID {} · 4 MiB max",
+                    tr("Read only"),
+                    s.process().pid
+                ));
+            } else {
+                ui.label(tr("Use an image or connect a process."));
+            }
+        });
+        ui.horizontal(|ui| {
+            for (title, v) in [
+                ("Start (hex)", &mut self.start),
+                ("End (exclusive)", &mut self.end),
+            ] {
+                ui.label(tr(title));
+                ui.add(TextEdit::singleline(v).desired_width(145.));
+            }
+        });
+        let q = &mut self.request;
+        ui.horizontal_wrapped(|ui| {
+            let was_type = q.vartype;
+            let types = [
+                "U8", "U16", "U32", "U64", "Float", "Double", "UTF-8", "UTF-16LE", "AOB", "Bits",
+            ];
+            egui::ComboBox::from_id_salt("range-type")
+                .selected_text(types[q.vartype as usize])
+                .show_ui(ui, |ui| {
+                    for (n, title) in types.iter().enumerate() {
+                        ui.selectable_value(&mut q.vartype, n as u8, *title);
+                    }
+                });
+            if was_type != q.vartype {
+                q.option = 1;
+            }
+            let options = [
+                "Unknown",
+                "Exact",
+                "Between",
+                ">",
+                "<",
+                "Increased",
+                "+ Δ",
+                "Decreased",
+                "− Δ",
+                "Changed",
+                "Unchanged",
+            ];
+            egui::ComboBox::from_id_salt("range-option")
+                .selected_text(tr(options[q.option as usize]))
+                .show_ui(ui, |ui| {
+                    for (n, title) in options.iter().enumerate() {
+                        if q.vartype <= 5
+                            || matches!(n, 1 | 9 | 10)
+                            || q.vartype == 9 && matches!(n, 5 | 7)
+                        {
+                            ui.selectable_value(&mut q.option, n as u8, tr(title));
+                        }
+                    }
+                });
+            if matches!(q.vartype, 4 | 5) && q.option == 1 {
+                let modes = ["Rounded", "Extreme", "Truncated"];
+                egui::ComboBox::from_id_salt("range-rounding")
+                    .selected_text(tr(modes[q.rounding as usize]))
+                    .show_ui(ui, |ui| {
+                        for (n, title) in modes.iter().enumerate() {
+                            ui.selectable_value(&mut q.rounding, n as u8, tr(title));
+                        }
+                    });
+            }
+        });
+        if matches!(q.option, 1..=4 | 6 | 8) {
+            ui.horizontal(|ui| {
+                ui.label(tr("Value"));
+                ui.add(
+                    TextEdit::singleline(&mut q.low)
+                        .desired_width(205.)
+                        .hint_text(if q.vartype == 8 { "A? 71 ?? C4" } else { "" }),
+                );
+                if q.option == 2 {
+                    ui.add(TextEdit::singleline(&mut q.high).desired_width(135.));
+                }
+            });
+        }
+        let first = q.option <= 4 && (self.image.is_some() || live.is_some());
+        let mut run = None;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(first, Button::new(tr("First scan")))
+                .clicked()
+            {
+                run = Some(false)
+            }
+            if ui
+                .add_enabled(
+                    self.matches.is_some() && q.option != 0,
+                    Button::new(tr("Next scan")),
+                )
+                .clicked()
+            {
+                run = Some(true)
+            }
+        });
+        if let Some(refine) = run
+            && let Err(e) = self.run(live.cloned(), refine)
+        {
+            self.error = Some(crate::i18n::engine(&e));
+        }
+    }
+    fn draw(&mut self, ctx: &egui::Context, live: Option<&Arc<Session>>) -> bool {
+        self.poll();
+        let mut close = false;
+        let modal = egui::Modal::new("range-search".into()).show(ctx, |ui| {
+            ui.set_width(515.);
+            ui.horizontal(|ui| {
+                ui.heading(tr("Range scan"));
+                close = ui.button(tr("Close")).clicked();
+            });
+            if let Some(job) = &self.worker {
+                ctx.request_repaint_after(Duration::from_millis(40));
+                if ui.button(tr("Cancel")).clicked() {
+                    job.progress.cancel();
+                }
+            } else {
+                self.form(ui, live);
+            }
+            if let Some(reason) = &self.error {
+                ui.colored_label(Color32::LIGHT_RED, reason);
+            }
+            if let Some(hits) = &self.matches {
+                let n = hits.rows.len();
+                ui.label(localized_format!(
+                    "{n} matches · at scan",
+                    "{n} risultati · alla scansione"
+                ));
+                ScrollArea::both()
+                    .max_height(155.)
+                    .show_rows(ui, 20., n, |ui, range| {
+                        for row in &hits.rows[range] {
+                            let bit = row.bit.map(|n| format!(".{n}")).unwrap_or_default();
+                            ui.monospace(format!(
+                                "{:X}{bit}   {}",
+                                row.address,
+                                row.value
+                                    .chars()
+                                    .take(100)
+                                    .map(|c| if c.is_control() { '�' } else { c })
+                                    .collect::<String>()
+                            ));
+                        }
+                    });
+            }
+        });
+        close || modal.should_close()
+    }
+}
+impl Scanner {
+    pub(crate) fn range_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(dialog) = &mut self.range
+            && dialog.draw(ctx, self.session.as_ref())
+        {
+            self.range = None;
+        }
+    }
+    pub(crate) fn range_open(&self) -> bool {
+        self.range.is_some()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn simulated_range_keeps_last_matches_after_invalid_refinement() {
+        let mut dialog = RangeSearch::default();
+        let m = MemoryImage::parse(include_bytes!("../../tests/fixtures/bytes.json")).unwrap();
+        dialog.image = Some(("demo".into(), Arc::new(m)));
+        dialog.start = "1000".into();
+        dialog.end = "1004".into();
+        dialog.request.low = "A? 71 ?? C4".into();
+        dialog.run(None, false).unwrap();
+        while dialog.worker.is_some() {
+            dialog.poll();
+            thread::yield_now();
+        }
+        let original = dialog.matches.as_ref().unwrap().clone();
+        assert_eq!(original.rows[0].address, 0x1000);
+        dialog.request.low = "GG".into();
+        dialog.run(None, true).unwrap();
+        while dialog.worker.is_some() {
+            dialog.poll();
+            thread::yield_now();
+        }
+        assert!(dialog.error.is_some() && Arc::ptr_eq(&original, dialog.matches.as_ref().unwrap()));
+    }
+}

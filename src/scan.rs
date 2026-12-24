@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     io::ErrorKind,
     ops::Range,
-    os::unix::fs::{FileExt, MetadataExt},
+    os::unix::fs::MetadataExt,
     sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
 
@@ -49,6 +49,9 @@ impl Process {
         })
     }
 
+    pub fn by_pid(pid: u32) -> Result<Self> {
+        Self::identify(pid, fs::metadata("/proc/self")?.uid()).map_err(access::classify)
+    }
     pub fn list() -> Result<Vec<Self>> {
         let uid = fs::metadata("/proc/self")?.uid();
         let mut items = Vec::new();
@@ -63,12 +66,12 @@ impl Process {
         Ok(items)
     }
 
-    fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         let uid = fs::metadata("/proc/self")?.uid();
-        let current = Self::identify(self.pid, uid).context("Game no longer available")?;
+        let current = Self::identify(self.pid, uid).map_err(access::classify)?;
         ensure!(
             current.started == self.started && current.image == self.image,
-            "Process changed. Select the game again."
+            AccessError::Replaced
         );
         Ok(())
     }
@@ -93,7 +96,7 @@ impl Process {
     pub fn attach(&self) -> Result<Session> {
         self.check()?;
         let memory = File::open(format!("/proc/{}/mem", self.pid))
-            .context("Cannot open game memory for reading")?;
+            .map_err(|e| access::classify(e.into()))?;
         self.check()?;
         Ok(Session {
             process: self.clone(),
@@ -102,6 +105,13 @@ impl Process {
     }
 }
 
+mod access;
+pub use access::AccessError;
+mod query;
+pub use offline::Request;
+pub use query::{Match, Matches};
+mod source;
+use source::Source;
 mod baseline;
 pub mod memory;
 pub(crate) mod offline;
@@ -147,10 +157,10 @@ pub struct Snapshot {
     stride: usize,
     pub skipped_bytes: u64,
     pub lost: usize,
-    process: Process,
+    process: Option<Process>,
 }
 impl Snapshot {
-    fn new(process: Process, kind: Kind, width: usize) -> Self {
+    fn new(process: Option<Process>, kind: Kind, width: usize) -> Self {
         Self {
             process,
             kind,
@@ -228,7 +238,7 @@ impl Snapshot {
 pub struct Progress {
     done: AtomicU64,
     total: AtomicU64,
-    cancelled: AtomicBool,
+    cancelled: std::sync::Arc<AtomicBool>,
 }
 
 impl Progress {
@@ -242,17 +252,22 @@ impl Progress {
         self.cancelled.load(Relaxed)
     }
     fn check(&self) -> Result<()> {
-        ensure!(!self.cancelled(), "Scan cancelled");
+        ensure!(!self.cancelled(), AccessError::Cancelled);
         Ok(())
     }
 }
 
 fn regions(maps: &str) -> Vec<Range<u64>> {
+    mappings(maps, false)
+}
+fn mappings(maps: &str, inspect: bool) -> Vec<Range<u64>> {
     maps.lines()
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
             let (start, end) = parts.next()?.split_once('-')?;
-            if parts.next()? != "rw-p" || parts.nth(3).is_some_and(|path| path.starts_with("/dev/"))
+            let flags = parts.next()?;
+            if !(flags == "rw-p" || (inspect && flags == "r--p"))
+                || parts.nth(3).is_some_and(|path| path.starts_with("/dev/"))
             {
                 return None;
             }
@@ -303,7 +318,7 @@ impl Session {
         self.process.check()?;
         if let Some(old) = before {
             ensure!(
-                old.process == self.process,
+                old.process.as_ref() == Some(&self.process),
                 "Results belong to a different process"
             );
         }
@@ -324,8 +339,8 @@ impl Session {
 }
 
 fn search(
-    file: &File,
-    process: Process,
+    file: &impl Source,
+    process: impl Into<Option<Process>>,
     ranges: &[Range<u64>],
     before: Option<&Snapshot>,
     filter: Filter,
@@ -333,6 +348,7 @@ fn search(
     options: impl Into<ScanOptions>,
 ) -> Result<Snapshot> {
     progress.check()?;
+    let process = process.into();
     let options = options.into();
     if matches!(filter, Filter::Between(_)) {
         ensure!(
@@ -386,7 +402,7 @@ fn search(
 // Short reads are consumed before advancing. Never join text across read errors
 // or mapping boundaries. Each block starts at a page-aligned address on Linux.
 fn blocks(
-    file: &File,
+    file: &impl Source,
     ranges: &[Range<u64>],
     progress: &Progress,
     mut visit: impl FnMut(u64, &[u8], bool) -> Result<()>,
@@ -401,7 +417,7 @@ fn blocks(
         while at < range.end {
             progress.check()?;
             let len = (range.end - at).min(BLOCK as u64) as usize;
-            let step = match file.read_at(&mut buffer[..len], at) {
+            let step = match file.chunk(&mut buffer[..len], at) {
                 Ok(0) => anyhow::bail!("Game exited or replaced its address space"),
                 Ok(n) => {
                     visit(at, &buffer[..n], contiguous)?;
@@ -426,7 +442,7 @@ fn blocks(
 }
 
 fn first_text(
-    file: &File,
+    file: &impl Source,
     ranges: &[Range<u64>],
     needle: &Exact,
     progress: &Progress,
@@ -470,7 +486,7 @@ fn first_text(
 }
 
 fn refine(
-    file: &File,
+    file: &impl Source,
     ranges: &[Range<u64>],
     old: &[Hit],
     filter: &Filter,
@@ -505,7 +521,7 @@ fn refine(
                 j += 1;
             }
             let n = (old[j - 1].address + width as u64 - start) as usize;
-            match file.read_exact_at(&mut bytes[..n], start) {
+            match file.fill(&mut bytes[..n], start) {
                 Ok(()) => {
                     for hit in &old[i..j] {
                         let pos = (hit.address - start) as usize;

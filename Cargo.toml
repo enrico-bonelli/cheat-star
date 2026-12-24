@@ -1,6 +1,6 @@
 [package]
 name = "cheat-star"
-version = "0.1.40"
+version = "0.7.0"
 default-run = "cheat-star"
 edition = "2024"
 license = "MIT"
@@ -17,9 +17,10 @@ doc = false
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe", "dep:rfd", "dep:sha2"]
+gui = ["dep:winit", "dep:eframe", "dep:rfd", "dep:sha2"]
 
 [dependencies]
+winit = { optional = true, version = "0.30", default-features = false }
 anyhow = "1"
 memchr = "2"
 eframe = { optional = true, version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }

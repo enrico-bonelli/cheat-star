@@ -1,0 +1,27 @@
+<CheatTable><CheatEntries>
+<CheatEntry><ID>41</ID><Description>"Image score"</Description><AssemblerScript><![CDATA[
+aobscanmodule(Anchor,"Demo.bin",A? 71 ?? C4)
+define(Score,Anchor+4)
+[ENABLE]
+assert(Score,28 00 00 00)
+Score: db 2A 00 00 00
+{$lua}
+assert(readInteger('Score')==42)
+print('enabled',readInteger('Score'))
+{$asm}
+[DISABLE]
+assert(Score,2A 00 00 00)
+Score: db 28 00 00 00
+{$lua}
+print('disabled',readInteger('Score'))
+]]></AssemblerScript></CheatEntry>
+<CheatEntry><ID>42</ID><Description>"Bytes only"</Description><AssemblerScript>
+aobscan(Score,28 00 00 00)
+[ENABLE]
+Score: db 2A
+assert(Score,2A)
+[DISABLE]
+Score: db 28
+assert(Score,28)
+</AssemblerScript></CheatEntry>
+</CheatEntries></CheatTable>

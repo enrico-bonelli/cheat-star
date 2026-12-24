@@ -122,14 +122,130 @@ impl Scope {
 #[derive(Default)]
 pub(crate) struct Conditions {
     pub definitions: Vec<Definition>,
-    pub assertions: Vec<Assertion>,
+    pub steps: Vec<ImageStep>,
 }
 
-pub(crate) struct Assertion {
+pub(crate) struct ImageStep {
     pub phase: Phase,
     pub line: usize,
     pub expression: String,
-    pub expected: Vec<(u8, u8)>,
+    pub action: ImageAction,
+}
+
+pub(crate) enum ImageAction {
+    Verify(Vec<(u8, u8)>),
+    Store(Vec<u8>),
+}
+
+/// Resolve unique patterns in the caller's original image. The resulting
+/// alias obeys the same phase and line visibility rules as define.
+pub(crate) struct ImagePlan<'a> {
+    pub memory: &'a crate::scan::MemoryImage,
+    pub simulate: bool,
+    pub budget: crate::scan::offline::Budget,
+}
+impl ImagePlan<'_> {
+    fn prepare(
+        &mut self,
+        table: &Table,
+        scope: &mut Scope,
+        steps: &mut Vec<ImageStep>,
+        phase: Phase,
+        line: usize,
+        text: &str,
+    ) -> Result<(), &'static str> {
+        use crate::scan::{Request, StaticExpr};
+        let (op, rest) = operation(text);
+        if op.eq_ignore_ascii_case("aobscan") || op.eq_ignore_ascii_case("aobscanmodule") {
+            if phase == Phase::Disable || text.len() > 16384 {
+                return Err("invalid_pattern_declaration");
+            }
+            let args = rest
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .ok_or("bad_arguments")?;
+            let mut fields = super::plan::fields(args);
+            let name = fields.next().ok_or("missing_name")?;
+            let range = if op.eq_ignore_ascii_case("aobscanmodule") {
+                let raw = fields.next().ok_or("missing_module")?;
+                let name = raw
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(raw);
+                let m = self
+                    .memory
+                    .module_list
+                    .iter()
+                    .find(|m| m.name.eq_ignore_ascii_case(name))
+                    .ok_or("unknown_module")?;
+                m.base..m.base + m.size.ok_or("unknown_module_size")?
+            } else {
+                0..u64::MAX
+            };
+            let low = fields.next().ok_or("missing_pattern")?;
+            if fields.next().is_some() {
+                return Err("bad_arguments");
+            }
+            let q = Request {
+                range,
+                low: low.into(),
+                option: 1,
+                vartype: 8,
+                ..Default::default()
+            };
+            let hits = self
+                .memory
+                .search(q, None, &mut self.budget)
+                .map_err(|_| "invalid_or_excessive_pattern")?;
+            let at = match hits.addresses.as_slice() {
+                [] => return Err("pattern_missing"),
+                [at] => at,
+                _ => return Err("pattern_ambiguous"),
+            };
+            scope.enter(phase);
+            return scope.declare(table, phase, line, &format!("define({name},#{at})"));
+        }
+        // Only a literal byte row with its own address is executable.
+        // No cursor, code, implicit allocation or process writer is involved.
+        if let Some((origin, row)) = text.split_once(':')
+            && let (op, data) = operation(row.trim())
+            && op.eq_ignore_ascii_case("db")
+        {
+            if !self.simulate {
+                return Err("requires_simulated_writes");
+            }
+            if phase == Phase::Shared || steps.len() >= 256 || text.len() > 16384 {
+                return Err("invalid_data_row");
+            }
+            scope.enter(phase);
+            let address = match table.aa_expression(origin.trim(), &scope.names) {
+                Ok(StaticExpr::Number(n)) if n > 0 => n as u64,
+                _ => return Err("unresolved_data_address"),
+            };
+            let bytes = data
+                .split_ascii_whitespace()
+                .map(|b| {
+                    if b.len() != 2 || !b.bytes().all(|c| c.is_ascii_hexdigit()) {
+                        return Err("invalid_byte");
+                    }
+                    u8::from_str_radix(b, 16).map_err(|_| "invalid_byte")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if !(1..=4096).contains(&bytes.len())
+                || self.memory.bytes(address, bytes.len()).is_none()
+            {
+                return Err("missing_data_span");
+            }
+            steps.push(ImageStep {
+                phase,
+                line,
+                expression: format!("{address:X}"),
+                action: ImageAction::Store(bytes),
+            });
+            return Ok(());
+        }
+        scope.check_line(table, steps, phase, line, text)
+    }
 }
 
 fn assertion(
@@ -138,7 +254,7 @@ fn assertion(
     phase: Phase,
     line: usize,
     args: &str,
-) -> std::result::Result<Assertion, &'static str> {
+) -> std::result::Result<ImageStep, &'static str> {
     let mut args = super::plan::fields(args.strip_suffix(')').ok_or("bad_assert")?);
     let (Some(source), Some(pattern), None) = (args.next(), args.next(), args.next()) else {
         return Err("bad_assert");
@@ -149,11 +265,11 @@ fn assertion(
         _ => return Err("invalid_source"),
     }
     let expected = crate::scan::offline::pattern(pattern).map_err(|_| "invalid_pattern")?;
-    Ok(Assertion {
+    Ok(ImageStep {
         phase,
         line,
         expression: source.to_owned(),
-        expected,
+        action: ImageAction::Verify(expected),
     })
 }
 
@@ -185,7 +301,7 @@ impl Scope {
     fn check_line(
         &mut self,
         table: &Table,
-        assertions: &mut Vec<Assertion>,
+        steps: &mut Vec<ImageStep>,
         phase: Phase,
         line: usize,
         text: &str,
@@ -194,10 +310,10 @@ impl Scope {
         if let Some((name, args)) = text.split_once('(')
             && name.trim().eq_ignore_ascii_case("assert")
         {
-            if assertions.len() >= 256 || text.len() > 16384 {
+            if steps.len() >= 256 || text.len() > 16384 {
                 Err("assert_limit")
             } else {
-                assertion(table, self, phase, line, args).map(|check| assertions.push(check))
+                assertion(table, self, phase, line, args).map(|check| steps.push(check))
             }
         } else {
             self.declare(table, phase, line, text)
@@ -213,7 +329,7 @@ impl Table {
         declarations: &std::collections::BTreeSet<usize>,
     ) -> Option<Finding> {
         let mut scope = Scope::default();
-        let mut assertions = Vec::new();
+        let mut steps = Vec::new();
         let mut next = None;
         let mut budget = 0;
         Script::walk(source, &mut budget, 0, &mut Default::default(), |event| {
@@ -221,7 +337,7 @@ impl Table {
                 && next.is_none()
                 && !(declarations.contains(&line)
                     && operation(text).0.eq_ignore_ascii_case("alloc"))
-                && let Err(code) = scope.check_line(self, &mut assertions, phase, line, text)
+                && let Err(code) = scope.check_line(self, &mut steps, phase, line, text)
             {
                 next = Some(rejected(phase, line, text, code));
             }
@@ -232,14 +348,25 @@ impl Table {
     /// Preflight the entire record before starting even the table initializer.
     /// Only scoped aliases and read-only pattern checks can accompany Lua.
     pub(crate) fn lua_conditions(&self, source: &str) -> Result<Conditions, ConditionError> {
-        let mut assertions = Vec::new();
+        self.image_conditions(source, None)
+    }
+
+    pub(crate) fn image_conditions(
+        &self,
+        source: &str,
+        mut image: Option<&mut ImagePlan<'_>>,
+    ) -> Result<Conditions, ConditionError> {
+        let mut steps = Vec::new();
         let mut scope = Scope::default();
         let mut problem = None;
         let mut budget = 0;
         let (script, _) = Script::walk(source, &mut budget, 0, &mut Default::default(), |event| {
             if let Event::Assembly(phase, line, text) = event
                 && problem.is_none()
-                && let Err(code) = scope.check_line(self, &mut assertions, phase, line, text)
+                && let Err(code) = match image.as_deref_mut() {
+                    Some(plan) => plan.prepare(self, &mut scope, &mut steps, phase, line, text),
+                    None => scope.check_line(self, &mut steps, phase, line, text),
+                }
             {
                 problem = Some(ConditionError::Rejected(rejected(phase, line, text, code)));
             }
@@ -247,12 +374,12 @@ impl Table {
         if let Some(error) = problem {
             return Err(error);
         }
-        if script.partial || (scope.definitions.is_empty() && assertions.is_empty()) {
+        if script.partial || (scope.definitions.is_empty() && steps.is_empty()) {
             return Err(ConditionError::Incomplete);
         }
         Ok(Conditions {
             definitions: scope.definitions,
-            assertions,
+            steps,
         })
     }
 }

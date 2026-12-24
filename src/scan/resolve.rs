@@ -1,5 +1,5 @@
 //! Compile the data-only subset of CT addresses into a bounded list of reads and additions.
-use super::{DisplayMode, Kind, Session, regions};
+use super::{AccessError, DisplayMode, Kind, Session};
 use crate::Address;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -155,7 +155,7 @@ fn location(
             .context("Module resolution requires an image or a process")?
             .get(name)
             .with_context(|| format!("Unknown module or symbol ‘{name}’"))?
-            .with_context(|| format!("Ambiguous module ‘{name}’"))?,
+            .with_context(|| AccessError::Ambiguous(name.clone()))?,
     };
     ensure!(
         at != 0 && (width != Some(4) || at <= u32::MAX as u64),
@@ -200,7 +200,7 @@ impl Reader<'_> {
                     .ranges
                     .get(index)
                     .is_some_and(|r| r.contains(&at) && r.end - at >= buffer.len() as u64),
-            "Outside readable game data at {at:X}"
+            AccessError::Missing(at)
         );
         self.memory
             .read_exact_at(buffer, at)
@@ -278,8 +278,8 @@ impl Session {
         self.process.check()?;
         let maps = fs::read(format!("/proc/{}/maps", self.process.pid))?;
         let maps = String::from_utf8_lossy(&maps);
-        let ranges = regions(&maps);
-        ensure!(!ranges.is_empty(), "No private writable regions");
+        let ranges = super::mappings(&maps, true);
+        ensure!(!ranges.is_empty(), "No readable private data");
         let reader = Reader {
             memory: &self.memory,
             ranges,
@@ -328,7 +328,7 @@ mod tests {
     fn reader<'a>(memory: &'a File, symbols: &'a BTreeMap<String, u64>) -> Reader<'a> {
         Reader {
             memory,
-            ranges: regions(MAPS),
+            ranges: crate::scan::regions(MAPS),
             modules: modules(MAPS),
             symbols,
             width: Some(8),

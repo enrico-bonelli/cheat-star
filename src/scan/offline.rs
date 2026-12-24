@@ -104,7 +104,9 @@ pub(crate) fn pattern(text: &str) -> Result<Vec<(u8, u8)>> {
     Ok(bytes)
 }
 
-pub(crate) struct Request {
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Request {
     pub option: u8,
     pub rounding: u8,
     pub decimal: bool,
@@ -225,12 +227,25 @@ impl Request {
 
 #[derive(Default)]
 pub(crate) struct Budget {
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     work: usize,
     stored: usize,
     runs: usize,
 }
 impl Budget {
+    pub(super) fn cancellable(progress: &super::Progress) -> Self {
+        Self {
+            cancel: Some(progress.cancelled.clone()),
+            ..Default::default()
+        }
+    }
     fn charge(&mut self, cost: usize) -> Result<()> {
+        if let Some(cancel) = &self.cancel {
+            ensure!(
+                !cancel.load(std::sync::atomic::Ordering::Relaxed),
+                super::AccessError::Cancelled
+            );
+        }
         self.work += cost;
         ensure!(
             self.work <= 64 * 1024 * 1024,

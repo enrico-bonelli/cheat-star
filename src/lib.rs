@@ -376,6 +376,15 @@ impl Table {
         self.structure_changed() || self.entries.iter().any(Entry::changed)
     }
 
+    /// Initial presentation only. The editor can still reveal and edit
+    /// hidden children without ever activating their scripts.
+    pub fn initial_folds(&self) -> Vec<bool> {
+        self.entries
+            .iter()
+            .map(|e| e.options.hide_children || e.options.always_hide_children)
+            .collect()
+    }
+
     /// During search include the ancestor chain, without changing expansion state.
     pub fn visible(&self, query: &str, collapsed: &[bool]) -> Vec<usize> {
         if !query.trim().is_empty() {

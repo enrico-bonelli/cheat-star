@@ -1,5 +1,6 @@
 mod cli;
 mod lua_batch;
+mod terminal;
 
 // Keep the desktop modules at the crate root while CLI-only builds omit
 // the entire UI, including its window system and graphics dependencies.

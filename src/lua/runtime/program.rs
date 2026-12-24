@@ -36,7 +36,7 @@ impl std::fmt::Display for AaBlocker {
         }
         write!(
             f,
-            "Only expression defines and image assertions can accompany offline Lua. Inspect with --check-aa"
+            "Inspect with --check-aa. Image patterns need --memory and byte rows require --simulate-writes"
         )
     }
 }
@@ -47,6 +47,8 @@ struct Program<'a> {
     blocks: Vec<Block<'a>>,
     conditions: Conditions,
     direct: bool,
+    children: Vec<usize>,
+    options: crate::EntryOptions,
 }
 
 pub(super) struct Plan<'a> {
@@ -103,7 +105,7 @@ fn local_layout(
         layout,
         Conditions {
             definitions: std::mem::take(&mut record.definitions),
-            assertions: vec![],
+            steps: vec![],
         },
     ))
 }
@@ -195,6 +197,11 @@ impl<'a> Plan<'a> {
             .transpose()?;
         let mut inventory = inventory.or(fresh.as_mut());
         let mut local_bytes = 0u64;
+        let mut image = options.image.map(|memory| crate::compat::plan::ImagePlan {
+            memory,
+            simulate: options.simulate,
+            budget: Default::default(),
+        });
         let mut plan = Self {
             locals: BTreeMap::new(),
             root: root.map(|(i, _)| i),
@@ -218,10 +225,46 @@ impl<'a> Plan<'a> {
                     continue;
                 }
             }
-            let source = entry
-                .script
-                .as_deref()
-                .with_context(|| format!("Record #{id} has no script"))?;
+            // The XML cannot grant execution privileges. Resolve the original
+            // child slots up front, before an initializer can reorder the list.
+            let flags = entry.options();
+            let mut children = vec![];
+            if flags.activate_children || flags.deactivate_children {
+                for (child, node) in table
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .take(entry.end)
+                    .skip(index + 1)
+                {
+                    if node.parent == Some(index) {
+                        // Deactivation alone can only affect a child whose
+                        // program was independently admitted into this VM.
+                        let direct = requested.iter().any(|&(i, _)| i == child);
+                        ensure!(
+                            !flags.activate_children || direct,
+                            "Record #{id}@{index}: child #{}@{child} requires --allow-record",
+                            node.id
+                        );
+                        if direct
+                            || bindings
+                                .iter()
+                                .any(|&(i, _)| i == child && node.script.is_some())
+                        {
+                            children.push(child);
+                        }
+                    }
+                }
+            }
+            let group = entry.kind == "Group" && entry.script.is_none() && !children.is_empty();
+            let source = if group {
+                ""
+            } else {
+                entry
+                    .script
+                    .as_deref()
+                    .with_context(|| format!("Record #{id} has no script"))?
+            };
             let (blocks, mixed) = Script::lua_blocks(source)?;
             let conditions = if local.contains(&(index, id)) {
                 let (layout, conditions) = local_layout(
@@ -235,7 +278,7 @@ impl<'a> Plan<'a> {
                 plan.locals.insert(index, layout);
                 conditions
             } else if mixed {
-                table.lua_conditions(source).map_err(|error|match error {
+                table.image_conditions(source,image.as_mut()).map_err(|error|match error {
                     ConditionError::Rejected(finding) => anyhow::Error::new(AaBlocker {
                         finding, lua_blocks:blocks.len(), selector:format!("{id}@{index}"),
                     }),
@@ -246,8 +289,11 @@ impl<'a> Plan<'a> {
             } else {
                 Conditions::default()
             };
-            total += conditions.assertions.len();
-            ensure!(!blocks.is_empty(), "Record #{id} has no Lua block");
+            total += conditions.steps.len();
+            ensure!(
+                group || !blocks.is_empty() || (image.is_some() && !conditions.steps.is_empty()),
+                "Record #{id} has no Lua block"
+            );
             total += blocks.len();
             ensure!(
                 total <= 4096,
@@ -259,6 +305,8 @@ impl<'a> Plan<'a> {
                     id,
                     blocks,
                     conditions,
+                    children,
+                    options: flags,
                     direct: requested.contains(&(index, id)),
                 },
             );
@@ -273,7 +321,7 @@ impl<'a> Plan<'a> {
     pub fn image_required_by(&self) -> Option<u32> {
         self.programs
             .values()
-            .find(|p| !p.conditions.assertions.is_empty())
+            .find(|p| !p.conditions.steps.is_empty())
             .map(|p| p.id)
     }
 
@@ -315,7 +363,7 @@ impl<'a> Plan<'a> {
                 let mut entries = Vec::new();
                 for (n, check) in program
                     .conditions
-                    .assertions
+                    .steps
                     .iter()
                     .enumerate()
                     .filter(|(_, c)| c.phase == phase)
@@ -324,7 +372,14 @@ impl<'a> Plan<'a> {
                     part.set("assertion", n)?;
                     part.set(
                         "label",
-                        format!("{phase:?} AA assert at line {}", check.line),
+                        format!(
+                            "{phase:?} AA {} at line {}",
+                            match check.action {
+                                crate::compat::plan::ImageAction::Verify(_) => "assert",
+                                crate::compat::plan::ImageAction::Store(_) => "db",
+                            },
+                            check.line
+                        ),
                     )?;
                     entries.push((check.line, part));
                 }
@@ -352,6 +407,16 @@ impl<'a> Plan<'a> {
                 }
             }
             actions.set("direct", program.direct)?;
+            actions.set(
+                "hideInactive",
+                program.options.hide_children && !program.options.always_hide_children,
+            )?;
+            actions.set(
+                "children",
+                lua.create_sequence_from(program.children.iter().copied())?,
+            )?;
+            actions.set("activate", program.options.activate_children)?;
+            actions.set("deactivate", program.options.deactivate_children)?;
             actions.set("localData", self.locals.contains_key(&index))?;
             actions.set(true, enable)?;
             actions.set(false, disable)?;
@@ -383,11 +448,11 @@ impl<'a> Plan<'a> {
         index: usize,
         number: usize,
         state: &mut crate::scan::Offline,
-    ) -> mlua::Result<&crate::compat::plan::Assertion> {
+    ) -> mlua::Result<&crate::compat::plan::ImageStep> {
         let check = self
             .programs
             .get(&index)
-            .and_then(|p| p.conditions.assertions.get(number))
+            .and_then(|p| p.conditions.steps.get(number))
             .ok_or_else(|| Error::runtime("Unknown AA assertion"))?;
         self.bind_at(
             index,
@@ -430,6 +495,21 @@ impl<'a> Plan<'a> {
                 }
                 def.bind(aliases);
             }
+        }
+        Ok(())
+    }
+}
+
+impl Plan<'_> {
+    pub(super) fn check_compilation(&self) -> Result<()> {
+        let lua = super::vm()?;
+        for block in self
+            .init
+            .iter()
+            .chain(self.programs.values().flat_map(|p| &p.blocks))
+        {
+            compile(&lua, *block)
+                .with_context(|| format!("{:?} block at line {}", block.phase, block.first_line))?;
         }
         Ok(())
     }

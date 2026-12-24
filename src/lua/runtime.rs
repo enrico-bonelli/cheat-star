@@ -17,6 +17,8 @@ use std::{
 };
 
 mod bindings;
+mod capability;
+pub use capability::Capability;
 mod clock;
 mod lookup;
 mod packed;
@@ -110,6 +112,10 @@ fn records(lua: &Lua, table: &Table) -> mlua::Result<mlua::Table> {
         row.set("ID", e.id.trim().parse::<u32>().ok())?;
         row.set("Color", e.color)?;
         row.set("NoCheckbox", e.no_checkbox)?;
+        row.set(
+            "Collapsed",
+            e.options().hide_children || e.options().always_hide_children,
+        )?;
         row.set("Description", e.description.value.as_str())?;
         row.set("Address", e.address.value.as_str())?;
         row.set("AddressString", e.address.value.as_str())?;
@@ -424,6 +430,41 @@ impl Table {
         &self,
         options: Session<'_, T>,
         local_data: &[RecordSelector],
+    ) -> Result<Run> {
+        self.execute_session(options, local_data, None)
+    }
+
+    /// Return the private final image only on success. A cooperative harness
+    /// may inspect named fields without giving a Lua VM access to any process.
+    pub fn simulate_image(
+        &self,
+        id: RecordSelector,
+        original: &MemoryImage,
+        advance_ms: u32,
+    ) -> Result<(Run, MemoryImage)> {
+        let mut final_image = None;
+        let run = self.execute_session(
+            Session {
+                id: Some(id),
+                image: Some(original),
+                simulate: true,
+                advance_ms,
+                ..Default::default()
+            },
+            &[],
+            Some(&mut final_image),
+        )?;
+        Ok((
+            run,
+            final_image.expect("simulation always supplies an image"),
+        ))
+    }
+
+    fn execute_session<T: Copy + Into<RecordSelector>>(
+        &self,
+        options: Session<'_, T>,
+        local_data: &[RecordSelector],
+        result: Option<&mut Option<MemoryImage>>,
     ) -> Result<Run> {
         let Session {
             image,
@@ -883,12 +924,16 @@ impl Table {
                     scope.create_function(|_, (index, check): (usize, usize)| {
                         let check = plan.assertion(index, check, &mut offline.borrow_mut())?;
                         let at = resolve(OfflineTarget::Expression(&check.expression))?;
+                        use crate::compat::plan::ImageAction;
+                        let expected = match &check.action {
+                            ImageAction::Verify(bytes) => bytes,
+                            ImageAction::Store(data) => return patch(at, data),
+                        };
                         let snapshot = memory.borrow();
                         let bytes = snapshot
-                            .bytes(at, check.expected.len())
+                            .bytes(at, expected.len())
                             .ok_or_else(|| Error::runtime(format!("Missing bytes at {at:X}")))?;
-                        if let Some(offset) = check
-                            .expected
+                        if let Some(offset) = expected
                             .iter()
                             .zip(bytes)
                             .position(|(&(value, mask), byte)| byte & mask != value)
@@ -950,6 +995,9 @@ impl Table {
             Ok(())
         })?;
         let report = clock.take::<clock::Clock>()?.report;
+        if let Some(result) = result {
+            *result = image.map(|m| m.into_inner().into_owned());
+        }
         Ok(Run {
             dependencies,
             virtual_ui,
