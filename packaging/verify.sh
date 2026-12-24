@@ -23,6 +23,14 @@ cmp tests/lua_matrix.rs "$src/tests/lua_matrix.rs"
 cmp tests/lua_local_memory.rs "$src/tests/lua_local_memory.rs"
 cmp examples/local_memory.rs "$src/examples/local_memory.rs"
 cmp tests/table_tabs.rs "$src/tests/table_tabs.rs"
+cmp tests/linux_child.rs "$src/tests/linux_child.rs"
+cmp tests/fixtures/scan_target.rs "$src/tests/fixtures/scan_target.rs"
+(
+    cd "$testdir"
+    "$image" --appimage-extract 'usr/bin/*' >/dev/null
+    test -x squashfs-root/usr/bin/cheat-star
+    test ! -e squashfs-root/usr/bin/cheat-star-fixture
+)
 cmp src/cli.rs "$src/src/cli.rs"
 cmp src/desktop.rs "$src/src/desktop.rs"
 cmp tests/lua_mixed.rs "$src/tests/lua_mixed.rs"

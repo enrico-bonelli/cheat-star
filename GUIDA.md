@@ -7,14 +7,14 @@
 Per avviare la versione portatile, apri un terminale nella cartella del pacchetto. Se hai scaricato entrambi gli archivi e `SHA256SUMS`, verifica i file con `sha256sum -c SHA256SUMS`.
 
 ```sh
-chmod +x Cheat_Star-0.1.39-x86_64.AppImage
-./Cheat_Star-0.1.39-x86_64.AppImage --appimage-extract-and-run
+chmod +x Cheat_Star-0.1.40-x86_64.AppImage
+./Cheat_Star-0.1.40-x86_64.AppImage --appimage-extract-and-run
 ```
 
 Con FUSE puoi anche eseguire il file direttamente. Per aggiungere **Cheat Star** al menu delle applicazioni usa il comando seguente. Installa una copia locale che funziona anche se sposti l’AppImage.
 
 ```sh
-./Cheat_Star-0.1.39-x86_64.AppImage --appimage-extract-and-run --install-desktop
+./Cheat_Star-0.1.40-x86_64.AppImage --appimage-extract-and-run --install-desktop
 ```
 
 Ripeti il comando per aggiornare la copia. Per rimuoverla sostituisci `--install-desktop` con `--uninstall-desktop`. Le preferenze e le tabelle restano sul disco.
@@ -153,3 +153,18 @@ Usa `readInteger('Item')` oppure `readInteger('Item+4')`. I nomi esportati ignor
 ### Esplorare le dipendenze senza un gioco
 
 Scegli **Esplora l’esempio**, premi **Ctrl+I** e apri **Grafo**. Il percorso **Lua della tabella → #11 → Energy** mostra un riferimento esplicito a una voce. Clicca sul riquadro di sinistra per leggere lo script, su quello di destra per aprire la voce. Puoi cambiare destinazione con **Indietro**, **Avanti** o il menu centrale. Nella scheda **Lua** puoi cercare anche il nome di una funzione o il numero di riga. I collegamenti sono ricavati dal testo e gli script restano inattivi.
+
+## Provare lo scanner senza un gioco
+
+Dalla cartella dei sorgenti puoi eseguire gli [otto test](tests/linux_child.rs) sia durante lo sviluppo sia con le ottimizzazioni attive.
+
+```sh
+cargo test --locked --no-default-features --test linux_child
+cargo test --locked --release --no-default-features --test linux_child
+```
+
+Cargo compila [cheat-star-fixture](tests/fixtures/scan_target.rs), incluso nei sorgenti ed escluso dall’AppImage. Ogni prova live avvia un figlio dedicato. La prima riga JSON riporta PID, dimensione dei puntatori e indirizzi esadecimali. Ogni comando riceve una risposta prima del passo successivo.
+
+`READ score` restituisce il valore decimale. `SET score 40`, `INC`, `DEC` e `TOUCH` cambiano il punteggio nel figlio. `REPOINT` alterna la destinazione della catena di puntatori tra `score` e `reserve`. `QUIT` chiude il processo. I comandi di modifica rispondono con `OK` o `ERR`.
+
+Il motore legge soltanto. Se Linux impedisce al test di leggere la memoria del proprio figlio tramite `/proc`, la verifica segnala un errore. I test specifici per Dominions restano facoltativi.

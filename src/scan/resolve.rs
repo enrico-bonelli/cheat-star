@@ -208,28 +208,63 @@ impl Reader<'_> {
     }
 
     fn observe(&self, watch: &Watch) -> Result<Reading> {
-        let at = location(
-            &watch.base,
-            &watch.steps,
-            self.symbols,
-            Some(&self.modules),
-            self.width,
-            |at, buf| self.read(at, buf),
-        )?;
-        let mut buffer = [0; 4096];
-        let size = watch.bytes;
-        ensure!(
-            (1..=buffer.len()).contains(&size)
-                && (watch.kind.text() || size == watch.kind.width())
-                && (watch.kind != Kind::Utf16 || size.is_multiple_of(2)),
-            "Invalid data size"
-        );
-        self.read(at, &mut buffer[..size])?;
-        Ok(Reading {
-            location: at,
-            value: watch.kind.format_as(&buffer[..size], watch.display),
+        observe_with(watch, self.symbols, &self.modules, self.width, |at, buf| {
+            self.read(at, buf)
         })
     }
+}
+
+impl MemoryImage {
+    /// Resolve a read-only watch batch using the same display and pointer rules
+    /// as a session. Each unavailable address fails independently.
+    pub fn observe(
+        &self,
+        watches: &[&Watch],
+        symbols: &BTreeMap<String, u64>,
+    ) -> Vec<Result<Reading>> {
+        watches
+            .iter()
+            .map(|watch| {
+                observe_with(
+                    watch,
+                    symbols,
+                    &self.modules,
+                    Some(self.width),
+                    |at, buf| self.read(at, buf),
+                )
+            })
+            .collect()
+    }
+}
+
+fn observe_with(
+    watch: &Watch,
+    symbols: &BTreeMap<String, u64>,
+    modules: &Modules,
+    width: Option<usize>,
+    read: impl Fn(u64, &mut [u8]) -> Result<()>,
+) -> Result<Reading> {
+    let at = location(
+        &watch.base,
+        &watch.steps,
+        symbols,
+        Some(modules),
+        width,
+        &read,
+    )?;
+    let mut buffer = [0; 4096];
+    let size = watch.bytes;
+    ensure!(
+        (1..=buffer.len()).contains(&size)
+            && (watch.kind.text() || size == watch.kind.width())
+            && (watch.kind != Kind::Utf16 || size.is_multiple_of(2)),
+        "Invalid data size"
+    );
+    read(at, &mut buffer[..size])?;
+    Ok(Reading {
+        location: at,
+        value: watch.kind.format_as(&buffer[..size], watch.display),
+    })
 }
 
 impl Session {

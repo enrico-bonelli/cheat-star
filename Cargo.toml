@@ -1,10 +1,19 @@
 [package]
 name = "cheat-star"
-version = "0.1.39"
+version = "0.1.40"
+default-run = "cheat-star"
 edition = "2024"
 license = "MIT"
 description = "Native Linux editor for Cheat Engine XML tables"
 publish = false
+
+# A standalone child for integration tests. Never linked into the editor.
+[[bin]]
+name = "cheat-star-fixture"
+path = "tests/fixtures/scan_target.rs"
+test = false
+bench = false
+doc = false
 
 [features]
 default = ["gui"]

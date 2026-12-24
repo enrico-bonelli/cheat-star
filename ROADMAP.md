@@ -1,8 +1,8 @@
 # Cheat Star · Roadmap
 
-Aggiornata per la **0.1.39** del 24 dicembre 2026. Cheat Star è una preview MIT per Linux x86_64. La priorità passa dalla copertura statica alla correttezza del motore, misurata con prove ripetibili su dati controllati.
+Aggiornata per la **0.1.40** del 24 dicembre 2026. Cheat Star è una preview MIT per Linux x86_64. La priorità passa dalla copertura statica alla correttezza del motore, misurata con prove ripetibili su dati controllati.
 
-**Prossimo traguardo — 0.1.40.** Confrontare lo stesso insieme di valori letto da un’immagine e dal processo figlio di prova. Separare la lettura di intervalli dalla logica dei confronti e verificare uguaglianza dei risultati, intervalli mancanti, cancellazione e uscita del processo. Misurare memoria e tempi prima di introdurre parallelismo o una cache delle mappe.
+**Prossimo traguardo — 0.1.41.** Confrontare i risultati dei filtri numerici su un’immagine e sul processo di prova a ogni variazione nota. Verificare indirizzi, valori precedenti e correnti, allineamento e limiti degli intervalli. Misurare separatamente il costo della scansione su dati di dimensione crescente prima di scegliere se parallelizzare.
 
 La classificazione degli argomenti Lua prevista in precedenza è rinviata. L’analisi statica resta un controllo di regressione. Una chiamata riconosciuta o un blocco compilato non dimostrano l’esecuzione di una tabella.
 
@@ -21,7 +21,8 @@ Le versioni indicano l’ordine di lavoro proposto. Le date dipendono dai risult
 | 0.1.28–0.1.32 · completata | Identità delle voci, eventi e dipendenze Lua | ID duplicati selezionabili senza ambiguità. Test ripetibili per chiamate annidate, veto, errore, disattivazione e riattivazione, senza callback residue. |
 | 0.1.33–0.1.38 · conclusa | Diagnostica degli script misti | Esiti separati per analisi, compilazione e disponibilità delle funzioni. |
 | 0.1.39 · completata | Correttezza dello scanner, XML e build CLI | Regressioni numeriche coperte, schede Lua indipendenti e test superati anche senza GUI. |
-| 0.1.40 · prossima | Parità delle letture su dati controllati | Stessi dati e confronti su immagine e processo figlio. Risultati, errori e costi confrontabili. |
+| 0.1.40 · completata | Letture ripetibili senza gioco | Anteprime numeriche e catena di puntatori confrontate tra immagine e figlio. Test di annullamento, intervalli mancanti e uscita. |
+| 0.1.41 · prossima | Parità dei filtri numerici | Verificare gli stessi risultati sugli indirizzi di prova e misurare il costo rispetto alla quantità di dati. |
 | 0.2.x | Backend di lettura e compatibilità Linux | Separare criteri di scansione e lettura puntuale. Verificare diagnostica dei permessi, ampiezza dei puntatori e moduli ambigui con casi controllati. Isolare i profili dei giochi dal codice condiviso. |
 | 0.3.x | Ciclo completo delle tabelle | Riprodurre apertura, selezione, attivazione, disattivazione, salvataggio e riapertura di tabelle di prova. Controllare che i campi XML sconosciuti siano preservati. |
 | 0.4.x | Copertura di più giochi e formati XML | Aggiungere casi indipendenti e registrare per ogni famiglia quali voci sono state lette, compilate e provate in esecuzione. Conservare la serie storica del campione iniziale. |
@@ -33,22 +34,22 @@ Le versioni indicano l’ordine di lavoro proposto. Le date dipendono dai risult
 
 Campione locale di **17 tabelle**. Il campo storico `aa_records` comprende 419 record con script, suddivisi in 310 con solo Lua, 83 misti e 26 con solo AA. La serie misura l’analisi degli script. Non esiste un esecutore AA nativo. Le tabelle di terzi restano fuori dai pacchetti. La serie distingue i controlli statici dai test di esecuzione su esempi controllati.
 
-| Indicatore | 0.1.27 | 0.1.28 | 0.1.29 | 0.1.30 | 0.1.31 | 0.1.32 | 0.1.33 | 0.1.34 | 0.1.35 | 0.1.36 | 0.1.37 | 0.1.38 | 0.1.39 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Test automatici superati | 314 | 322 | 328 | 338 | 350 | 355 | 363 | 371 | 381 | 392 | 398 | 406 | 414 |
-| Test live esclusi | 7 | 7 | 7 | 7 | 7 | 7 | 7 | 7 | 7 | 7 | 7 | 7 | 7 |
-| Blocchi Lua compilati senza errori | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 |
-| Chiamate globali dirette non risolte | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 |
-| Nomi Lua non risolti | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 |
-| Chiamate ad API virtuali | 87 | 87 | 87 | 87 | 87 | 87 | 87 | 87 | 87 | 87 | 87 | 87 | 87 |
-| Record con script parziali nell’analisi AA | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 |
-| Record misti parziali nell’analisi statica | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 |
-| Record misti preparati singolarmente | — | — | — | — | — | — | 1 / 83 | 1 / 83 | 1 / 83 | 1 / 83 | 1 / 83 | 1 / 83 | 1 / 83 |
-| Modelli di dati locali pronti tra le voci candidate | — | — | — | — | — | — | — | — | 13 / 13 | 13 / 13 | 13 / 13 | 13 / 13 | 13 / 13 |
-| Voci compilate con dati locali tra i modelli pronti | — | — | — | — | — | — | — | — | — | — | 13 / 13 | 13 / 13 | 13 / 13 |
-| Voci miste preparate in almeno una modalità | — | — | — | — | — | — | — | — | — | — | 14 / 83 | 14 / 83 | 14 / 83 |
-| Chiamate a funzioni disponibili nelle voci con dati locali | — | — | — | — | — | — | — | — | — | — | — | 320 / 409 | 320 / 409 |
-| Hotkey XML che superano il controllo preliminare | 37 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 |
+| Indicatore | 0.1.27 | 0.1.28 | 0.1.29 | 0.1.30 | 0.1.31 | 0.1.32 | 0.1.33 | 0.1.34 | 0.1.35 | 0.1.36 | 0.1.37 | 0.1.38 | 0.1.39 | 0.1.40 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Test automatici superati | 314 | 322 | 328 | 338 | 350 | 355 | 363 | 371 | 381 | 392 | 398 | 406 | 414 | 421 |
+| Test live esclusi | 7 | 7 | 7 | 7 | 7 | 7 | 7 | 7 | 7 | 7 | 7 | 7 | 7 | 7 |
+| Blocchi Lua compilati senza errori | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 | 755 / 755 |
+| Chiamate globali dirette non risolte | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 | 56 / 5.696 |
+| Nomi Lua non risolti | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 | 27 |
+| Chiamate ad API virtuali | 87 | 87 | 87 | 87 | 87 | 87 | 87 | 87 | 87 | 87 | 87 | 87 | 87 | 87 |
+| Record con script parziali nell’analisi AA | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 | 62 / 419 |
+| Record misti parziali nell’analisi statica | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 | 37 / 83 |
+| Record misti preparati singolarmente | — | — | — | — | — | — | 1 / 83 | 1 / 83 | 1 / 83 | 1 / 83 | 1 / 83 | 1 / 83 | 1 / 83 | 1 / 83 |
+| Modelli di dati locali pronti tra le voci candidate | — | — | — | — | — | — | — | — | 13 / 13 | 13 / 13 | 13 / 13 | 13 / 13 | 13 / 13 | 13 / 13 |
+| Voci compilate con dati locali tra i modelli pronti | — | — | — | — | — | — | — | — | — | — | 13 / 13 | 13 / 13 | 13 / 13 | 13 / 13 |
+| Voci miste preparate in almeno una modalità | — | — | — | — | — | — | — | — | — | — | 14 / 83 | 14 / 83 | 14 / 83 | 14 / 83 |
+| Chiamate a funzioni disponibili nelle voci con dati locali | — | — | — | — | — | — | — | — | — | — | — | 320 / 409 | 320 / 409 | 320 / 409 |
+| Hotkey XML che superano il controllo preliminare | 37 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 | 44 / 53 |
 
 La 0.1.28 distingue tutte le **10 associazioni con ID duplicato** tramite `ID@INDICE`. Sette passano il controllo e tre incontrano un secondo limite AA. In totale restano nove associazioni bloccate. L’indice parte da zero e segue l’ordine delle voci all’apertura. Dopo una modifica strutturale, rigenerare i selettori con `--check-hotkeys`.
 
@@ -173,10 +174,18 @@ Le due chiamate a `CK3_NameLists` usano un nome assegnato altrove nella stessa t
 - **Build.** Il comando `bash packaging/check.sh` verifica entrambe le configurazioni. La suite completa supera 414 test e ne esclude 7 legati a Dominions. Il sottoinsieme senza GUI supera 362 test e ne esclude 5. I totali non vanno sommati. Il test automatico `scan_child_game` usa già un processo figlio controllato e verifica anche la scadenza del monitor.
 - **Limiti.** Il motore offline e la lettura Linux hanno ancora percorsi distinti. La configurazione predefinita dello scanner rimane `rw-p`. Scrittura su processi, freeze, debugger e assembler nativo restano fuori dalle capacità dichiarate. Il nuovo confine di build consente di provare il motore senza dipendenze grafiche. La suddivisione in crate separati verrà valutata dopo le prove di parità.
 
+### Processo di prova nella 0.1.40
+
+- Il [binario di prova](tests/fixtures/scan_target.rs) sostituisce il precedente test con figlio incorporato. La [suite Linux](tests/linux_child.rs) comprende sette test con figlio e uno su un’immagine sparsa. I test specifici per Dominions rimangono separati. La suite completa supera 421 test e ne esclude 7, quella senza GUI ne supera 369 e ne esclude 5.
+- `MemoryImage` e la sessione Linux condividono la logica di lettura delle pagine e di risoluzione delle voci monitorate. I confronti coprono tipi numerici, zeri con segno e cambio del puntatore intermedio. I test Linux verificano anche le ricerche testuali, l’allineamento, le variazioni di valore e la riapertura di una voce XML.
+- La pagina reale `r--p` resta esclusa dal visualizzatore Linux. Le mappe `rw-s` e `rwxp` sono simulate nei test unitari. Il pattern di byte viene controllato nel visualizzatore. La ricerca AOB live resta fuori da questa versione.
+- Dieci esecuzioni locali dei soli otto test in modalità release senza GUI, con un thread di test e compilazione esclusa, hanno richiesto una mediana di 51,3 ms. Il picco RSS rilevato con `RUSAGE_CHILDREN` è stato di 15.216 KiB. La misura include l’avvio dei processi e non stima il costo di una scansione su un gioco.
+- I rapporti sulle 17 tabelle sono invariati rispetto alla 0.1.39, salvo la versione.
+
 ## Aggiornamento a ogni versione
 
 1. Eseguire i comandi seguenti dalla radice dei sorgenti. Usare lo stesso insieme di file per il confronto e tenere i rapporti locali in `target/`.
-2. Confrontare `corpus_sha256` tra i rapporti. Se cambia, misurare separatamente il nuovo campione. Per la 0.1.39 l’impronta è `62dda5e6091581f1fdbdcd4d74e478a3597dae1183897d5bf1a697488cbad98e`.
+2. Confrontare `corpus_sha256` tra i rapporti. Se cambia, misurare separatamente il nuovo campione. Per la 0.1.40 l’impronta è `62dda5e6091581f1fdbdcd4d74e478a3597dae1183897d5bf1a697488cbad98e`.
 3. Aggiornare le misure e indicare i test esclusi. Spiegare le regressioni e aggiungere un esempio sintetico per ogni correzione significativa.
 4. Aggiornare il prossimo traguardo e seguire la [verifica dei pacchetti](RELEASE.md). Controllare il rapporto anche con il binario distribuito.
 
@@ -187,10 +196,10 @@ cargo run --locked --offline -- --check-mixed tests/fixtures/local-data.xml --lo
 python3 packaging/roadmap.py examples/tour.CT
 # Per il campione locale impostare CT_DIR sulla directory delle tabelle.
 cargo run --locked --offline --example local_memory -- "$CT_DIR"/*.ct
-python3 packaging/roadmap.py "$CT_DIR"/*.ct > target/roadmap-0.1.39.json
-python3 packaging/roadmap.py --binary dist/Cheat_Star-0.1.39-x86_64.AppImage \
-  --appimage "$CT_DIR"/*.ct > target/roadmap-appimage-0.1.39.json
-cmp target/roadmap-0.1.39.json target/roadmap-appimage-0.1.39.json
+python3 packaging/roadmap.py "$CT_DIR"/*.ct > target/roadmap-0.1.40.json
+python3 packaging/roadmap.py --binary dist/Cheat_Star-0.1.40-x86_64.AppImage \
+  --appimage "$CT_DIR"/*.ct > target/roadmap-appimage-0.1.40.json
+cmp target/roadmap-0.1.40.json target/roadmap-appimage-0.1.40.json
 ```
 
 Il rapporto usa solo `--audit-lua`, `--check-aa`, `--check-mixed` e `--check-hotkeys`. Contiene nomi di file e diagnostica. Prima di condividerlo controllare che questi dati siano pubblicabili. Per una guida alle prove offline consultare il [guida italiana](GUIDA.md#motore-lua-53-offline).

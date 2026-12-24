@@ -1,5 +1,5 @@
 //! A bounded read-only view over the same mappings as the scanner.
-use super::{Kind, Session};
+use super::{Kind, MemoryImage, Session};
 use anyhow::{Context, Result};
 use std::{fs::File, ops::Range, os::unix::fs::FileExt};
 
@@ -24,8 +24,38 @@ impl Session {
     }
 }
 
+impl MemoryImage {
+    /// Preview only bytes present in the image. Keep distinct region
+    /// boundaries, including for two adjacent segments.
+    pub fn memory_page(&self, start: u64) -> Result<MemoryPage> {
+        let first = self
+            .regions
+            .partition_point(|(range, _, _)| range.end <= start);
+        MemoryPage::from_ranges(
+            start,
+            self.regions[first..].iter().map(|(range, _, _)| range),
+            |at, buf| {
+                let bytes = self.bytes(at, buf.len())?;
+                buf.copy_from_slice(bytes);
+                Some(buf.len())
+            },
+        )
+    }
+}
+
 impl MemoryPage {
     fn read(memory: &File, ranges: &[Range<u64>], start: u64) -> Result<Self> {
+        let first = ranges.partition_point(|r| r.end <= start);
+        Self::from_ranges(start, ranges[first..].iter(), |at, buf| {
+            memory.read_at(buf, at).ok()
+        })
+    }
+
+    fn from_ranges<'a>(
+        start: u64,
+        ranges: impl Iterator<Item = &'a Range<u64>>,
+        read: impl Fn(u64, &mut [u8]) -> Option<usize>,
+    ) -> Result<Self> {
         let end = start
             .checked_add(VIEW_BYTES as u64)
             .context("Page exceeds address space")?;
@@ -34,12 +64,11 @@ impl MemoryPage {
             data: [0; VIEW_BYTES],
             readable: Vec::new(),
         };
-        let first = ranges.partition_point(|r| r.end <= start);
-        for range in ranges[first..].iter().take_while(|r| r.start < end) {
+        for range in ranges.take_while(|r| r.start < end) {
             let at = range.start.max(start);
             let lo = (at - start) as usize;
             let hi = (range.end.min(end) - start) as usize;
-            if let Ok(n) = memory.read_at(&mut page.data[lo..hi], at)
+            if let Some(n) = read(at, &mut page.data[lo..hi])
                 && n > 0
             {
                 page.readable.push(lo..lo + n);

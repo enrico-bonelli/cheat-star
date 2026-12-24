@@ -671,6 +671,23 @@ New records use the Linux port's type names. Existing entries keep their origina
 
 For these fixed-point records, `ShowAsHex` displays the full raw bit pattern. Otherwise the values are signed even if `ShowAsSigned` is zero. Only the active type determines storage width. Saved Windows metadata in a Linux table is preserved. Symbols created by game-specific scripts may still need a session binding. Other custom types remain available for XML editing.
 
+## Testing the scanner without a game
+
+From the source directory, run the [integration tests](tests/linux_child.rs) in either profile.
+
+```sh
+cargo test --locked --no-default-features --test linux_child
+cargo test --locked --release --no-default-features --test linux_child
+```
+
+Cargo builds [cheat-star-fixture](tests/fixtures/scan_target.rs) from the source archive. The AppImage excludes the helper. Each live test starts a new child, checks the PID, pointer size and hexadecimal field addresses in its first JSON line and waits for one reply per command. No delays or game files are required.
+
+- `READ field` returns the decimal value of a numeric field. `SET field value`, `INC field value` and `DEC field value` update that field inside the child. For `INC` and `DEC`, the defaults are `score` and 1.
+- `REPOINT` switches the two-step chain between `score` and `reserve`. `TOUCH` increments `score`. `QUIT` exits after acknowledgement. EOF also stops the child.
+- Successful commands other than `READ` return `OK`. Unknown fields, malformed inputs, overflow and non-finite results return `ERR`.
+
+The parent opens the child in read-only mode. A restrictive CI environment can still deny access to `/proc`. That fails the test explicitly. Tests for the game-specific profile remain opt-in.
+
 ## Dominions 6 live monitor
 
 Open **Dominions 6** on the toolbar, select a running Linux instance and click **Connect**. The panel updates gold, fire gems, air gems and blood slaves once a second. Choose a nation when multiple human players are present. Closing the panel or clicking **Disconnect** releases the read-only game handle.

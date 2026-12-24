@@ -31,6 +31,8 @@ bash packaging/check.sh
 cargo run --locked --example check -- examples/tour.CT
 ```
 
+To run the [Linux scanner tests](tests/linux_child.rs) without a game or desktop, use `cargo test --locked --no-default-features --test linux_child`. Each live case starts a private [test process](tests/fixtures/scan_target.rs). The host must allow the parent to read its own child's memory. See the [fixture protocol](GUIDE.md#testing-the-scanner-without-a-game).
+
 Pass additional local table paths to `check` to test import, byte-identical unmodified export and an in-memory edit. It also adds a UTF-16 record in memory, reopens the XML and verifies the existing entries. It verifies the compatibility categories and symbol references, duplicates and reopens every subtree, edits the type and offsets of one eligible record per table, counts parsed address expressions and fixed-point records, checks a grouped export and verifies that undo restores the original bytes. This offline count does not establish that symbols exist in a running game. The command writes no tables. Keep third-party tables outside source control.
 
 - `src/scan.rs` and `src/scanner.rs` implement value searches and their GUI.
@@ -52,4 +54,4 @@ Pass additional local table paths to `check` to test import, byte-identical unmo
 
 ## Release status
 
-Cheat Star 0.1.39 is a development preview under the [MIT license](LICENSE). See [Linux releases](RELEASE.md) for the AppImage, desktop integration, offline table checks and build instructions. Dependencies, fonts and the AppImage runtime have their own licenses. The source archive includes a fictional demo table and synthetic test data. No permission to redistribute third-party tables is implied.
+Cheat Star 0.1.40 is a development preview under the [MIT license](LICENSE). See [Linux releases](RELEASE.md) for the AppImage, desktop integration, offline table checks and build instructions. Dependencies, fonts and the AppImage runtime have their own licenses. The source archive includes a fictional demo table and synthetic test data. No permission to redistribute third-party tables is implied.
