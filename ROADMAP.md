@@ -1,10 +1,10 @@
 # Cheat Star · Roadmap
 
-Aggiornata per la **0.1.40** del 24 dicembre 2026. Cheat Star è una preview MIT per Linux x86_64. La priorità passa dalla copertura statica alla correttezza del motore, misurata con prove ripetibili su dati controllati.
+**Versione di riferimento — 0.1.40, 24 dicembre 2026.** Cheat Star è una preview MIT per Linux x86_64. Questa pagina riassume il percorso verso la 1.0 e conserva le misure di ogni versione. La [pianificazione operativa](pianificazione.md) contiene le attività, le dipendenze, le prove di accettazione e le decisioni aperte.
 
-**Prossimo traguardo — 0.1.41.** Confrontare i risultati dei filtri numerici su un’immagine e sul processo di prova a ogni variazione nota. Verificare indirizzi, valori precedenti e correnti, allineamento e limiti degli intervalli. Misurare separatamente il costo della scansione su dati di dimensione crescente prima di scegliere se parallelizzare.
+**Prossimo traguardo — [0.1.41](pianificazione.md#prima-iterazione).** Applicare gli stessi filtri numerici a valori noti nell’immagine e nel figlio di prova. Confrontare indirizzi, valori precedenti e correnti con risultati attesi indipendenti. Misurare il costo della scansione separatamente dall’avvio del processo.
 
-La classificazione degli argomenti Lua prevista in precedenza è rinviata. L’analisi statica resta un controllo di regressione. Una chiamata riconosciuta o un blocco compilato non dimostrano l’esecuzione di una tabella.
+**Ordine delle priorità.** Prima rendere affidabili letture e ricerche. Poi completare il ciclo delle voci .CT, Lua e la parte supportata di Auto Assembler. Usare questi risultati per definire la compatibilità dichiarata, rifinire l’interfaccia e preparare la distribuzione. L’analisi statica resta un controllo di regressione. La classificazione degli argomenti Lua riprenderà solo se servirà a risolvere un caso di esecuzione concreto.
 
 ## Stato del progetto
 
@@ -14,7 +14,7 @@ La classificazione degli argomenti Lua prevista in precedenza è rinviata. L’a
 
 ## Tappe e criteri di verifica
 
-Le versioni indicano l’ordine di lavoro proposto. Le date dipendono dai risultati delle verifiche.
+La 1.0 punta a un flusso completo sulle tabelle dichiarate compatibili. Il [perimetro della 1.0](pianificazione.md#perimetro-della-10) distingue i requisiti dalle richieste ancora da valutare. Le versioni future indicano l’ordine proposto. Ogni fase si chiude con prove ripetibili.
 
 | Versione | Obiettivo | Quando considerarlo completato |
 |---|---|---|
@@ -22,13 +22,17 @@ Le versioni indicano l’ordine di lavoro proposto. Le date dipendono dai risult
 | 0.1.33–0.1.38 · conclusa | Diagnostica degli script misti | Esiti separati per analisi, compilazione e disponibilità delle funzioni. |
 | 0.1.39 · completata | Correttezza dello scanner, XML e build CLI | Regressioni numeriche coperte, schede Lua indipendenti e test superati anche senza GUI. |
 | 0.1.40 · completata | Letture ripetibili senza gioco | Anteprime numeriche e catena di puntatori confrontate tra immagine e figlio. Test di annullamento, intervalli mancanti e uscita. |
-| 0.1.41 · prossima | Parità dei filtri numerici | Verificare gli stessi risultati sugli indirizzi di prova e misurare il costo rispetto alla quantità di dati. |
-| 0.2.x | Backend di lettura e compatibilità Linux | Separare criteri di scansione e lettura puntuale. Verificare diagnostica dei permessi, ampiezza dei puntatori e moduli ambigui con casi controllati. Isolare i profili dei giochi dal codice condiviso. |
-| 0.3.x | Ciclo completo delle tabelle | Riprodurre apertura, selezione, attivazione, disattivazione, salvataggio e riapertura di tabelle di prova. Controllare che i campi XML sconosciuti siano preservati. |
-| 0.4.x | Copertura di più giochi e formati XML | Aggiungere casi indipendenti e registrare per ogni famiglia quali voci sono state lette, compilate e provate in esecuzione. Conservare la serie storica del campione iniziale. |
-| 0.5.x | Usabilità e prestazioni | Misurare tempi e memoria su tabelle grandi, controllare le regressioni e verificare i flussi principali da tastiera su Wayland e X11. |
-| 0.9.x | Beta pubblica | Completare le prove di installazione, aggiornamento e rimozione. Pubblicare limiti noti, matrice di compatibilità e istruzioni per segnalare problemi riproducibili. |
-| 1.0 | Prima versione stabile | Superare la suite delle funzionalità dichiarate e i controlli dei pacchetti, risolvere i problemi bloccanti della beta e documentare le incompatibilità residue. |
+| 0.1.41 · prossima | Parità dei filtri numerici | Stessi indirizzi e valori attesi sui dati comuni. Differenze di tipo esplicite e prime misure del costo per scansione. |
+| 0.1.42–0.1.44 | Lettura condivisa, ricerche e prestazioni | Un contratto per immagini e sessioni. AOB, testo, intervalli e arrotondamenti verificati sul figlio. Costi e annullamento misurati. |
+| 0.2.x | Linux e separazione del motore | Politiche di lettura distinte, moduli e puntatori verificabili, errori comprensibili. Motore testabile senza GUI né profili di gioco. |
+| 0.3.x | Ciclo delle voci .CT | Modifica, salvataggio, riapertura, attivazione e disattivazione su tabelle di prova, con gestione degli errori. |
+| 0.4.x | Lua 5.3 e dati di sessione | Le funzioni dichiarate passano prove di esecuzione, limiti e rilascio delle risorse. Effetti verificati con un bersaglio cooperativo. |
+| 0.5.x | Auto Assembler e voci miste | Sottoinsieme dichiarato verificato da attivazione a disattivazione su immagini. Rifiuto preventivo delle operazioni non supportate. |
+| 0.6.x | Compatibilità sul campo | Matrice per famiglia di tabelle, piattaforma e capacità. Ogni esito rimanda a una prova o a un limite documentato. |
+| 0.7.x | Flussi desktop e CLI | Percorsi del motore utilizzabili da interfaccia e terminale, con recupero dagli errori e prove Wayland e X11. |
+| 0.8.x | Preparazione della distribuzione | Build pulita, prove automatiche senza gioco, prestazioni confrontabili, pacchetti e documentazione verificati. |
+| 0.9.x | Beta e candidata al rilascio | Prove di aggiornamento e rimozione, segnalazioni classificate, difetti bloccanti risolti e candidata riprovata. |
+| 1.0 | Prima versione stabile | Matrice verificata, nessun blocco aperto, pacchetti verificati e limiti pubblicati. |
 
 ## Registro delle misure
 
@@ -187,7 +191,7 @@ Le due chiamate a `CK3_NameLists` usano un nome assegnato altrove nella stessa t
 1. Eseguire i comandi seguenti dalla radice dei sorgenti. Usare lo stesso insieme di file per il confronto e tenere i rapporti locali in `target/`.
 2. Confrontare `corpus_sha256` tra i rapporti. Se cambia, misurare separatamente il nuovo campione. Per la 0.1.40 l’impronta è `62dda5e6091581f1fdbdcd4d74e478a3597dae1183897d5bf1a697488cbad98e`.
 3. Aggiornare le misure e indicare i test esclusi. Spiegare le regressioni e aggiungere un esempio sintetico per ogni correzione significativa.
-4. Aggiornare il prossimo traguardo e seguire la [verifica dei pacchetti](RELEASE.md). Controllare il rapporto anche con il binario distribuito.
+4. Aggiornare il prossimo traguardo e lo [stato delle attività](pianificazione.md#avanzamento). Seguire la [verifica dei pacchetti](RELEASE.md). Controllare il rapporto anche con il binario distribuito.
 
 ```bash
 bash packaging/check.sh
@@ -202,4 +206,4 @@ python3 packaging/roadmap.py --binary dist/Cheat_Star-0.1.40-x86_64.AppImage \
 cmp target/roadmap-0.1.40.json target/roadmap-appimage-0.1.40.json
 ```
 
-Il rapporto usa solo `--audit-lua`, `--check-aa`, `--check-mixed` e `--check-hotkeys`. Contiene nomi di file e diagnostica. Prima di condividerlo controllare che questi dati siano pubblicabili. Per una guida alle prove offline consultare il [guida italiana](GUIDA.md#motore-lua-53-offline).
+Il rapporto usa solo `--audit-lua`, `--check-aa`, `--check-mixed` e `--check-hotkeys`. Contiene nomi di file e diagnostica. Prima di condividerlo controllare che questi dati siano pubblicabili. Per una guida alle prove offline consultare la [guida italiana](GUIDA.md#motore-lua-53-offline).

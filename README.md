@@ -1,6 +1,6 @@
 # Cheat Star
 
-[Guida italiana](GUIDA.md) · [English guide](GUIDE.md) · [Roadmap](ROADMAP.md) · [Linux releases](RELEASE.md)
+[Guida italiana](GUIDA.md) · [English guide](GUIDE.md) · [Roadmap](ROADMAP.md) · [Pianificazione](pianificazione.md) · [Linux releases](RELEASE.md)
 
 Cheat Star is a native Rust editor for Cheat Engine XML tables on Linux. It can scan values and monitor addresses in a same-user process in read-only mode. The desktop editor keeps scripts inactive. The command line can compile Lua 5.3, inspect Auto Assembler declarations and run trusted Lua scripts offline with synthetic data.
 

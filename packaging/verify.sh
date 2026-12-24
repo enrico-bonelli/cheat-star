@@ -14,6 +14,7 @@ tar -C "$testdir" -xzf "$archive"
 src=$testdir/cheat-star-$version
 cmp LICENSE "$src/LICENSE"
 cmp ROADMAP.md "$src/ROADMAP.md"
+cmp pianificazione.md "$src/pianificazione.md"
 cmp GUIDE.md "$src/GUIDE.md"
 cmp GUIDA.md "$src/GUIDA.md"
 cmp packaging/check.sh "$src/packaging/check.sh"
@@ -28,6 +29,8 @@ cmp tests/fixtures/scan_target.rs "$src/tests/fixtures/scan_target.rs"
 (
     cd "$testdir"
     "$image" --appimage-extract 'usr/bin/*' >/dev/null
+    "$image" --appimage-extract 'usr/share/doc/cheat-star/pianificazione.md' >/dev/null
+    cmp "$src/pianificazione.md" squashfs-root/usr/share/doc/cheat-star/pianificazione.md
     test -x squashfs-root/usr/bin/cheat-star
     test ! -e squashfs-root/usr/bin/cheat-star-fixture
 )
