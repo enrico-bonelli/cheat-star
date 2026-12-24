@@ -1,11 +1,11 @@
 //! Edits to data entries. Pointer steps are presented in evaluation order.
+use crate::partial_escape;
 use crate::{
     Address, Entry, Table, child,
     record::{Layout, ce_type},
     scan::{DisplayMode, Kind},
 };
 use anyhow::{Context, Result, ensure};
-use quick_xml::escape::partial_escape;
 use roxmltree::Node;
 use std::ops::Range;
 
@@ -120,7 +120,11 @@ impl Entry {
             self.layout = Some(Layout {
                 kind: value.kind,
                 units: if value.kind.text() { value.units } else { 1 },
-                display: DisplayMode::Standard,
+                display: if ce_type(value.kind) == ce_type(old.layout.kind) {
+                    old.layout.display
+                } else {
+                    DisplayMode::Standard
+                },
             });
         }
         if self.layout == Some(old.layout) && self.offsets == old.offsets {
@@ -193,6 +197,9 @@ impl Entry {
                 "CodePage",
                 "ZeroTerminate",
             ] {
+                if name == "ShowAsHex" && layout.display == DisplayMode::Hex {
+                    continue;
+                }
                 if let Some(n) = unique(node, name)? {
                     simple(n)?;
                     edits.push((

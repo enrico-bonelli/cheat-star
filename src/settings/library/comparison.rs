@@ -1,6 +1,6 @@
 //! Compare two saved files without replacing the editor or changing the library.
 use super::Row;
-use crate::{ACCENT, MUTED, SURFACE, TEXT, filename, i18n::tr};
+use crate::desktop::{ACCENT, MUTED, SURFACE, TEXT, filename, i18n::tr};
 use cheat_star::compare::{Change, Comparison, Kind};
 use eframe::egui::{
     self, Align, Button, Color32, Label, Layout, RichText, ScrollArea, Ui, UiBuilder, vec2,
@@ -60,7 +60,7 @@ fn search(ui: &mut Ui, query: &mut String, focus: &mut bool, hint: &str) -> bool
     if std::mem::take(focus)
         || ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
     {
-        crate::focus_text(&response, query);
+        crate::desktop::focus_text(&response, query);
     }
     response.changed()
 }
@@ -174,7 +174,7 @@ impl View {
                 ui.add_space(height);
             }
             Stage::Failed(err) => {
-                ui.colored_label(OLD, err);
+                ui.colored_label(OLD, crate::desktop::i18n::diagnostic(err));
                 ui.add_space(height);
             }
             Stage::Ready(report) => {
@@ -298,7 +298,7 @@ impl View {
             ui.strong(tr("Choose the second table"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(tr("Browse…")).clicked() {
-                    selected = crate::picker().pick_file();
+                    selected = crate::desktop::picker().pick_file();
                 }
             });
         });

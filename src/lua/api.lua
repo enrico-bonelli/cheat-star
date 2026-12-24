@@ -344,23 +344,24 @@ local function makeRecord(row, index, nested)
       if type(value) ~= 'string' and type(value) ~= 'number' then error('Expected number or text', 2) end
       local group = row.IsGroupHeader or row.IsAddressGroupHeader
       if group and not row.RecursiveSetValue then error('Groups have no value', 2) end
-      if not group and not row.RecursiveSetValue and writeCustom(index,row,value) then return end
-      if type(value) == 'number' then value = toInteger(value) or error('Expected integer', 2) end
-      local batch = {}
+      local batch,visited = {},0
       local function collect(r,depth)
-        if depth>128 or #batch>=4096 then error('Group value limit exceeded',2) end
+        visited=visited+1
+        if depth>128 or visited>4096 then error('Group value limit exceeded',2) end
         local item=tree.row(r)
-        if item.Script then error('Script cannot store a group value',2) end
-        if not (item.IsGroupHeader or item.IsAddressGroupHeader) then
-          batch[#batch+1]={tree.slot(r),item}
+        if not (item.IsGroupHeader or item.IsAddressGroupHeader or item.Script) then
+          local slot=tree.slot(r)
+          local bytes,at=writeCustom(slot,item,value,row.RecursiveSetValue)
+          if bytes~=false then batch[#batch+1]={slot,item,bytes,at} end
+        elseif item.Script and not row.RecursiveSetValue then
+          error('Script cannot store a value',2)
         end
         if row.RecursiveSetValue then
           for j=0,item.Count-1 do collect(r[j],depth+1) end
         end
       end
       collect(record,0)
-      if #batch==0 then error('Group contains no values',2) end
-      host.writeRecord(batch, tostring(value), k == 'NumericalValue')
+      host.writeRecord(batch, value, k == 'NumericalValue', row.RecursiveSetValue)
     elseif k == 'ShowAsBinary' and row.Type == 9 then
       if type(value) ~= 'boolean' then error('Expected boolean ShowAsBinary', 2) end
       row.ShowAsBinary = value
@@ -508,30 +509,40 @@ end
 -- Only allowlisted children participate. Roll back a veto in reverse order.
 -- A fatal script error discards the entire private VM and image.
 local function executeTree(index, wanted, changed)
-  local program = host.programs[index]
-  execute(index, wanted)
-  if not (wanted and program.activate or not wanted and program.deactivate) then return end
-  -- Nested groups can use different activation and deactivation flags.
-  -- A veto undoes exactly the completed transitions, in reverse order.
-  -- Passing false suppresses a second cascade during rollback.
-  if changed == false then return end
-  changed = changed or {}
-  for i=1,#program.children do
-    local child = program.children[wanted and i or #program.children+1-i]
-    local row = rows[child+1]
-    if not row then error('Group child was deleted', 0) end
-    if row.Active ~= wanted then
-      if not change(child, wanted, true, changed) then
-        for j=#changed,1,-1 do
-          if not change(changed[j], not wanted, true, false) then
-            error('Group rollback vetoed by '..selector(changed[j]), 0)
+  local program, row = host.programs[index], rows[index+1]
+  -- A parent remains enabled throughout both child traversals.
+  if wanted then
+    execute(index,true)
+    row.Active=true
+  end
+  if changed~=false and (wanted and program.activate or not wanted and program.deactivate) then
+    changed=changed or {}
+    local first=#changed+1
+    for _,child in ipairs(program.children) do
+      local item=rows[child+1]
+      if not item then error('Group child was deleted',0) end
+      if item.Active~=wanted then
+        local mark=#changed+1
+        local ok,cause=change(child,wanted,true,changed)
+        if not ok then
+          for j=#changed,first,-1 do
+            if not change(changed[j],not wanted,true,false) then
+              error('Group rollback vetoed by '..selector(changed[j]),0)
+            end
+            changed[j]=nil
           end
+          if wanted then
+            execute(index,false)
+            row.Active=false
+          end
+          return cause or ('Group transition vetoed by '..selector(child))
         end
-        error('Group transition vetoed by '..selector(child), 0)
+        -- Record the actual execution order, including nested parents.
+        table.insert(changed,wanted and mark or #changed+1,child)
       end
-      changed[#changed+1] = child
     end
   end
+  if not wanted then execute(index,false) end
 end
 
 local function perform(index, wanted, callerID, callerIndex, changed)
@@ -540,6 +551,8 @@ local function perform(index, wanted, callerID, callerIndex, changed)
   if env.onMemRecPreExecute then notify(hooks, 'onMemRecPreExecute', '', record, wanted) end
   if row[callback] and notify(row, callback, ' before', record, true, row.Active) ~= true then return false end
   local ok, err = pcall(executeTree, index, wanted, changed)
+  local veto = ok and err
+  if veto then ok=false end
   host.check()
   env.memrec, env.syntaxcheck = record, false
   if ok then
@@ -562,6 +575,7 @@ local function perform(index, wanted, callerID, callerIndex, changed)
     if not notified and secondary ~= primary then
       primary = primary..'\nAlso failed: '..tostring(secondary)
     end
+    if veto and changed and notified then return false,primary end
     scope.failure = primary
     error(primary, 0)
   end
@@ -594,7 +608,7 @@ change = function(index, wanted, internal, changed)
   host.enter()
   env.memrec, env.syntaxcheck = records[index], false
   local callerID = previous and rows[previous.index+1].ID or nil
-  local ok, result = pcall(perform, index, wanted, callerID, previous and previous.index, changed)
+  local ok, result, veto = pcall(perform, index, wanted, callerID, previous and previous.index, changed)
   env.memrec, env.syntaxcheck, current = caller, syntax, previous
   host.leave()
   -- Discard a vetoed start, but keep the running cycle after a vetoed stop.
@@ -608,7 +622,7 @@ change = function(index, wanted, internal, changed)
     local frame = (closing and 'Cleanup ' or '')..selector(index)..' '..phase
     scope.raise(frame, result, true)
   end
-  return result
+  return result,veto
 end
 
 local function arm(index)

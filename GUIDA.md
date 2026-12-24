@@ -7,14 +7,14 @@
 Per avviare la versione portatile, apri un terminale nella cartella del pacchetto. Se hai scaricato entrambi gli archivi e `SHA256SUMS`, verifica i file con `sha256sum -c SHA256SUMS`.
 
 ```sh
-chmod +x Cheat_Star-0.7.1-x86_64.AppImage
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run
+chmod +x Cheat_Star-0.7.2-x86_64.AppImage
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run
 ```
 
 Con FUSE puoi anche eseguire il file direttamente. Per aggiungere **Cheat Star** al menu delle applicazioni usa il comando seguente. Installa una copia locale che funziona anche se sposti l’AppImage.
 
 ```sh
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --install-desktop
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --install-desktop
 ```
 
 Ripeti il comando per aggiornare la copia. Per rimuoverla sostituisci `--install-desktop` con `--uninstall-desktop`. Le preferenze e le tabelle restano sul disco.
@@ -62,7 +62,9 @@ Il confronto legge i due file salvati e lascia intatte le modifiche aperte nell�
 2. **Ctrl+L** seleziona il valore. **F5** avvia una ricerca e **F6** affina l’ultima base valida. **Esc** annulla il lavoro in corso. Ripeti dopo un cambio di valore.
 3. **Ctrl+Invio** aggiunge alla tabella le righe spuntate o l’unica corrispondenza. Il valore alla scansione resta una fotografia. Il monitoraggio aggiorna il valore corrente una volta al secondo.
 4. Prova **Ctrl+N** e annulla con **Esc** per conservare le modifiche. **Ctrl+Maiusc+D** scollega il processo. Salva una copia con **Ctrl+S** e riaprila con **Ctrl+O**. Dopo l’uscita del processo le letture scadono. Scegli di nuovo il processo per ripartire.
-5. **Ctrl+R** apre la ricerca per intervallo su un processo collegato o su un’immagine JSON. Inserisci in esadecimale il primo indirizzo incluso e il primo escluso. Per la sessione Linux usa una sola mappatura privata `rw-p` e al massimo 4 MiB. Il visualizzatore e i valori monitorati accettano anche `r--p`. Sono escluse le aree condivise, eseguibili e i dispositivi sotto `/dev/`. I risultati per intervallo restano separati dalla tabella.
+5. **Ctrl+R** apre la ricerca per intervallo su un processo collegato o su un’immagine JSON. Inserisci in esadecimale il primo indirizzo incluso e il primo escluso. Usa **Regioni** per scegliere una mappatura leggibile. Ogni ricerca copre al massimo 4 MiB. In **Protezione** puoi indicare `+X-W`. Fai clic sul risultato per copiare l’indirizzo. Su un processo puoi anche aprire il visualizzatore o aggiungere una voce. Per AOB e bit la voce rappresenta il primo byte. Le immagini restano separate. La rotella sposta la vista di una riga.
+
+La ricerca ordinaria legge le mappature scrivibili, comprese `rwxp` e `rw-s`. Il visualizzatore, i valori monitorati e la ricerca per intervallo ammettono anche `r--p` e `r-xp`. Restano esclusi i percorsi sotto `/dev/`. Per una scansione iniziale con valore sconosciuto oltre 4 GiB di spazio virtuale il motore consulta `pagemap`, conteggia i byte saltati e applica il limite alle pagine presenti o in swap.
 
 Nell’ispettore, **Verifica voce** controlla un gruppo o uno script senza eseguirlo. Da terminale usa `cheat-star --capabilities tabella.CT`. I risultati distinguono una lettura, un gruppo, la compilazione offline, la necessità di un’immagine, un possibile modello locale o un blocco. Un requisito iniziale soddisfatto può far emergere un altro limite.
 
@@ -97,9 +99,11 @@ Con `--capabilities tabella.CT --memory immagine.json` controlli anche la risolu
 
 Cheat Star legge le schede `LuaScriptEntry` in ordine. Il controllo compila ogni scheda non vuota separatamente. La prova esplicita con `--run-lua` parte solo dopo che tutte le schede e le voci selezionate hanno superato la compilazione. Le schede condividono le variabili globali. Le variabili locali rimangono nella scheda di origine. I numeri di riga seguono l’anteprima unita con un ritorno a capo tra le schede.
 
-Con `moActivateChildrenAsWell` indica ogni figlio diretto con `--allow-record ID@INDICE`. Un veto annulla le nuove attivazioni in ordine inverso. Con `moDeactivateChildrenAsWell` vengono fermati soltanto figli già ammessi. `moBindActivation` abilita entrambi. `moHideChildren` chiude il gruppo all’apertura. Puoi espanderlo nell’editor senza avviare script. Nel runtime `Collapsed` segue lo stato del gruppo, salvo `moAlwaysHideChildren`. Le opzioni di apertura manuale consentono di modificare `Collapsed` senza attivare i figli. In una simulazione `moRecursiveSetValue` applica il valore ai discendenti numerici, ai campi di bit e agli array di byte. Vengono controllati prima tutti i valori e gli intervalli. Una destinazione mancante, fuori scala o sovrapposta annulla l’operazione.
+Con `moActivateChildrenAsWell` indica ogni figlio diretto con `--allow-record ID@INDICE`. Un veto annulla le nuove attivazioni in ordine inverso. Con `moDeactivateChildrenAsWell` vengono fermati soltanto figli già ammessi. `moBindActivation` abilita entrambi. `moHideChildren` chiude il gruppo all’apertura. Puoi espanderlo nell’editor senza avviare script. Nel runtime `Collapsed` segue lo stato del gruppo, salvo `moAlwaysHideChildren`. Le opzioni di apertura manuale consentono di modificare `Collapsed` senza attivare i figli. Il padre risulta attivo quando partono i figli. In disattivazione il motore ferma i figli in ordine di tabella, poi il padre. In una simulazione `moRecursiveSetValue` salta gli script e le conversioni incompatibili. Applica anche i convertitori personalizzati. Una destinazione mancante o sovrapposta blocca la scrittura.
 
-Per provare un singolo campo cooperativo esegui `cheat-star --cooperative tests/fixtures/cooperative.xml 8 score 40 2`. La risposta indica 40 in ingresso e 42 dopo due callback in 2 ms virtuali. Sono disponibili `score` o `reserve`. Ogni richiesta espone soltanto quattro byte tramite il nome `Current`. Il risultato viene restituito dopo la disattivazione. La CLI lavora su una copia. Nel test Linux il processo figlio riceve il valore verificato tramite il proprio protocollo.
+Il protocollo per i campi nominati rimane nei [test Linux](tests/linux_child.rs). Lua riceve una copia di quattro byte. Il test invia il risultato al figlio dopo la disattivazione.
+
+Per `--run-lua` puoi impostare `CHEAT_STAR_LUA_TIMEOUT` da 1 a 3600 secondi. Il valore predefinito è 5. Con `--simulate-writes` puoi assegnare numeri frazionari ai record decimali e in virgola mobile. Gli interi esadecimali accettano un solo prefisso facoltativo `$`, `0x` o `0X`. Le stringhe devono rientrare nella lunghezza dichiarata. I byte residui vengono azzerati.
 
 - `cheat-star --check-lua tabella.CT` compila lo script della tabella e ogni blocco `{$lua}` senza eseguirli. Il rapporto JSON indica anche le voci miste con Auto Assembler. Le righe degli errori partono da 1 nel campo XML decodificato. La compilazione verifica solo la sintassi.
 - `cheat-star --audit-lua tabella.CT` conta le chiamate globali dirette senza eseguire il codice. Il JSON mostra per ogni nome fino a cinque esempi con ID, fase e riga. Con più file, ad esempio `cheat-star --audit-lua *.ct`, ordina i nomi non risolti per numero di chiamate e indica quante tabelle li usano. Ogni file viene analizzato separatamente. La presenza di una funzione non garantisce che l’intero script funzioni.
@@ -135,7 +139,7 @@ Per provare un singolo campo cooperativo esegui `cheat-star --cooperative tests/
 
 Esegui `cheat-star --run-lua tests/fixtures/bytes.xml 41 --memory tests/fixtures/bytes.json --simulate-writes` per osservare 42 all’attivazione e 40 alla disattivazione. La voce 42 usa solo AA. La prova richiede file fidati. L’inizializzatore della tabella, se presente, parte anche per una voce solo AA.
 
-`aobscan` e `aobscanmodule` richiedono una sola corrispondenza nell’immagine iniziale e, per il modulo, una dimensione esplicita. Le dichiarazioni condivise valgono in entrambe le fasi. I nomi definiti durante Enable valgono solo in quella fase. Usa `Score: db 2A 00` o un’origine su una riga separata. Le direttive `db`, `dw`, `dd` e `dq` accettano interi di 1, 2, 4 e 8 byte in ordine little-endian. Il formato predefinito è esadecimale. Usa `#` per il decimale. Il cursore avanza dopo ogni riga e viene azzerato al cambio di sezione o blocco Lua. `label(Cell)` dichiara un nome da posizionare con `Cell:` prima dell’uso nella stessa fase. Vedi [layout.xml](tests/fixtures/layout.xml). Sono ammessi da 1 a 4096 byte in Enable o Disable, soltanto nella copia simulata. I dati locali con etichette richiedono la modalità separata `--local-data`. Le istruzioni native e il testo AA prodotto da Lua restano esclusi.
+`aobscan` e `aobscanmodule` richiedono una sola corrispondenza nell’immagine iniziale e, per il modulo, una dimensione esplicita. Le dichiarazioni condivise valgono in entrambe le fasi. I nomi definiti durante Enable valgono solo in quella fase salvo esportazione esplicita con `registersymbol`. Usa `unregistersymbol` per ritirare il simbolo nella stessa sessione su immagine. Usa `Score: db 2A 00` o un’origine su una riga separata. Le direttive `db`, `dw`, `dd` e `dq` accettano interi di 1, 2, 4 e 8 byte in ordine little-endian. Il formato predefinito è esadecimale. Usa `#` per il decimale. Il cursore avanza dopo ogni riga e viene azzerato al cambio di sezione o blocco Lua. `label(Cell)` dichiara un nome da posizionare con `Cell:` prima dell’uso nella stessa fase. Vedi [layout.xml](tests/fixtures/layout.xml). Sono ammessi da 1 a 4096 byte in Enable o Disable, soltanto nella copia simulata. I dati locali con etichette richiedono la modalità separata `--local-data`. Le istruzioni native e il testo AA prodotto da Lua restano esclusi.
 
 ### Controllo statico Auto Assembler
 

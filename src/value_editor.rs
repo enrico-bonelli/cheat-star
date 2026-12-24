@@ -1,6 +1,6 @@
 //! Draft changes stay local until the user applies the entire entry.
-use crate::i18n::tr;
-use crate::{Editor, MUTED, kind_picker, primary};
+use crate::desktop::i18n::tr;
+use crate::desktop::{Editor, MUTED, kind_picker, primary};
 use cheat_star::{ValueSettings, scan::Kind};
 use eframe::egui::{self, Color32, Context, Ui};
 
@@ -137,7 +137,10 @@ impl Editor {
             ui.heading(tr("Edit type & pointer"));
             draft.fields(ui);
             if let Some(message) = &draft.error {
-                ui.colored_label(Color32::LIGHT_RED, crate::i18n::diagnostic(message));
+                ui.colored_label(
+                    Color32::LIGHT_RED,
+                    crate::desktop::i18n::diagnostic(message),
+                );
             }
             ui.separator();
             ui.horizontal(|ui| {

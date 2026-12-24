@@ -116,7 +116,7 @@ fn calls(
     visit: &mut Visitor<'_>,
 ) -> Result<()> {
     // Lua puts each callee in the base register of its argument list.
-    // Track direct loads only, discarding methods, moves and computed calls.
+    // Track direct global loads and simple local copies within a basic block.
     let mut globals = [None; 256];
     let mut keys = [None; 256];
     for (&word, &line) in code.iter().zip(lines) {
@@ -131,6 +131,18 @@ fn calls(
             }
         };
         match op {
+            0 => {
+                // MOVE
+                globals[a] = globals[b];
+                keys[a] = keys[b];
+                continue;
+            }
+            4 => {
+                // LOADNIL
+                globals[a..=a + b].fill(None);
+                keys[a..=a + b].fill(None);
+                continue;
+            }
             8 => {
                 // SETTABUP
                 if a == env
@@ -144,8 +156,18 @@ fn calls(
             36 | 37 => {
                 // CALL, TAILCALL
                 if let Some(name) = globals[a] {
-                    visit(name, Some(u32::from_ne_bytes(line) as usize))?
+                    let at = Some(u32::from_ne_bytes(line) as usize);
+                    visit(name, at)?;
+                    if matches!(name, "pcall" | "xpcall")
+                        && b != 1
+                        && let Some(target) = globals.get(a + 1).copied().flatten()
+                    {
+                        visit(target, at)?;
+                    }
                 }
+                globals[a..].fill(None);
+                keys[a..].fill(None);
+                continue;
             }
             _ => {}
         }

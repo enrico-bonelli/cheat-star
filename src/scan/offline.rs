@@ -256,8 +256,8 @@ impl Budget {
 }
 pub(crate) struct Results {
     pub addresses: Vec<u64>,
-    kind: Option<Kind>,
-    width: usize,
+    pub(super) kind: Option<Kind>,
+    pub(super) width: usize,
     samples: Vec<u8>,
     fields: Option<binary::Fields>,
 }
@@ -349,23 +349,22 @@ impl MemoryImage {
                     equal
                 }
                 Test::Text(text, case) => {
-                    budget.charge(width)?;
-                    if *case {
-                        data == text
-                    } else if kind == Some(Kind::Utf16) {
-                        // Only fold ASCII code units, never an individual byte
-                        // within a non-ASCII character or surrogate pair.
-                        data.as_chunks::<2>()
-                            .0
-                            .iter()
-                            .zip(text.as_chunks::<2>().0)
-                            .all(|(a, b)| {
-                                a == b
-                                    || (a[1] == 0 && b[1] == 0 && a[0].eq_ignore_ascii_case(&b[0]))
-                            })
-                    } else {
-                        data.eq_ignore_ascii_case(text)
+                    let unit = if kind == Some(Kind::Utf16) { 2 } else { 1 };
+                    let mut equal = true;
+                    let mut inspected = 0;
+                    for (a, b) in data.chunks_exact(unit).zip(text.chunks_exact(unit)) {
+                        inspected += unit;
+                        if a != b
+                            && (*case
+                                || (unit == 2 && (a[1] != 0 || b[1] != 0))
+                                || !a[0].eq_ignore_ascii_case(&b[0]))
+                        {
+                            equal = false;
+                            break;
+                        }
                     }
+                    budget.charge(inspected)?;
+                    equal
                 }
                 Test::Float(f) => f.accepts(data, old),
                 Test::Delta(n, up) => {

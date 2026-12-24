@@ -76,10 +76,15 @@ impl Process {
         Ok(())
     }
 
+    fn maps(&self) -> Result<String> {
+        let bytes =
+            fs::read(format!("/proc/{}/maps", self.pid)).map_err(|e| access::classify(e.into()))?;
+        ensure!(!bytes.is_empty(), AccessError::Closed);
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
     fn ranges(&self) -> Result<Vec<Range<u64>>> {
-        let maps = fs::read(format!("/proc/{}/maps", self.pid))?;
-        let ranges = regions(&String::from_utf8_lossy(&maps));
-        ensure!(!ranges.is_empty(), "No private writable regions");
+        let ranges = regions(&self.maps()?);
+        ensure!(!ranges.is_empty(), "No writable regions");
         Ok(ranges)
     }
 
@@ -109,6 +114,7 @@ mod access;
 mod chains;
 pub use access::AccessError;
 pub use chains::Chain;
+mod pagemap;
 mod query;
 pub use offline::Request;
 pub use query::{Match, Matches};
@@ -209,7 +215,7 @@ impl Snapshot {
         self.hits.capacity() * std::mem::size_of::<Hit>()
             + self.hits.len() * extra
             + self.pages.capacity() * std::mem::size_of::<Page>()
-            + self.pages.len() * (4096 + 512 + 64)
+            + baseline::storage(&self.pages)
     }
     pub fn display(&self, index: usize) -> (String, String) {
         let h = &self.hits[index];
@@ -263,21 +269,71 @@ fn regions(maps: &str) -> Vec<Range<u64>> {
     mappings(maps, false)
 }
 fn mappings(maps: &str, inspect: bool) -> Vec<Range<u64>> {
-    maps.lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let (start, end) = parts.next()?.split_once('-')?;
-            let flags = parts.next()?;
-            if !(flags == "rw-p" || (inspect && flags == "r--p"))
-                || parts.nth(3).is_some_and(|path| path.starts_with("/dev/"))
-            {
-                return None;
-            }
-            let start = u64::from_str_radix(start, 16).ok()?;
-            let end = u64::from_str_radix(end, 16).ok()?;
-            (start < end && start % 4 == 0 && end % 4 == 0).then_some(start..end)
-        })
+    readable(maps)
+        .filter(|r| inspect || r.flags & 2 != 0)
+        .map(|r| r.span)
         .collect()
+}
+
+#[derive(Clone, Debug)]
+pub struct Region {
+    pub span: Range<u64>,
+    pub permissions: String,
+    pub name: String,
+    flags: u8,
+    kind: u32,
+}
+
+fn readable(maps: &str) -> impl Iterator<Item = Region> + '_ {
+    maps.lines().filter_map(|line| {
+        let mut parts = line.split_whitespace();
+        let (start, end) = parts.next()?.split_once('-')?;
+        let flags = parts.next()?;
+        let [
+            b'r',
+            write @ (b'w' | b'-'),
+            execute @ (b'x' | b'-'),
+            sharing @ (b's' | b'p'),
+        ] = *flags.as_bytes()
+        else {
+            return None;
+        };
+        let name = parts.skip(3).collect::<Vec<_>>().join(" ");
+        if name.starts_with("/dev/") || name.starts_with("[vvar") {
+            return None;
+        }
+        let start = u64::from_str_radix(start, 16).ok()?;
+        let end = u64::from_str_radix(end, 16).ok()?;
+        if start >= end || start % 4 != 0 || end % 4 != 0 {
+            return None;
+        }
+        let file = name.starts_with('/');
+        let kind = if file && execute == b'x' {
+            0x1000000
+        } else if file || sharing == b's' {
+            0x40000
+        } else {
+            0x20000
+        };
+        Some(Region {
+            span: start..end,
+            permissions: flags.into(),
+            name,
+            kind,
+            flags: u8::from(execute == b'x')
+                | u8::from(write == b'w') << 1
+                | u8::from(file && sharing == b'p' && write == b'w') << 2,
+        })
+    })
+}
+
+impl Session {
+    pub fn readable_regions(&self) -> Result<Vec<Region>> {
+        self.process.check()?;
+        let rows = readable(&self.process.maps()?).collect();
+        self.process.check()?;
+        Ok(rows)
+    }
 }
 
 pub struct Session {
@@ -324,8 +380,15 @@ impl Session {
                 "Results belong to a different process"
             );
         }
-        let ranges = self.process.ranges()?;
-        let out = search(
+        let mut ranges = self.process.ranges()?;
+        let mut skipped = 0;
+        if before.is_none()
+            && matches!(filter, Filter::Unknown(_))
+            && ranges.iter().map(|r| r.end - r.start).sum::<u64>() > 4096 * 1024 * 1024u64
+        {
+            (ranges, skipped) = pagemap::populated(self.process.pid, &ranges, progress)?;
+        }
+        let mut out = search(
             &self.memory,
             self.process.clone(),
             &ranges,
@@ -334,6 +397,7 @@ impl Session {
             progress,
             options,
         )?;
+        out.skipped_bytes += skipped;
         self.process.check()?;
         progress.check()?;
         Ok(out)
@@ -420,20 +484,20 @@ fn blocks(
             progress.check()?;
             let len = (range.end - at).min(BLOCK as u64) as usize;
             let step = match file.chunk(&mut buffer[..len], at) {
-                Ok(0) => anyhow::bail!("Game exited or replaced its address space"),
+                Ok(0) => anyhow::bail!(AccessError::Closed),
                 Ok(n) => {
                     visit(at, &buffer[..n], contiguous)?;
                     contiguous = true;
                     n
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.raw_os_error() == Some(5) => {
-                    let skip = len.min(4096);
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 14)) => {
+                    let skip = len.min(4096 - (at as usize & 4095));
                     skipped += skip as u64;
                     contiguous = false;
                     skip
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(access::classify_at(e.into(), at)),
             };
             at += step as u64;
             progress.done.fetch_add(step as u64, Relaxed);
@@ -516,10 +580,7 @@ fn refine(
             // Coalesce nearby candidates within the same page and mapping.
             let end = ranges[region].end.min((start | 4095) + 1);
             let mut j = i + 1;
-            while j < old.len()
-                && old[j].address < end
-                && old[j].address + width as u64 <= ranges[region].end
-            {
+            while j < old.len() && old[j].address + width as u64 <= end {
                 j += 1;
             }
             let n = (old[j - 1].address + width as u64 - start) as usize;
@@ -541,8 +602,8 @@ fn refine(
                         }
                     }
                 }
-                Err(e) if e.raw_os_error() == Some(5) => out.lost += j - i,
-                Err(e) => return Err(e.into()),
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 14)) => out.lost += j - i,
+                Err(e) => return Err(access::classify_at(e.into(), start)),
             }
             i = j;
         }

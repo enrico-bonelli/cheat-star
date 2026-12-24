@@ -21,7 +21,7 @@ impl Scanner {
             let first = pressed(Modifiers::NONE, Key::F5);
             if first || pressed(Modifiers::NONE, Key::F6) {
                 if let Err(e) = self.start(first) {
-                    self.error = Some(crate::i18n::engine(&e));
+                    self.error = Some(crate::desktop::i18n::engine(&e));
                 }
             } else if pressed(Modifiers::COMMAND, Key::Enter)
                 && let Some(set) = &self.results

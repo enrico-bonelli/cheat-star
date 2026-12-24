@@ -162,8 +162,11 @@ fn duplicate_ids_are_ambiguous_and_unknown_symbols_are_local() {
             .contains("Ambiguous")
     );
     assert!(t.run_lua(None).is_ok());
-    let t = table("registerSymbol('FixedBase',12)", "");
-    assert!(t.run_lua(None).is_err());
+    let t = table(
+        "registerSymbol('FixedBase',12); assert(getAddress('fixedbase')==12); registerSymbol('FIXEDBASE',14); assert(getAddress('FixedBase')==14); unregisterSymbol('FixedBase'); assert(getAddress('fixedbase')==0x2000)",
+        "",
+    );
+    assert!(t.run_lua(None).unwrap().symbols.is_empty());
 }
 
 #[test]

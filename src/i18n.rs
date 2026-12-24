@@ -18,7 +18,7 @@ pub fn italian() -> bool {
 }
 macro_rules! localized_format {
     ($en:literal, $it:literal $(,$arg:expr)* $(,)?) => {
-        if crate::i18n::italian(){format!($it $(,$arg)*)}else{format!($en $(,$arg)*)}
+        if crate::desktop::i18n::italian(){format!($it $(,$arg)*)}else{format!($en $(,$arg)*)}
     };
 }
 
@@ -27,6 +27,22 @@ pub fn tr(s: &str) -> &str {
         return s;
     }
     match s {
+        "Unsupported image operation at line" => {
+            "Operazione non supportata sull’immagine alla riga"
+        }
+        "No readable mappings" => "Nessuna regione leggibile",
+        "No writable regions" => "Nessuna regione scrivibile",
+        "No populated pages" => "Nessuna pagina presente o in swap",
+        "Offline scan work limit exceeded" => "Limite di lavoro della ricerca superato",
+        "Offline scan exceeds 16384 results" => "La ricerca supera 16384 risultati",
+        "Incomplete scan protection" => "Protezione di ricerca incompleta",
+        "Conflicting scan protection" => "Protezioni di ricerca in conflitto",
+        "Expected X, W or C protection flag" => "Usa X, W o C per la protezione",
+        "Regions" => "Regioni",
+        "Select region · first 4 MiB" => "Scegli regione · primi 4 MiB",
+        "Protection" => "Protezione",
+        "Sampling worker stopped" => "Lettura in background interrotta",
+        "Select 1 byte to 4 MiB" => "Seleziona da 1 byte a 4 MiB",
         "Range scan" => "Ricerca per intervallo",
         "Start (hex)" => "Inizio (hex)",
         "End (exclusive)" => "Fine (esclusa)",
@@ -312,8 +328,8 @@ pub fn tr(s: &str) -> &str {
         "Add this absolute address and type to the current table" => {
             "Aggiungi l’indirizzo assoluto e il tipo alla tabella corrente"
         }
-        "Selected byte unavailable. Only private, writable game data is readable." => {
-            "Byte non disponibile. Si possono leggere solo i dati privati e scrivibili del gioco."
+        "Selected byte unavailable. Choose a readable mapping." => {
+            "Byte non disponibile. Scegli una regione leggibile."
         }
         "The value crosses a page or mapping boundary. Choose Go to center the page here." => {
             "Il valore attraversa più pagine o regioni. Scegli Vai per centrare qui la pagina."
@@ -605,96 +621,8 @@ pub fn tr(s: &str) -> &str {
     }
 }
 
-/// Translate diagnostics emitted by the core without touching CT contents.
-pub fn diagnostic(message: &str) -> String {
-    if !italian() {
-        return message.to_owned();
-    }
-    if message.contains(": ") {
-        return message
-            .split(": ")
-            .map(diagnostic)
-            .collect::<Vec<_>>()
-            .join(": ");
-    }
-    for (prefix, translated) in [
-        ("Invalid value for ", "Valore non valido per "),
-        ("Invalid offset at step ", "Offset non valido al passaggio "),
-        ("Unknown numeric symbol ", "Simbolo numerico sconosciuto "),
-        ("Unknown module or symbol ", "Modulo o simbolo sconosciuto "),
-        ("Ambiguous module ", "Modulo ambiguo "),
-        ("Cyclic symbol ", "Riferimento ciclico al simbolo "),
-        (
-            "Duplicate or incomplete table symbol ",
-            "Simbolo duplicato o incompleto ",
-        ),
-        ("Invalid definition of ", "Definizione non valida di "),
-        (
-            "Missing or oversized definition of ",
-            "Definizione mancante o troppo lunga per ",
-        ),
-        ("Null pointer at ", "Puntatore nullo a "),
-        (
-            "Outside readable game data at ",
-            "Fuori dai dati leggibili del gioco a ",
-        ),
-        ("Cannot read ", "Impossibile leggere "),
-    ] {
-        if let Some(rest) = message.strip_prefix(prefix) {
-            return format!("{translated}{}", tr(rest));
-        }
-    }
-    if let Some(n) = message.strip_suffix(" nested entries") {
-        return format!("{n} voci annidate");
-    }
-    if tr(message) != message {
-        return tr(message).to_owned();
-    }
-    if let Some(name) = message.strip_prefix("Unsupported type · ") {
-        return format!("Tipo non supportato · {name}");
-    }
-    for kind in cheat_star::scan::Kind::ALL {
-        let Some(details) = message
-            .strip_prefix(kind.name())
-            .and_then(|s| s.strip_prefix(" · "))
-        else {
-            continue;
-        };
-        let mut result = tr(kind.name()).to_owned();
-        for part in details.split(" · ") {
-            result.push_str(" · ");
-            let (prefix, data) = [
-                ("symbol or module ", "simbolo o modulo "),
-                ("module ", "modulo "),
-                ("table ", "tabella "),
-            ]
-            .into_iter()
-            .find_map(|(prefix, localized)| part.strip_prefix(prefix).map(|name| (localized, name)))
-            .unwrap_or(("", part));
-            result.push_str(prefix);
-            result.push_str(data);
-        }
-        return result;
-    }
-    message.to_owned()
-}
-
-pub fn engine(error: &anyhow::Error) -> String {
-    use cheat_star::scan::AccessError::*;
-    if italian()
-        && let Some(kind) = error.downcast_ref::<cheat_star::scan::AccessError>()
-    {
-        return match kind {
-            Denied => "Accesso alla memoria negato".into(),
-            Closed => "Processo terminato".into(),
-            Replaced => "Il processo è cambiato. Selezionalo di nuovo.".into(),
-            Missing(at) => format!("Indirizzo non disponibile · {at:X}"),
-            Ambiguous(name) => format!("Modulo ambiguo · {name}"),
-            Cancelled => "Scansione annullata".into(),
-        };
-    }
-    diagnostic(&format!("{error:#}"))
-}
+mod diagnostics;
+pub use diagnostics::{diagnostic, engine};
 
 #[cfg(test)]
 mod tests {

@@ -85,22 +85,41 @@ impl Session {
             !span.is_empty() && span.end - span.start <= 4 * 1024 * 1024,
             "Select 1 byte to 4 MiB"
         );
-        ensure!(
-            self.process
-                .ranges()?
-                .iter()
-                .any(|r| r.start <= span.start && r.end >= span.end),
-            super::AccessError::Missing(span.start)
-        );
+        let region = super::readable(&self.process.maps()?)
+            .find(|r| r.span.start <= span.start && r.span.end >= span.end)
+            .ok_or(super::AccessError::Missing(span.start))?;
         let mut bytes = vec![0; (span.end - span.start) as usize];
         for (i, buf) in bytes.chunks_mut(super::BLOCK).enumerate() {
             progress.check()?;
             self.memory
-                .fill(buf, span.start + (i * super::BLOCK) as u64)?;
+                .fill(buf, span.start + (i * super::BLOCK) as u64)
+                .map_err(|e| {
+                    super::access::classify_at(e.into(), span.start + (i * super::BLOCK) as u64)
+                })?;
         }
-        let image = MemoryImage::captured(span.clone(), bytes);
+        let image = MemoryImage::captured(span.clone(), bytes, region.flags, region.kind);
         let matches = image.query_in(request, previous, progress, Some(self.process.clone()))?;
         self.process.check()?;
         Ok(matches)
+    }
+}
+
+impl Matches {
+    /// An attached result retains its scanned layout even if the form has
+    /// since changed. Arrays and bit fields may still be opened as bytes.
+    pub fn live_address(&self, index: usize) -> Option<crate::Address> {
+        self.process.as_ref()?;
+        let location = self.rows.get(index)?.address;
+        let kind = self.prior.kind.unwrap_or(super::Kind::U8);
+        let bytes = if self.prior.kind.is_some() {
+            self.prior.width
+        } else {
+            1
+        };
+        (location != 0).then_some(crate::Address {
+            location,
+            kind,
+            bytes,
+        })
     }
 }

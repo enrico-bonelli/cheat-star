@@ -40,6 +40,7 @@ pub(super) struct Scope {
     phase: Option<Phase>,
     cursor: Option<u64>,
     pending: BTreeMap<(Phase, String), usize>,
+    exported: BTreeMap<String, String>,
 }
 
 pub(super) fn is_define(text: &str) -> bool {
@@ -58,7 +59,7 @@ impl Scope {
             .replace(phase)
             .is_some_and(|previous| previous != phase && previous != Phase::Shared)
         {
-            self.names.clear();
+            self.names.clone_from(&self.exported);
             for def in &self.definitions {
                 if def.phase == Phase::Shared || def.phase == phase {
                     def.bind(&mut self.names);
@@ -139,7 +140,8 @@ pub(crate) struct ImageStep {
 
 pub(crate) enum ImageAction {
     Verify(Vec<(u8, u8)>),
-    Store(Vec<u8>),
+    Store(String, Vec<u8>),
+    Symbol(bool),
 }
 
 /// Resolve unique patterns in the caller's original image. The resulting
@@ -211,6 +213,43 @@ impl ImagePlan<'_> {
             return scope.declare(table, phase, line, &format!("define({name},#{at})"));
         }
         scope.enter(phase);
+        if op.eq_ignore_ascii_case("registersymbol") || op.eq_ignore_ascii_case("unregistersymbol")
+        {
+            let register = op.eq_ignore_ascii_case("registersymbol");
+            let args = rest
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .ok_or("bad_arguments")?
+                .trim();
+            if text.len() > 4096 || !super::names_valid(args) {
+                return Err("invalid_names");
+            }
+            for item in args.split(',').flat_map(str::split_ascii_whitespace) {
+                let name = item.to_ascii_lowercase();
+                if steps.len() >= 256 {
+                    return Err("symbol_limit");
+                }
+                if register {
+                    let expression = scope.names.get(&name).ok_or("unknown_symbol")?.clone();
+                    scope.exported.insert(name.clone(), expression);
+                } else if scope.exported.remove(&name).is_none() {
+                    return Err("unregistered_symbol");
+                } else if !scope
+                    .definitions
+                    .iter()
+                    .any(|d| d.name == name && d.visible(phase, line))
+                {
+                    scope.names.remove(&name);
+                }
+                steps.push(ImageStep {
+                    phase,
+                    line,
+                    expression: name,
+                    action: ImageAction::Symbol(register),
+                });
+            }
+            return Ok(());
+        }
         if op.eq_ignore_ascii_case("label") {
             let name = rest
                 .strip_prefix('(')
@@ -309,7 +348,7 @@ impl ImagePlan<'_> {
             phase,
             line,
             expression: format!("{address:X}"),
-            action: ImageAction::Store(bytes),
+            action: ImageAction::Store(command.to_ascii_lowercase(), bytes),
         });
         Ok(())
     }
@@ -426,7 +465,7 @@ impl Table {
         let mut steps = Vec::new();
         let mut scope = Scope::default();
         let mut problem = None;
-        let mut budget = 0;
+        let mut budget = 256;
         let (script, _) = Script::walk(source, &mut budget, 0, &mut Default::default(), |event| {
             if matches!(event, Event::Lua(_) | Event::Section(_, _)) {
                 scope.cursor = None;
@@ -459,5 +498,40 @@ impl Table {
             definitions: scope.definitions,
             steps,
         })
+    }
+}
+
+// Inspect all assembly lines using the same lexer as image preparation.
+// Addresses, bounds and patterns still require the selected image.
+impl Script {
+    pub(crate) fn image_operations(source: &str) -> anyhow::Result<bool> {
+        let mut data = false;
+        let mut problem = None;
+        let (script, _) = Script::walk(source, &mut 256, 0, &mut Default::default(), |event| {
+            let Event::Assembly(_, line, text) = event else {
+                return;
+            };
+            if problem.is_some() {
+                return;
+            }
+            let (origin, row) = match super::plan::split_origin(text) {
+                Some((_, row)) => (true, row.trim()),
+                None => (false, text),
+            };
+            let (op, _) = operation(row);
+            match op.to_ascii_lowercase().as_str() {
+                "" if origin => data = true,
+                "db" | "dw" | "dd" | "dq" => data = true,
+                "aobscan" | "aobscanmodule" | "define" | "assert" | "label" | "registersymbol"
+                | "unregistersymbol"
+                    if !origin => {}
+                _ => problem = Some(line),
+            }
+        });
+        if let Some(line) = problem {
+            anyhow::bail!("Unsupported image operation at line {line}")
+        }
+        anyhow::ensure!(!script.partial, "Incomplete image script");
+        Ok(data)
     }
 }

@@ -1,5 +1,5 @@
-use crate::i18n::tr;
-use crate::{ACCENT, MUTED, primary};
+use crate::desktop::i18n::tr;
+use crate::desktop::{ACCENT, MUTED, primary};
 use cheat_star::{
     Address, Record, Table,
     scan::{Kind, Reading, Session, Watch},
@@ -21,6 +21,7 @@ struct Item {
 
 #[derive(Default)]
 pub struct Watches {
+    pending: super::sampling::Pending<Vec<anyhow::Result<Reading>>>,
     session: Weak<Session>,
     items: BTreeMap<usize, Item>,
     symbols: BTreeMap<String, u64>,
@@ -49,11 +50,13 @@ impl Watches {
                     reading: None,
                 },
             );
+            self.pending.invalidate();
             self.last = None;
         }
     }
 
     pub fn remove(&mut self, index: usize) {
+        self.pending.invalidate();
         self.items.remove(&index);
     }
 
@@ -77,7 +80,7 @@ impl Watches {
         &self,
         table: &Table,
         index: usize,
-        live: &crate::Live,
+        live: &crate::desktop::Live,
     ) -> Option<(u64, Kind)> {
         let session = self.session.upgrade()?;
         let entry = &table.entries[index];
@@ -89,7 +92,7 @@ impl Watches {
         }
         // The game monitor is independent of the scanner. Never pass a
         // profile address across two different process sessions.
-        live.labels_for(session.process())?;
+        live.connected(session.process()).then_some(())?;
         live.resource(entry).map(|(_, at)| (at, Kind::I32))
     }
 
@@ -114,6 +117,7 @@ impl Watches {
     }
 
     pub fn revalidate(&mut self, table: &Table) {
+        self.pending.invalidate();
         // A parent edit can invalidate multiple relative descendants.
         self.items
             .retain(|i, item| table.watch(*i).is_ok_and(|plan| plan == item.plan));
@@ -133,8 +137,14 @@ impl Watches {
                 .request_repaint_after(INTERVAL.saturating_sub(t.elapsed()));
             return;
         }
-        let plans: Vec<_> = self.items.values().map(|item| &item.plan).collect();
-        match session.observe(&plans, &self.symbols) {
+        let Some(result) = self.pending.poll(ui.ctx(), || {
+            let plans: Vec<_> = self.items.values().map(|item| item.plan.clone()).collect();
+            let symbols = self.symbols.clone();
+            move || session.observe(&plans.iter().collect::<Vec<_>>(), &symbols)
+        }) else {
+            return;
+        };
+        match result {
             Ok(values) => {
                 for (item, value) in self.items.values_mut().zip(values) {
                     item.reading = Some(value);
@@ -145,7 +155,7 @@ impl Watches {
             }
             Err(err) => {
                 self.items.clear();
-                let err = crate::i18n::engine(&err);
+                let err = crate::desktop::i18n::engine(&err);
                 self.error = Some(localized_format!(
                     "Monitoring stopped. {err:#}",
                     "Monitoraggio interrotto. {err:#}"
@@ -156,7 +166,7 @@ impl Watches {
 
     pub fn status(&mut self, ui: &mut Ui) {
         if let Some(err) = &self.error {
-            ui.colored_label(Color32::LIGHT_RED, crate::i18n::diagnostic(err));
+            ui.colored_label(Color32::LIGHT_RED, err);
         } else if let Some(session) = self.session.upgrade() {
             let game = session.process();
             ui.colored_label(
@@ -260,6 +270,7 @@ impl Watches {
             {
                 item.reading = None;
             }
+            self.pending.invalidate();
             self.last = None;
             ui.ctx().request_repaint();
         }
@@ -290,7 +301,7 @@ impl Watches {
                         resolved_address(ui, r.location);
                     }
                     Some(Err(err)) => {
-                        ui.colored_label(Color32::LIGHT_RED, crate::i18n::engine(err));
+                        ui.colored_label(Color32::LIGHT_RED, crate::desktop::i18n::engine(err));
                     }
                     None => {
                         ui.spinner();
@@ -369,7 +380,7 @@ impl Draft {
                     .hint_text(tr("e.g. 0x1234ABCD"))
                     .desired_width(f32::INFINITY),
             );
-            crate::kind_picker(ui, "address-type", &mut self.kind, 208.);
+            crate::desktop::kind_picker(ui, "address-type", &mut self.kind, 208.);
             if self.kind.text() {
                 let utf16 = self.kind == Kind::Utf16;
                 ui.horizontal(|ui| {
@@ -385,7 +396,7 @@ impl Draft {
                 });
             }
             if let Some(error) = &self.error {
-                ui.colored_label(Color32::LIGHT_RED, crate::i18n::diagnostic(error));
+                ui.colored_label(Color32::LIGHT_RED, crate::desktop::i18n::diagnostic(error));
             }
             ui.horizontal(|ui| {
                 if primary(ui, tr("Add to table")).clicked() {

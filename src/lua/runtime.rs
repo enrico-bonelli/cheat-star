@@ -18,9 +18,9 @@ use std::{
 
 mod bindings;
 mod capability;
-mod cooperative;
+mod encoding;
 pub use capability::Capability;
-pub use cooperative::{Field, Tick};
+
 mod clock;
 mod lookup;
 mod packed;
@@ -107,184 +107,8 @@ pub struct Run {
     pub symbols: BTreeMap<String, u64>,
 }
 
-fn records(lua: &Lua, table: &Table) -> mlua::Result<mlua::Table> {
-    let rows = lua.create_table_with_capacity(table.entries.len(), 0)?;
-    for (i, e) in table.entries.iter().enumerate() {
-        let row = lua.create_table()?;
-        row.set("ID", e.id.trim().parse::<u32>().ok())?;
-        row.set("Color", e.color)?;
-        row.set("NoCheckbox", e.no_checkbox)?;
-        row.set(
-            "Collapsed",
-            e.options().hide_children || e.options().always_hide_children,
-        )?;
-        let options = e.options();
-        row.set("RecursiveSetValue", options.recursive_set_value)?;
-        row.set("AlwaysHideChildren", options.always_hide_children)?;
-        row.set(
-            "ManualFold",
-            options.allow_manual_collapse_and_expand || options.manual_expand_collapse,
-        )?;
-        row.set("Description", e.description.value.as_str())?;
-        row.set("Address", e.address.value.as_str())?;
-        row.set("AddressString", e.address.value.as_str())?;
-        row.set("VarType", e.kind.as_str())?;
-        if e.kind == "String" {
-            // Editable strings may have been resized or converted since loading.
-            let options = e
-                .layout
-                .map(|l| StringOptions {
-                    units: l.units,
-                    unicode: l.kind == Kind::Utf16,
-                    codepage: false,
-                })
-                .or(e.source_string);
-            if let Some(o) = options {
-                let props = lua.create_table()?;
-                props.set("Size", o.units)?;
-                props.set("Unicode", o.unicode)?;
-                props.set("Codepage", o.codepage)?;
-                row.set("String", props)?;
-            }
-        }
-        if let Some(d) = &e.dropdown {
-            let props = lua.create_table()?;
-            props.set("text", d.text.as_str())?;
-            props.set("DropDownLinked", d.link.is_some())?;
-            props.set(
-                "DropDownLinkedMemrec",
-                d.link.as_deref().unwrap_or_default(),
-            )?;
-            props.set("DropDownReadOnly", d.read_only)?;
-            props.set("DropDownDescriptionOnly", d.description_only)?;
-            props.set("DisplayAsDropDownListItem", d.display)?;
-            row.set("dropdown", props)?;
-        }
-        row.set("CustomTypeName", e.custom_type.as_deref())?;
-        row.set("Script", e.script.as_deref())?;
-        row.set("Parent", e.parent)?;
-        row.set(
-            "IsGroupHeader",
-            e.kind == "Group" && e.address.value.is_empty(),
-        )?;
-        row.set(
-            "IsAddressGroupHeader",
-            e.kind == "Group" && !e.address.value.is_empty(),
-        )?;
-        if let Some(bindings) = &e.hotkeys {
-            let list = lua.create_table_with_capacity(bindings.len(), 0)?;
-            for (index, binding) in bindings.iter().enumerate() {
-                let info = lua.create_table()?;
-                info.set("ID", binding.id)?;
-                info.set(
-                    "Keys",
-                    lua.create_sequence_from(binding.keys.iter().copied())?,
-                )?;
-                info.set("Action", binding.action)?;
-                info.set("Value", binding.value.as_str())?;
-                info.set("Description", binding.description.as_str())?;
-                list.raw_set(index + 1, info)?;
-            }
-            row.set("bindings", list)?;
-        }
-        row.set("OffsetCount", e.offsets.len())?;
-        row.set(
-            "OffsetText",
-            lua.create_sequence_from(e.offsets.iter().map(String::as_str))?,
-        )?;
-        row.set(
-            "ShowAsSigned",
-            e.layout
-                .is_some_and(|l| matches!(l.kind, Kind::I8 | Kind::I16 | Kind::I32 | Kind::I64)),
-        )?;
-        row.set(
-            "ShowAsHex",
-            e.layout.is_some_and(|l| l.display == DisplayMode::Hex),
-        )?;
-        if let Some(packed) = e.packed {
-            packed.install(lua, &row)?;
-        }
-        rows.raw_set(i + 1, row)?;
-    }
-    Ok(rows)
-}
-
-fn read_layout(row: &mlua::Table) -> mlua::Result<record::Layout> {
-    let name: String = row.raw_get("VarType")?;
-    let custom: Option<String> = row.raw_get("CustomTypeName")?;
-    let string = if let Some(props) = row.raw_get::<Option<mlua::Table>>("String")? {
-        let codepage = props.get("Codepage")?;
-        if codepage {
-            return Err(Error::runtime("System code page unavailable offline"));
-        }
-        Some(StringOptions {
-            units: props.get("Size")?,
-            unicode: props.get("Unicode")?,
-            codepage,
-        })
-    } else {
-        None
-    };
-    record::value_layout(
-        &name,
-        custom.as_deref(),
-        row.raw_get("ShowAsSigned")?,
-        row.raw_get("ShowAsHex")?,
-        string,
-    )
-    .ok_or_else(|| Error::runtime("Unsupported value type"))
-}
-
-fn environment(
-    lua: &Lua,
-    host: mlua::Table,
-    rows: mlua::Table,
-    version: Option<u32>,
-    clock: mlua::AnyUserData,
-) -> mlua::Result<(mlua::Table, mlua::Function)> {
-    host.set("streams", lua.create_userdata(streams::Streams::default())?)?;
-    lua.load(include_str!("api.lua"))
-        .set_name("=Cheat Star")
-        .call((
-            host,
-            rows,
-            version,
-            lua.load(include_str!("lifecycle.lua"))
-                .set_name("=Cheat Star record lifecycle")
-                .into_function()?,
-            lua.load(include_str!("timers.lua"))
-                .set_name("=Cheat Star timers")
-                .into_function()?,
-            clock,
-            lua.load(include_str!("addresses.lua"))
-                .set_name("=Cheat Star addresses")
-                .into_function()?,
-            lua.load(include_str!("types.lua"))
-                .set_name("=Cheat Star types")
-                .into_function()?,
-            lua.load(include_str!("list.lua"))
-                .set_name("=Cheat Star address list")
-                .into_function()?,
-            lua.load(include_str!("dropdowns.lua"))
-                .set_name("=Cheat Star lists")
-                .into_function()?,
-            lua.load(include_str!("virtual.lua"))
-                .set_name("=Cheat Star virtual components")
-                .into_function()?,
-            lua.load(include_str!("search.lua"))
-                .set_name("=Cheat Star offline scans")
-                .into_function()?,
-            lua.load(include_str!("custom.lua"))
-                .set_name("=Cheat Star custom types")
-                .into_function()?,
-            lua.load(include_str!("hotkeys.lua"))
-                .set_name("=Cheat Star hotkeys")
-                .into_function()?,
-            lua.load(include_str!("streams.lua"))
-                .set_name("=Cheat Star streams")
-                .into_function()?,
-        ))
-}
+mod environment;
+use environment::{environment, read_layout, records};
 
 // Inspect the same adapter as the runner, with no records or user code.
 // Sentinel functions describe the selected capabilities and are never called.
@@ -686,12 +510,13 @@ impl Table {
                     let name = original.to_ascii_lowercase();
                     if !identifier(&name)
                         || name.bytes().all(|c| c.is_ascii_hexdigit())
-                        || self.symbols.contains_key(&name)
                         || offline.borrow().aliases.contains_key(&name)
                     {
                         return Err(Error::runtime("Invalid or reserved symbol name"));
                     }
-                    let map = &mut offline.borrow_mut().symbols;
+                    let state = &mut *offline.borrow_mut();
+                    state.exports.remove(&name);
+                    let map = &mut state.symbols;
                     if map.len() >= MAX_SYMBOLS && !map.contains_key(&name) {
                         return Err(Error::runtime("Lua symbol limit exceeded"));
                     }
@@ -704,6 +529,7 @@ impl Table {
                 "unregister",
                 scope.create_function(|_, name: String| {
                     let key = name.to_ascii_lowercase();
+                    offline.borrow_mut().exports.remove(&key);
                     if offline.borrow_mut().symbols.remove(&key).is_some() {
                         names.borrow_mut().register(&key, None);
                     }
@@ -807,7 +633,14 @@ impl Table {
                     host.set(
                         "writeRecord",
                         scope.create_function(
-                            |_, (rows, input, numerical): (mlua::Table, String, bool)| {
+                            |_,
+                             (rows, value, numerical, recursive): (
+                                mlua::Table,
+                                mlua::Value,
+                                bool,
+                                bool,
+                            )| {
+                                let input = encoding::input(value)?;
                                 let mut batch = Vec::new();
                                 let mut total = 0;
                                 let mut ranges = std::collections::BTreeMap::new();
@@ -816,27 +649,27 @@ impl Table {
                                     let slot = pair.raw_get::<usize>(1)?;
                                     let row = pair.raw_get::<mlua::Table>(2)?;
                                     let at = resolve(OfflineTarget::Record(slot))?;
-                                    let data = if let Some(packed) = Packed::from_row(&row)? {
-                                        packed
-                                            .encode(&memory.borrow(), at, &input, numerical)
-                                            .map_err(Error::external)?
-                                    } else {
-                                        let layout = read_layout(&row)?;
-                                        if layout.kind.text() {
+                                    let data = if let Some(bytes) =
+                                        pair.raw_get::<Option<mlua::String>>(3)?
+                                    {
+                                        if pair.raw_get::<u64>(4)? != at {
                                             return Err(Error::runtime(
-                                                "Unsupported record write type",
+                                                "Custom target changed during conversion",
                                             ));
                                         }
-                                        let number =
-                                            if !numerical && layout.display == DisplayMode::Hex {
-                                                let hex = input.trim().trim_start_matches("0x");
-                                                u64::from_str_radix(hex, 16)
-                                                    .map_err(Error::external)?
-                                                    .to_string()
-                                            } else {
-                                                input.clone()
-                                            };
-                                        layout.kind.encode(&number).map_err(Error::external)?
+                                        bytes.as_bytes().to_vec()
+                                    } else {
+                                        match encoding::encode(
+                                            &row,
+                                            &memory.borrow(),
+                                            at,
+                                            &input,
+                                            numerical,
+                                        ) {
+                                            Ok(bytes) => bytes,
+                                            Err(_) if recursive => continue,
+                                            Err(error) => return Err(error),
+                                        }
                                     };
                                     let end = at
                                         .checked_add(data.len() as u64)
@@ -973,7 +806,7 @@ impl Table {
                 "bind",
                 scope.create_function(|_, (index, part): (usize, usize)| {
                     let state = &mut *offline.borrow_mut();
-                    plan.bind(index, part, &mut state.aliases, &state.symbols)
+                    plan.bind(index, part, state)
                 })?,
             )?;
             if let Some(memory) = &image {
@@ -981,11 +814,41 @@ impl Table {
                     "assertAA",
                     scope.create_function(|_, (index, check): (usize, usize)| {
                         let check = plan.assertion(index, check, &mut offline.borrow_mut())?;
-                        let at = resolve(OfflineTarget::Expression(&check.expression))?;
                         use crate::compat::plan::ImageAction;
+                        if let ImageAction::Symbol(register) = check.action {
+                            let name = &check.expression;
+                            let value = if register {
+                                Some(resolve(OfflineTarget::Expression(name))?)
+                            } else {
+                                None
+                            };
+                            let state = &mut *offline.borrow_mut();
+                            if let Some(at) = value {
+                                if state.symbols.len() >= MAX_SYMBOLS
+                                    && !state.symbols.contains_key(name)
+                                {
+                                    return Err(Error::runtime("Lua symbol limit exceeded"));
+                                }
+                                state.exports.insert(name.clone(), index);
+                                state.symbols.insert(name.clone(), at);
+                            } else if state.exports.get(name) == Some(&index) {
+                                state.exports.remove(name);
+                                state.symbols.remove(name);
+                            } else {
+                                return Err(Error::runtime(
+                                    "AA symbol no longer owned by this record",
+                                ));
+                            }
+                            names
+                                .borrow_mut()
+                                .register(name, value.map(|_| name.clone()));
+                            return Ok(());
+                        }
+                        let at = resolve(OfflineTarget::Expression(&check.expression))?;
                         let expected = match &check.action {
                             ImageAction::Verify(bytes) => bytes,
-                            ImageAction::Store(data) => return patch(at, data),
+                            ImageAction::Symbol(_) => unreachable!(),
+                            ImageAction::Store(_, data) => return patch(at, data),
                         };
                         let snapshot = memory.borrow();
                         let bytes = snapshot

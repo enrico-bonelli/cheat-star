@@ -20,7 +20,12 @@ struct Target {
 
 impl Target {
     fn start() -> Self {
+        Self::with_args(&[])
+    }
+
+    fn with_args(args: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_cheat-star-fixture"))
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -927,7 +932,7 @@ fn all_integer_widths_and_float_change_semantics() {
 
 #[test]
 fn named_protocol_disables_before_commit_and_restarts_after_exit() {
-    use cheat_star::lua::Field;
+    use cooperative::{Field, cooperative_tick};
     let table = Table::parse(include_str!("fixtures/cooperative.xml").into()).unwrap();
     for _ in 0..2 {
         let mut t = Target::start();
@@ -948,14 +953,10 @@ fn named_protocol_disables_before_commit_and_restarts_after_exit() {
                 let before = sample().value.parse().unwrap();
                 let which: Field = field.parse().unwrap();
                 for (id, ms) in [(8, 0), (9, 2)] {
-                    assert!(
-                        table
-                            .cooperative_tick(id.into(), which, before, ms)
-                            .is_err()
-                    );
+                    assert!(cooperative_tick(&table, id.into(), which, before, ms).is_err());
                     assert_eq!(t.send(&format!("READ {field}")), "40");
                 }
-                let tick = table.cooperative_tick(8.into(), which, before, 2).unwrap();
+                let tick = cooperative_tick(&table, 8.into(), which, before, 2).unwrap();
                 assert_eq!(tick.field, which);
                 assert_eq!(tick.run.timers.unwrap().callbacks, 2);
                 assert_eq!(tick.before, 40);
@@ -972,4 +973,61 @@ fn named_protocol_disables_before_commit_and_restarts_after_exit() {
         t.quit();
         assert!(s.observe(&[&chain], &Default::default()).is_err());
     }
+}
+
+#[path = "fixtures/cooperative.rs"]
+mod cooperative;
+
+#[test]
+fn executable_range_uses_real_mapping_flags() {
+    let t = Target::start();
+    let s = t.session();
+    let region = s
+        .readable_regions()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.permissions == "r-xp" && r.name.ends_with("cheat-star-fixture"))
+        .unwrap();
+    let start = region.span.start;
+    let page = s.memory_page(start).unwrap();
+    let pattern = (start..start + 8)
+        .map(|p| format!("{:02X}", page.byte(p).unwrap()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for (flags, n) in [("+X-W", 1), ("-X", 0), ("+W", 0)] {
+        let request = cheat_star::scan::Request {
+            range: start..start + 8,
+            vartype: 8,
+            option: 1,
+            low: pattern.clone(),
+            flags: flags.into(),
+            ..Default::default()
+        };
+        let rows = s.query(request, None, &Progress::default()).unwrap().rows;
+        assert_eq!(rows.len(), n);
+    }
+    t.quit();
+}
+
+#[test]
+#[ignore = "requires 5 GiB of virtual address space and a readable child pagemap"]
+fn sparse_unknown_uses_real_pagemap() {
+    let mut t = Target::with_args(&["--sparse"]);
+    let session = t.session();
+    assert!(session.process().coverage_mib().unwrap() >= 5120);
+    let initial = session
+        .scan(None, Filter::Unknown(Kind::U32), &Progress::default(), 64)
+        .unwrap();
+    assert!(initial.skipped_bytes > 4096 * 1024 * 1024u64);
+    t.ok("SET score 40");
+    let changed = session
+        .run(Some(&initial), Filter::Changed, &Progress::default())
+        .unwrap();
+    assert!(
+        changed
+            .hits()
+            .iter()
+            .any(|h| h.address == t.fields["score"])
+    );
+    t.quit();
 }

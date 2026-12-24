@@ -1,5 +1,5 @@
 use super::*;
-use crate::{
+use crate::desktop::{
     App, EXAMPLE,
     settings::projects::Change,
     tests::{click, frame, label, shortcut},
@@ -146,7 +146,7 @@ fn library_preview_search_open_and_unsaved_prompt() {
     fs::write(&file, EXAMPLE).unwrap();
     let mut app = start(dir.path());
     let ctx = egui::Context::default();
-    crate::style(&ctx);
+    crate::desktop::style(&ctx);
     frame(&ctx, &mut app, vec![]);
     click(&ctx, &mut app, "Libreria");
     let d = app.library.as_mut().unwrap();
@@ -206,7 +206,7 @@ fn link_from_library_then_remove_import_preserves_project_and_document() {
     app.change_project(Change::Create("Campaign".into()));
     app.example();
     let ctx = egui::Context::default();
-    crate::style(&ctx);
+    crate::desktop::style(&ctx);
     let output = frame(&ctx, &mut app, vec![]);
     for text in ["Libreria", "Recenti", "Apri", "Salva copia"] {
         assert!(label(&output, text).is_some(), "{text}");
@@ -258,7 +258,7 @@ fn comparing_from_library_preserves_unsaved_edits_history_and_source_files() {
     app.open(a.clone());
     app.doc.as_mut().unwrap().table.entries[1].description.value = "Unpublished".into();
     let ctx = egui::Context::default();
-    crate::style(&ctx);
+    crate::desktop::style(&ctx);
     frame(&ctx, &mut app, vec![]);
     shortcut(&ctx, &mut app, egui::Key::B, egui::Modifiers::COMMAND);
     let library = app.library.as_mut().unwrap();

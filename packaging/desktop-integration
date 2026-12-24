@@ -41,7 +41,7 @@ case ${1-} in
             grep -vE '^(Exec|Icon)=' "$usr/share/applications/cheat-star.desktop"
             printf 'Exec="%s/cheat-star" %%f\nIcon=%s/cheat-star.png\n%s\n' "$dir" "$dir" "$marker"
         } > "$tmp/launcher"
-        for name in .managed LICENSE README.md THIRD-PARTY.txt cheat-star.png cheat-star; do
+        for name in .managed LICENSE README.md GUIDE.md GUIDA.md ROADMAP.md pianificazione.md COMPATIBILITY.md RELEASE.md THIRD-PARTY.txt cheat-star.png cheat-star; do
             mv -fT "$tmp/$name" "$dir/$name"
         done
         mv -fT "$tmp/launcher" "$entry"
@@ -49,7 +49,7 @@ case ${1-} in
     --uninstall-desktop)
         rm -f -- "$entry"
         if [ -d "$dir" ]; then
-            for name in LICENSE README.md THIRD-PARTY.txt cheat-star.png cheat-star .managed; do
+            for name in LICENSE README.md GUIDE.md GUIDA.md ROADMAP.md pianificazione.md COMPATIBILITY.md RELEASE.md THIRD-PARTY.txt cheat-star.png cheat-star .managed; do
                 rm -f -- "$dir/$name"
             done
             rmdir "$dir" 2>/dev/null || echo "Kept other files in $dir"

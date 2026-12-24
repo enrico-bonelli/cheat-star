@@ -20,7 +20,7 @@ cargo run --locked --no-default-features -- --check-table examples/tour.CT
 
 For a keyboard walkthrough and the JSON terminal protocol, see [Keyboard and terminal sessions](GUIDE.md#keyboard-and-terminal-sessions). Try `cargo run --locked -- --capabilities tests/fixtures/bytes.xml` for a per-entry assessment without running the table.
 
-The minimal build excludes both the desktop and the Dominions profile. Add `--features dom6` to a CLI-only build to include the optional profile. The [0.7.1 checks](RELEASE.md#checking-the-071-changes) cover recovery after process exit, the system file chooser, and read-only Windows fixtures.
+Run `cargo build --locked --no-default-features --features gui` for the desktop without a game profile. The minimal build excludes both the desktop and the Dominions profile. Add `--features dom6` to a CLI-only build to include the optional profile. The [0.7.2 checks](RELEASE.md#checking-the-072-changes) cover recovery after process exit, the system file chooser, and read-only Windows fixtures.
 
 ## Compatibility
 
@@ -53,9 +53,9 @@ Pass additional local table paths to `check` to test import, byte-identical unmo
 - `src/compare.rs` matches saved entries and produces the comparison report. `src/settings/library/comparison.rs` displays it in the library.
 - `src/settings.rs` handles local preferences and recent files. `src/settings/projects.rs` stores game projects and manages the project dialog. Its `home.rs` module provides the start screen. `src/settings/library.rs` handles imports and background analysis. `src/i18n.rs` provides Italian and English UI text.
 - `src/main.rs` selects the build mode. `src/cli.rs` dispatches commands in both modes.
-- `src/desktop.rs` and `src/workspace.rs` contain the egui/eframe application, resizable panes and headless GUI tests.
+- `src/desktop.rs`, `src/desktop/` and `src/workspace.rs` contain the egui/eframe application, resizable panes and headless GUI tests.
 - `tests/tables.rs` exercises the document model and save behavior.
 
 ## Release status
 
-Cheat Star 0.7.1 is a development preview under the [MIT license](LICENSE). See [Linux releases](RELEASE.md) for the AppImage, desktop integration, offline table checks and build instructions. Dependencies, fonts and the AppImage runtime have their own licenses. The source archive includes a fictional demo table and synthetic test data. No permission to redistribute third-party tables is implied.
+Cheat Star 0.7.2 is a development preview under the [MIT license](LICENSE). See [Linux releases](RELEASE.md) for the AppImage, desktop integration, offline table checks and build instructions. Dependencies, fonts and the AppImage runtime have their own licenses. The source archive includes a fictional demo table and synthetic test data. No permission to redistribute third-party tables is implied.

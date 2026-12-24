@@ -374,9 +374,12 @@ impl<'a> Plan<'a> {
                         "label",
                         format!(
                             "{phase:?} AA {} at line {}",
-                            match check.action {
+                            match &check.action {
                                 crate::compat::plan::ImageAction::Verify(_) => "assert",
-                                crate::compat::plan::ImageAction::Store(_) => "db",
+                                crate::compat::plan::ImageAction::Store(name, _) => name.as_str(),
+                                crate::compat::plan::ImageAction::Symbol(true) => "registersymbol",
+                                crate::compat::plan::ImageAction::Symbol(false) =>
+                                    "unregistersymbol",
                             },
                             check.line
                         ),
@@ -454,13 +457,7 @@ impl<'a> Plan<'a> {
             .get(&index)
             .and_then(|p| p.conditions.steps.get(number))
             .ok_or_else(|| Error::runtime("Unknown AA assertion"))?;
-        self.bind_at(
-            index,
-            check.phase,
-            check.line,
-            &mut state.aliases,
-            &state.symbols,
-        )?;
+        self.bind_at(index, check.phase, check.line, state)?;
         Ok(check)
     }
 
@@ -468,12 +465,11 @@ impl<'a> Plan<'a> {
         &self,
         index: usize,
         part: usize,
-        aliases: &mut BTreeMap<String, String>,
-        symbols: &BTreeMap<String, u64>,
+        state: &mut crate::scan::Offline,
     ) -> mlua::Result<()> {
         let program = &self.programs[&index];
         let block = program.blocks[part];
-        self.bind_at(index, block.phase, block.first_line, aliases, symbols)
+        self.bind_at(index, block.phase, block.first_line, state)
     }
 
     fn bind_at(
@@ -481,19 +477,20 @@ impl<'a> Plan<'a> {
         index: usize,
         phase: Phase,
         line: usize,
-        aliases: &mut BTreeMap<String, String>,
-        symbols: &BTreeMap<String, u64>,
+        state: &mut crate::scan::Offline,
     ) -> mlua::Result<()> {
-        aliases.clear();
+        state.aliases.clear();
         for def in &self.programs[&index].conditions.definitions {
             if def.visible(phase, line) {
-                if symbols.contains_key(&def.name) {
+                if state.symbols.contains_key(&def.name)
+                    && state.exports.get(&def.name) != Some(&index)
+                {
                     return Err(Error::runtime(format!(
                         "AA define at line {} conflicts with Lua symbol '{}'",
                         def.line, def.name
                     )));
                 }
-                def.bind(aliases);
+                def.bind(&mut state.aliases);
             }
         }
         Ok(())

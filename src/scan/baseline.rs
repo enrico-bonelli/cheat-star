@@ -272,8 +272,8 @@ pub(super) fn refine(
                 read = file.fill(&mut buf[..len], start);
             }
             if let Err(e) = read {
-                if e.raw_os_error() != Some(5) {
-                    return Err(e.into());
+                if !matches!(e.raw_os_error(), Some(5 | 14)) {
+                    return Err(super::access::classify_at(e.into(), start));
                 }
                 out.lost += (0..slots).filter(|&i| page.active(i)).count();
                 continue;
@@ -343,7 +343,7 @@ pub(super) fn refine(
             };
             let data = if let Some(word) = &pattern {
                 word.clone()
-            } else if same || matches!(filter, Filter::Unchanged) {
+            } else if same || (len == page.len && matches!(filter, Filter::Unchanged)) {
                 page.data.clone()
             } else {
                 Arc::from(current)
@@ -363,4 +363,23 @@ pub(super) fn refine(
     );
     finish(out);
     Ok(())
+}
+
+// Zero-filled pages and exact words share their allocation. Count it once,
+// even when nonzero pages are interspersed. Masks are private to each page.
+pub(super) fn storage(pages: &[Page]) -> usize {
+    let mut shared = None;
+    pages
+        .iter()
+        .map(|p| {
+            let mut bytes = p.active.as_ref().map_or(0, |m| 32 + 8 * m.len());
+            if shared != Some(p.data.as_ptr()) {
+                bytes += 32 + p.data.len();
+                if Arc::strong_count(&p.data) > 1 && shared.is_none() {
+                    shared = Some(p.data.as_ptr())
+                }
+            }
+            bytes
+        })
+        .sum()
 }

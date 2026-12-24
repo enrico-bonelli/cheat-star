@@ -1,5 +1,5 @@
 use super::{ACCENT, MUTED, panel, primary};
-use crate::i18n::tr;
+use crate::desktop::i18n::tr;
 use cheat_star::{
     Entry,
     dom6::{Game, Monitor, Nation, RESOURCES},
@@ -14,7 +14,8 @@ pub(super) struct Live {
     pub open: bool,
     games: Vec<Game>,
     selected: Option<Game>,
-    monitor: Option<Monitor>,
+    monitor: Option<std::sync::Arc<Monitor>>,
+    pending: super::sampling::Pending<Vec<Nation>>,
     players: Vec<Nation>,
     nation: Option<u16>,
     last_sample: Option<Instant>,
@@ -43,6 +44,7 @@ impl Live {
     }
 
     fn disconnect(&mut self) {
+        self.pending.invalidate();
         self.monitor = None;
         self.players.clear();
         self.nation = None;
@@ -58,7 +60,13 @@ impl Live {
                 .request_repaint_after(INTERVAL.saturating_sub(previous.elapsed()));
             return;
         }
-        match monitor.sample() {
+        let Some(result) = self.pending.poll(ui.ctx(), || {
+            let monitor = monitor.clone();
+            move || monitor.sample()
+        }) else {
+            return;
+        };
+        match result {
             Ok(players) => {
                 self.players = players;
                 if self.current().is_none() {
@@ -78,11 +86,14 @@ impl Live {
         }
     }
 
-    pub fn labels_for(&self, process: &cheat_star::scan::Process) -> Option<(&Monitor, &Nation)> {
-        if !self.selected?.same_process(process) {
-            return None;
-        }
-        Some((self.monitor.as_ref()?, self.current()?))
+    pub fn connected(&self, process: &cheat_star::scan::Process) -> bool {
+        self.selected.is_some_and(|game| game.same_process(process))
+            && self.monitor.is_some()
+            && self.current().is_some()
+    }
+
+    pub fn label(&self, address: u64) -> Option<&str> {
+        self.monitor.as_ref()?.resource_at(self.current()?, address)
     }
 
     pub fn resource(&self, entry: &Entry) -> Option<(i32, u64)> {
@@ -150,7 +161,7 @@ impl Live {
                                 self.error = None;
                                 match self.selected.unwrap().connect() {
                                     Ok(monitor) => {
-                                        self.monitor = Some(monitor);
+                                        self.monitor = Some(monitor.into());
                                         self.update(ui);
                                     }
                                     Err(err) => self.error = Some(format!("{err:#}")),
@@ -165,7 +176,7 @@ impl Live {
                     }
                 });
                 if let Some(err) = &self.error {
-                    ui.colored_label(Color32::LIGHT_RED, crate::i18n::diagnostic(err));
+                    ui.colored_label(Color32::LIGHT_RED, crate::desktop::i18n::diagnostic(err));
                 }
                 if let Some(nation) = self.current() {
                     ui.columns(4, |cols| {

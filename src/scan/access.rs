@@ -22,9 +22,22 @@ impl fmt::Display for AccessError {
 }
 impl std::error::Error for AccessError {}
 pub(super) fn classify(error: anyhow::Error) -> anyhow::Error {
+    classify_at(error, 0)
+}
+
+pub(super) fn classify_at(error: anyhow::Error, at: u64) -> anyhow::Error {
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        match io.raw_os_error() {
+            Some(3) => return error.context(AccessError::Closed),
+            Some(5 | 14) => return error.context(AccessError::Missing(at)),
+            _ => (),
+        }
+    }
     match error.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
         Some(std::io::ErrorKind::PermissionDenied) => error.context(AccessError::Denied),
-        Some(std::io::ErrorKind::NotFound) => error.context(AccessError::Closed),
+        Some(std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof) => {
+            error.context(AccessError::Closed)
+        }
         _ => error,
     }
 }

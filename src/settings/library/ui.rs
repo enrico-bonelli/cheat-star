@@ -1,5 +1,5 @@
 use super::{Dialog, Filter, Summary};
-use crate::{ACCENT, App, MUTED, Pending, SURFACE, TEXT, filename, i18n::tr};
+use crate::desktop::{ACCENT, App, MUTED, Pending, SURFACE, TEXT, filename, i18n::tr};
 use cheat_star::compat::Status;
 use eframe::egui::{
     self, Align, Button, Color32, Context, Label, Layout, RichText, ScrollArea, Ui, UiBuilder, vec2,
@@ -41,7 +41,7 @@ impl App {
         let modal = egui::Modal::new("table-library".into())
             .frame(
                 egui::Frame::new()
-                    .fill(crate::INK)
+                    .fill(crate::desktop::INK)
                     .inner_margin(14)
                     .corner_radius(10.),
             )
@@ -60,7 +60,7 @@ impl App {
             return;
         }
         let result = match action {
-            Action::Files => crate::picker()
+            Action::Files => crate::desktop::picker()
                 .pick_files()
                 .map_or(Ok(()), |files| library.add(files)),
             Action::Folder => {
@@ -132,7 +132,7 @@ impl Dialog {
                         Button::new(
                             RichText::new(tr("Import files…"))
                                 .strong()
-                                .color(crate::INK),
+                                .color(crate::desktop::INK),
                         )
                         .fill(ACCENT),
                     )
@@ -151,7 +151,7 @@ impl Dialog {
         if std::mem::take(&mut self.focus)
             || ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
         {
-            crate::focus_text(&input, &self.query);
+            crate::desktop::focus_text(&input, &self.query);
         }
         let mut reset = input.changed();
         ui.horizontal(|ui| {
@@ -215,7 +215,7 @@ impl Dialog {
                     Color32::LIGHT_RED,
                     tr("Cannot read the library. The file was left unchanged."),
                 )
-                .on_hover_text(error);
+                .on_hover_text(crate::desktop::i18n::diagnostic(error));
             } else if let Some(message) = &self.message {
                 ui.add(Label::new(RichText::new(message).color(Color32::LIGHT_RED)).truncate())
                     .on_hover_text(message);
@@ -296,8 +296,12 @@ impl Dialog {
                 if ui
                     .add_enabled(
                         valid,
-                        Button::new(RichText::new(tr("Open a table")).strong().color(crate::INK))
-                            .fill(ACCENT),
+                        Button::new(
+                            RichText::new(tr("Open a table"))
+                                .strong()
+                                .color(crate::desktop::INK),
+                        )
+                        .fill(ACCENT),
                     )
                     .clicked()
                 {
@@ -346,7 +350,7 @@ impl Dialog {
                         }
                     }
                     Some(Err(e)) => {
-                        ui.colored_label(Color32::LIGHT_RED, crate::i18n::diagnostic(e));
+                        ui.colored_label(Color32::LIGHT_RED, crate::desktop::i18n::diagnostic(e));
                     }
                     None => {
                         ui.weak(tr("Analyzing…"));

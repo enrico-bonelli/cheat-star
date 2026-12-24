@@ -2,12 +2,7 @@
 use super::{AccessError, DisplayMode, Kind, Session};
 use crate::Address;
 use anyhow::{Context, Result, ensure};
-use std::{
-    collections::BTreeMap,
-    fs::{self, File},
-    ops::Range,
-    os::unix::fs::FileExt,
-};
+use std::{collections::BTreeMap, fs::File, ops::Range, os::unix::fs::FileExt};
 
 const MAX_STEPS: usize = 64;
 const MAX_DEPTH: usize = 32;
@@ -97,35 +92,63 @@ pub use image::MemoryImage;
 type Modules = BTreeMap<String, Option<u64>>;
 
 fn modules(maps: &str) -> Modules {
-    let mut result = Modules::new();
+    // A second view of a file need not be a second loaded module. Prefer
+    // the unique offset-zero base corroborated by that file's executable
+    // segment. Multiple loaded copies or distinct files remain ambiguous.
+    let mut bases = BTreeMap::<_, Vec<_>>::new();
+    let mut code = std::collections::BTreeSet::new();
     for line in maps.lines() {
         let Some((fields, path)) = line.split_once('/') else {
             continue;
         };
         let mut fields = fields.split_whitespace();
-        let Some((start, _)) = fields.next().and_then(|r| r.split_once('-')) else {
+        let Some((address, _)) = fields.next().and_then(|r| r.split_once('-')) else {
             continue;
         };
-        let Ok(start) = hex(start) else { continue };
-        // Use the file mapping at offset zero, not the first writable segment.
-        if fields.next().is_none_or(|p| !p.ends_with('p'))
-            || fields.next().and_then(|o| hex(o).ok()) != Some(0)
-            || fields.nth(1).is_none_or(|inode| inode == "0")
-            || path.starts_with("dev/")
-            || path.ends_with(" (deleted)")
-        {
+        let (Some(flags), Some(offset), Some(dev), Some(inode)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if !flags.starts_with('r') || inode == "0" || path.starts_with("dev/") {
             continue;
         }
-        let name = path.rsplit('/').next().unwrap().to_ascii_lowercase();
-        result
-            .entry(name)
-            .and_modify(|v| *v = None)
-            .or_insert(Some(start));
+        let (Ok(address), Ok(offset)) = (hex(address), hex(offset)) else {
+            continue;
+        };
+        let path = path.strip_suffix(" (deleted)").unwrap_or(path);
+        let id = (dev, inode, path);
+        if flags.as_bytes().get(2) == Some(&b'x')
+            && let Some(base) = address.checked_sub(offset)
+        {
+            code.insert((id, base));
+        }
+        if offset == 0 {
+            let name = path.rsplit('/').next().unwrap().to_ascii_lowercase();
+            bases.entry(name).or_default().push((id, address));
+        }
     }
-    result
+    bases
+        .into_iter()
+        .map(|(name, views)| {
+            let first = views[0];
+            let base = if views.len() == 1 {
+                Some(first.1)
+            } else if views.iter().all(|v| v.0 == first.0) {
+                let mut candidates = views.iter().filter(|v| code.contains(*v));
+                candidates
+                    .next()
+                    .filter(|_| candidates.next().is_none())
+                    .map(|v| v.1)
+            } else {
+                None
+            };
+            (name, base)
+        })
+        .collect()
 }
 
-fn pointer_size(pid: u32) -> Option<usize> {
+fn elf_width(pid: u32) -> Option<usize> {
     let mut header = [0; 6];
     File::open(format!("/proc/{pid}/exe"))
         .ok()?
@@ -204,7 +227,7 @@ impl Reader<'_> {
         );
         self.memory
             .read_exact_at(buffer, at)
-            .with_context(|| format!("Cannot read {at:X}"))
+            .map_err(|e| super::access::classify_at(e.into(), at))
     }
 
     fn observe(&self, watch: &Watch) -> Result<Reading> {
@@ -276,10 +299,9 @@ impl Session {
         symbols: &BTreeMap<String, u64>,
     ) -> Result<Vec<Result<Reading>>> {
         self.process.check()?;
-        let maps = fs::read(format!("/proc/{}/maps", self.process.pid))?;
-        let maps = String::from_utf8_lossy(&maps);
+        let maps = self.process.maps()?;
         let ranges = super::mappings(&maps, true);
-        ensure!(!ranges.is_empty(), "No readable private data");
+        ensure!(!ranges.is_empty(), "No readable mappings");
         let reader = Reader {
             memory: &self.memory,
             ranges,
@@ -290,7 +312,7 @@ impl Session {
                 Modules::new()
             },
             width: if watches.iter().any(|w| w.steps.contains(&Step::Pointer)) {
-                pointer_size(self.process.pid)
+                self.pointer_width_in(&maps)
             } else {
                 None
             },
@@ -301,11 +323,88 @@ impl Session {
     }
 }
 
+// Inspect the mapped image, never reopen a pathname supplied by a process.
+// A Wine loader may be ELF64 even when the main PE is 32 bit.
+fn pe_width(file: &File, span: &Range<u64>) -> Option<usize> {
+    let mut dos = [0; 64];
+    if span.end - span.start < 64 {
+        return None;
+    }
+    file.read_exact_at(&mut dos, span.start).ok()?;
+    if &dos[..2] != b"MZ" {
+        return None;
+    }
+    let offset = u32::from_le_bytes(dos[60..].try_into().ok()?) as u64;
+    let mut head = [0; 26];
+    if offset < 64 || offset + 26 > span.end - span.start {
+        return None;
+    }
+    file.read_exact_at(&mut head, span.start + offset).ok()?;
+    let field = |i: usize| u16::from_le_bytes([head[i], head[i + 1]]);
+    if &head[..4] != b"PE\0\0" || field(20) < 2 || field(22) & 0x2002 != 2 {
+        return None;
+    }
+    match (field(4), field(24)) {
+        (0x14c, 0x10b) => Some(4),
+        (0x8664, 0x20b) => Some(8),
+        _ => None,
+    }
+}
+impl Session {
+    fn pointer_width_in(&self, maps: &str) -> Option<usize> {
+        let mut pe = None;
+        for region in super::readable(maps) {
+            if !region
+                .name
+                .trim_end_matches(" (deleted)")
+                .to_ascii_lowercase()
+                .ends_with(".exe")
+            {
+                continue;
+            }
+            if let Some(width) = pe_width(&self.memory, &region.span) {
+                if pe.is_some_and(|prior| prior != width) {
+                    return None;
+                }
+                pe = Some(width);
+            }
+        }
+        pe.or_else(|| elf_width(self.process.pid))
+    }
+    pub fn pointer_width(&self) -> Result<usize> {
+        self.process.check()?;
+        let width = self.pointer_width_in(&self.process.maps()?);
+        self.process.check()?;
+        width.context("Unknown target pointer width")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Table;
     use tempfile::tempfile;
+
+    #[test]
+    #[ignore = "packaging/windows-check.sh supplies compiled PE32 and PE64 files"]
+    fn compiled_pe_headers() {
+        let path = std::path::PathBuf::from(std::env::var_os("SCORE_EXE").unwrap());
+        for (file, width) in [("cs-score32.exe", 4), ("cs-score.exe", 8)] {
+            let f = File::open(path.with_file_name(file)).unwrap();
+            assert_eq!(pe_width(&f, &(0..4096)), Some(width));
+            assert_eq!(pe_width(&f, &(0..64)), None);
+        }
+    }
+
+    #[test]
+    fn module_views_require_a_unique_loaded_base() {
+        let maps = "1000-2000 r--s 0 00:01 1 /tmp/unit.so (deleted)\n2000-3000 r-xp 1000 00:01 1 /tmp/unit.so (deleted)\n5000-6000 r--p 0 00:01 1 /tmp/unit.so";
+        assert_eq!(modules(maps)["unit.so"], Some(0x1000));
+        assert_eq!(
+            modules(&format!("{maps}\n6000-7000 r-xp 1000 00:01 1 /tmp/unit.so"))["unit.so"],
+            None
+        );
+    }
 
     const MAPS: &str = "1000-1100 r--p 000000 08:02 11 /Some Game/My-Game.bin
 1100-4000 rw-p 000100 08:02 11 /Some Game/My-Game.bin

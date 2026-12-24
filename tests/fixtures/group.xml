@@ -4,6 +4,7 @@
 <CheatEntries>
 <CheatEntry><ID>11</ID><Description>"First"</Description><AssemblerScript>[ENABLE]
 {$lua}
+assert(memrec.Parent.Active)
 print('start first')
 local t=createTimer(nil,false)
 t.Interval=1
@@ -24,6 +25,7 @@ print('start second')
 {$asm}
 [DISABLE]
 {$lua}
+assert(memrec.Parent.Active and released)
 print('stop second')
 </AssemblerScript></CheatEntry>
 </CheatEntries></CheatEntry></CheatEntries>

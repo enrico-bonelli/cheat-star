@@ -42,6 +42,7 @@ pub(crate) enum OfflineTarget<'a> {
 #[derive(Default)]
 pub(crate) struct Offline {
     pub symbols: BTreeMap<String, u64>,
+    pub exports: BTreeMap<String, usize>,
     pub aliases: BTreeMap<String, String>,
     addresses: BTreeMap<usize, AddressOverride>,
     // Stable slots are independent of Lua's mutable list order. A stored None
@@ -249,7 +250,11 @@ impl<'a> Compiler<'a> {
     }
 
     fn defined(&self, key: &str) -> bool {
-        self.table.symbols.contains_key(key) || self.aliases.is_some_and(|m| m.contains_key(key))
+        !self
+            .offline
+            .is_some_and(|state| state.symbols.contains_key(key))
+            && (self.table.symbols.contains_key(key)
+                || self.aliases.is_some_and(|m| m.contains_key(key)))
     }
 
     fn definition<T>(

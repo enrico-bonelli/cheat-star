@@ -68,36 +68,32 @@ impl Table {
             Err(err) => {
                 if let Some(b) = err.downcast_ref::<AaBlocker>() {
                     let line = b.finding.line;
-                    match b.finding.operation.as_str() {
-                        "aobscan" | "aobscanmodule" => {
-                            return Ok(Capability::Image {
-                                operation: b.finding.operation.clone(),
-                                line: Some(line),
-                            });
-                        }
-                        "origin" | "db" | "dw" | "dd" | "dq" | "label" => {
-                            let row = e
-                                .script
-                                .as_deref()
-                                .and_then(|src| src.lines().nth(line - 1))
-                                .unwrap_or_default();
-                            let row = row.split_once(':').map_or(row, |(_, body)| body).trim();
-                            let op = row
-                                .split([' ', '\t', '('])
-                                .next()
-                                .unwrap_or("")
-                                .to_ascii_lowercase();
-                            if matches!(op.as_str(), "" | "db" | "dw" | "dd" | "dq" | "label") {
-                                return Ok(Capability::Image {
-                                    operation: "data (--simulate-writes)".into(),
-                                    line: Some(line),
-                                });
-                            }
-                        }
-                        "alloc" if b.lua_blocks > 0 => {
-                            return Ok(Capability::LocalCandidate { line });
-                        }
-                        _ => {}
+                    let source = e.script.as_deref().unwrap_or_default();
+                    if b.finding.operation == "alloc" && b.lua_blocks > 0 {
+                        return Ok(Capability::LocalCandidate { line });
+                    }
+                    if matches!(
+                        b.finding.operation.as_str(),
+                        "aobscan"
+                            | "aobscanmodule"
+                            | "origin"
+                            | "db"
+                            | "dw"
+                            | "dd"
+                            | "dq"
+                            | "label"
+                            | "registersymbol"
+                            | "unregistersymbol"
+                    ) {
+                        let data = crate::compat::Script::image_operations(source)?;
+                        return Ok(Capability::Image {
+                            operation: if data {
+                                "data (--simulate-writes)".into()
+                            } else {
+                                b.finding.operation.clone()
+                            },
+                            line: Some(line),
+                        });
                     }
                 }
                 Err(err)
@@ -120,13 +116,14 @@ impl Table {
     // Keep roots separate so a helper in one record never masks another.
     fn requirements(
         &self,
+        selected: Option<usize>,
     ) -> Result<(
         crate::lua::SyntaxReport,
         BTreeMap<Option<usize>, LocalApiReport>,
     )> {
         let mut inventory = BTreeMap::<Option<usize>, Inventory>::new();
         let mut shared = BTreeSet::new();
-        let syntax = self.inspect_lua(|entry, chunk, function| {
+        let syntax = self.inspect_selected(selected, |entry, chunk, function| {
             if entry.is_none() {
                 shared.extend(audit::initializer_assignments(&function)?);
             }
@@ -151,13 +148,13 @@ impl Table {
     }
 
     pub fn entry_calls(&self, index: usize) -> Result<Option<LocalApiReport>> {
-        Ok(self.requirements()?.1.remove(&Some(index)))
+        Ok(self.requirements(Some(index))?.1.remove(&Some(index)))
     }
 
     /// The caller can repeat this preflight with a specific private image.
     /// No initializer, user chunk, callback, timer or write is run.
     pub fn compatibility_matrix(&self, image: Option<&MemoryImage>) -> Result<Value> {
-        let (syntax, mut calls) = self.requirements()?;
+        let (syntax, mut calls) = self.requirements(None)?;
         let mixed = self.check_mixed_with_local_data()?;
         let local: BTreeMap<_, _> = mixed
             .records
@@ -169,11 +166,16 @@ impl Table {
         let mut rows = Vec::with_capacity(self.entries.len());
         let failed: BTreeSet<_> = syntax.errors.iter().map(|e| e.entry).collect();
         let xml = self.to_xml()?;
-        let reopened = Table::parse(xml.clone())?.to_xml()? == xml;
+        let rendered = self.tree_xml(&self.source)?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("roundtrip.CT");
+        Table::parse(rendered.clone())?.save_copy(&path)?;
+        let copy = Table::open(&path)?;
+        let reopened = rendered == xml && copy.tree_xml(&copy.source)? == xml;
         for (index, e) in self.entries.iter().enumerate() {
             let cap = self.capability(index);
             let mut row = json!({"id":e.id,"entry":index,"capability":cap,"xml":"passed",
-                "copy_reopen":if reopened{"passed_in_memory"}else{"failed"},"resolution":"not_tested",
+                "copy_reopen":if reopened{"passed_disk"}else{"failed"},"resolution":"not_tested",
                 "compilation":"not_applicable","activation":"not_tested","effect":"not_tested","deactivation":"not_tested","reactivation":"not_tested"});
             if let Some(owner) = owners.get(&index) {
                 row["hotkeys"] = json!({"bindings":owner.bindings,"requires_memory":owner.requires_memory,

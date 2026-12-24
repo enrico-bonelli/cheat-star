@@ -446,3 +446,26 @@ impl Table {
         Ok(saved)
     }
 }
+
+// XML character data only. Preserve literal CR across XML line normalization.
+fn partial_escape(input: &str) -> std::borrow::Cow<'_, str> {
+    let mut start = 0;
+    let mut out = String::new();
+    for (i, c) in input.bytes().enumerate() {
+        let escaped = match c {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'\r' => "&#13;",
+            _ => continue,
+        };
+        out.push_str(&input[start..i]);
+        out.push_str(escaped);
+        start = i + 1;
+    }
+    if start == 0 {
+        return input.into();
+    }
+    out.push_str(&input[start..]);
+    out.into()
+}

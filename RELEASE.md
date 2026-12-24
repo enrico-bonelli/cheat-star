@@ -1,6 +1,6 @@
 # Linux releases
 
-Cheat Star 0.7.1 is a preview for x86_64 Linux. The build targets a Debian 12 glibc 2.36 baseline. A graphical session needs Wayland or X11, OpenGL, libgcc_s and a file chooser portal. Desktop drivers come from the host. A successful command-line check alone does not establish graphical compatibility on another distribution.
+Cheat Star 0.7.2 is a preview for x86_64 Linux. The build targets a Debian 12 glibc 2.36 baseline. A graphical session needs Wayland or X11, OpenGL, libgcc_s and a file chooser portal. Desktop drivers come from the host. A successful command-line check alone does not establish graphical compatibility on another distribution.
 
 ## Using the AppImage
 
@@ -8,15 +8,15 @@ Run these commands from the directory containing both artifacts and SHA256SUMS. 
 
 ```sh
 sha256sum -c SHA256SUMS
-chmod +x Cheat_Star-0.7.1-x86_64.AppImage
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run
+chmod +x Cheat_Star-0.7.2-x86_64.AppImage
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run
 ```
 
 With a working FUSE mount you can omit `--appimage-extract-and-run`. Without FUSE the runtime extracts to a temporary directory that must allow execution. Pass a table path to open it. Use `--` before a filename beginning with a dash.
 
 ```sh
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --install-desktop
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --uninstall-desktop
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --install-desktop
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --uninstall-desktop
 ```
 
 The first command adds or updates an independent copy in `$XDG_DATA_HOME/cheat-star` and a launcher in `$XDG_DATA_HOME/applications`. The default base is `~/.local/share`. The second removes the managed files. Neither command changes file associations, preferences or tables. Run as your desktop user. The installer refuses unmanaged destinations and paths containing control characters, double quotes, backslashes, dollar signs, backticks or percent signs.
@@ -34,7 +34,7 @@ With a temporary configuration directory, copy `examples/tour.CT` twice under di
 In **Library**, select the demo, click **Compare…** and choose a saved copy. An identical copy should show five unchanged entries. Change one description in the copy and save under another name. Compare again and verify the before and after values. **Swap** reverses the two sides. The command below produces the same data in JSON without starting the desktop app.
 
 ```sh
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --compare-tables before.CT after.CT
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --compare-tables before.CT after.CT
 ```
 
 A completed comparison exits with code 0 even if the files differ. A file or output error returns 1 and invalid arguments return 2. Reports can include addresses and excerpts of scripts. Review them before sharing.
@@ -42,7 +42,7 @@ A completed comparison exits with code 0 even if the files differ. A file or out
 ## Checking a table without a desktop
 
 ```sh
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --check-table examples/tour.CT
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --check-table examples/tour.CT
 ```
 
 Use `--check-aa TABLE.CT` for Auto Assembler declarations, data offsets, symbol dependencies and cleanup. Add `--memory IMAGE.json` to validate `assert` patterns and `readmem` spans against an immutable snapshot. The checker never runs scripts. The fictional tour contains no AA scripts. Package tests use separate tables to verify scoped aliases, alignment, mixed scripts, allocation overflow and snapshot checks. A mismatch, missing span or unresolved check with an explicit image returns 1 after writing the JSON report. Unsupported lines alone allow status 0. Review `coverage` by phase and `lifecycle_warnings` for possible cleanup issues. The package checks exercise cleanup lists, duplicate symbol releases and negative relative offsets. Lifecycle warnings alone allow status 0.
@@ -51,7 +51,7 @@ The release checks exercise numeric base expressions, lookup failure modes and n
 
 The package checks include a synthetic Lua converter, a private memory stream and an authorized dependency with automatic cleanup. Inspect `record_references` in a single-table audit for literal record IDs. The runtime reports actual dependency transitions separately. The source archive includes the fictional demo and a synthetic XML test fixture.
 
-## Checking the 0.7.1 changes
+## Checking the 0.7.2 changes
 
 The [matrix](COMPATIBILITY.md) records the exact contexts and exclusions. These commands exercise additional environments separately. Each requires the source archive or checkout. Use a graphical session with both backends for the first command. All examples start their own fixtures.
 
@@ -64,12 +64,16 @@ bash packaging/windows-check.sh proton
 python3 packaging/matrix.py examples/tour.CT
 ```
 
-- The keyboard test uses native eframe windows in Italian and English. It disconnects, waits for expiry, starts a new child, acquires a fresh result and saves the recovered table. The first two commands use test file paths. The independent X11 backend needs Xvfb, xvfb-run and xauth.
+- The keyboard test uses native eframe windows in Italian and English. The isolated Xvfb test sends shortcuts and digits via XTest to the main window and waits for winit key releases. The nested compositor and portal tests feed the main window through egui. Cancellation timing uses deterministic input. It disconnects, waits for expiry, starts a new child, acquires a fresh result and saves the recovered table. The first two commands use test file paths. The independent X11 backend needs Xvfb, xvfb-run and xauth.
 - The chooser check needs Xvfb, D-Bus, the GTK portal, xfwm4, KWin Wayland, Python GObject with GTK 3 and libXtst. The application uses X11 or a nested Wayland session. Its GTK chooser runs on the private X server in both cases. The script isolates the bus, home, display and clipboard, then checks three OpenFile calls, including a cancellation, and two SaveFile calls. Run physical input and visual checks separately.
 - The PE fixture needs clang, lld-link and llvm-dlltool. Wine and Proton use temporary prefixes. For a different Proton installation set `PROTON` to its proton script and `STEAM_COMPAT_CLIENT_INSTALL_PATH` to the Steam directory. The test requires the x86_64 loader layout used by Proton Experimental 11. It launches that loader directly with its own prefix so Linux can enforce parent-only access. No game, Steam launch or external script is exercised.
-- `packaging/matrix.py` only aggregates preflight results, including the SHA-256 digest of each supplied table. Use `--binary dist/Cheat_Star-0.7.1-x86_64.AppImage --appimage` for the packaged version. Compare results on identical inputs. The build replays `tests/lua_matrix.rs` through the library, executable and packaged CLI, including negative cases. Test fixtures never grant permission to execute a third-party table.
+- `packaging/matrix.py` only aggregates preflight results, including the SHA-256 digest of each supplied table. Use `--binary dist/Cheat_Star-0.7.2-x86_64.AppImage --appimage` for the packaged version. Compare results on identical inputs. The build replays `tests/lua_matrix.rs` through the library, executable and packaged CLI, including negative cases. Test fixtures never grant permission to execute a third-party table.
 
-Run `bash packaging/check.sh` from the source directory to check the desktop and CLI builds. The default binary includes the GUI. A CLI-only build uses `cargo build --locked --no-default-features`. The package checks exercise two independent Lua tabs and compare both guides with the source archive.
+Use `bash packaging/windows-check.sh wine32` or `bash packaging/windows-check.sh proton32` for the separate 32-bit checks. Both loaders may create another process. A denied read fails that check. The default script builds both PE variants and validates both headers, then checks live x64 reads.
+
+The optional `cargo test --locked --no-default-features --test linux_child sparse_unknown_uses_real_pagemap -- --ignored --exact` test needs 5 GiB of virtual address space and permission to read the test child's pagemap.
+
+`packaging/build.sh` runs `packaging/check.sh` before packaging. The checks include a profile-free desktop build. Run `bash packaging/check.sh` from the source directory to check the desktop and CLI builds. The default binary includes the GUI. A CLI-only build uses `cargo build --locked --no-default-features`. The package checks exercise two independent Lua tabs and compare both guides with the source archive.
 
 The [scanner tests](src/scan/tests.rs) cover signed floating zero, dense refinements and fixed-point scaling. The [Linux integration suite](tests/linux_child.rs) compares watch results and page previews with a sparse memory image. It also checks read-only scans, table round trips, cancellation and process exit. The [child](tests/fixtures/scan_target.rs) updates its own named data on request. The package verifier checks that the source archive contains both Rust files and that the AppImage excludes the helper executable. Only the optional Dominions integration tests need an external game.
 
@@ -78,7 +82,7 @@ The [scanner tests](src/scan/tests.rs) cover signed floating zero, dense refinem
 The local preflight inventories direct Lua calls in each record prepared with read-only local data. Run this command from the source directory.
 
 ```sh
-./dist/Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --check-mixed tests/fixtures/local-data.xml --local-data
+./dist/Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --check-mixed tests/fixtures/local-data.xml --local-data
 ```
 
 Expect `prepared_records` to be zero and `local_prepared_records` to be one. The `local_api` inventory should show five available calls, including three local reads. Package checks also exercise a helper assigned in a different record, an unknown name, image reads and simulated writes without executing the fixture. They break a Lua block on line 9 and verify that the local preflight reports the syntax error while the default result still identifies `alloc`.
@@ -90,19 +94,19 @@ The `--check-mixed` report includes a local memory model for data and declaratio
 The command also includes an allocation review for every record first rejected at `alloc`. The source archive includes [eight allocation tests](tests/lua_allocations.rs). Package checks verify that a synthetic record with eight bytes of data has a matching release and a second blocker at `label`. The strict runtime still rejects the original declaration. See `mixed_summary.allocations` in the roadmap report for aggregate counts. From the source directory, check the synthetic fixture with the local AppImage.
 
 ```sh
-./dist/Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --check-mixed tests/fixtures/lifecycle.xml
+./dist/Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --check-mixed tests/fixtures/lifecycle.xml
 ```
 
 Expect three prepared records and zero partial records. Package checks also use a synthetic record with two different findings. Static AA analysis reports line 6 and the offline planner rejects line 5. [Fourteen regression tests](tests/lua_mixed.rs) cover duplicate IDs, phase and line attribution, invalid input and the distinction between analysis and execution. `packaging/roadmap.py` includes each table’s `mixed_check` and a combined `mixed_summary`. Counts in this summary refer to records, while `aa_blockers` counts affected hotkey bindings.
 
 ## Checking the Lua lifecycle
 
-The 0.7.1 build runs [integration tests](tests/lua_matrix.rs) before moving the packages into `dist/`. The Rust library, local CLI and AppImage replay the same [synthetic XML table](tests/fixtures/lifecycle.xml) at three virtual deadlines. Each deadline runs twice. The test compares complete JSON reports or full Lua errors, including the traceback. The CLI must exit with status 1 and write no partial JSON on failure.
+The 0.7.2 build runs [integration tests](tests/lua_matrix.rs) before moving the packages into `dist/`. The Rust library, local CLI and AppImage replay the same [synthetic XML table](tests/fixtures/lifecycle.xml) at three virtual deadlines. Each deadline runs twice. The test compares complete JSON reports or full Lua errors, including the traceback. The CLI must exit with status 1 and write no partial JSON on failure.
 
 To repeat this comparison from the source directory with a local AppImage, run the following command. Without the environment variable the test compares just the library and local CLI.
 
 ```sh
-CHEAT_STAR_TEST_APPIMAGE="$PWD/dist/Cheat_Star-0.7.1-x86_64.AppImage" \
+CHEAT_STAR_TEST_APPIMAGE="$PWD/dist/Cheat_Star-0.7.2-x86_64.AppImage" \
   cargo test --locked --offline --test lua_matrix
 ```
 
@@ -113,18 +117,18 @@ XML actions require `--allow-hotkey RECORD_ID`. A virtual key can activate a tru
 Lua 5.3 is bundled. Virtual keyboard, component and dialog calls appear separately in `--audit-lua` as `virtual_calls`. For trusted scripts, `--run-lua TABLE.CT --responses INPUT.json` replays a bounded list of answers. Package checks exercise cancellation, explicit replies, virtual timers and clipboard isolation without using a desktop. From the extracted source tree, check the demo using the AppImage path on your system.
 
 ```sh
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --check-lua examples/tour.CT
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --audit-lua examples/tour.CT
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 250
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 500
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 750
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1000 --simulate-writes
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1250
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1500
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1750
-./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1750 --simulate-writes
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --check-lua examples/tour.CT
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --audit-lua examples/tour.CT
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 250
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 500
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 750
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1000 --simulate-writes
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1250
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1500
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1750
+./Cheat_Star-0.7.2-x86_64.AppImage --appimage-extract-and-run --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1750 --simulate-writes
 ```
 
 Expect one table script and no compiler errors. The audit should report 34 direct calls and zero unresolved calls. Pass multiple files to rank unresolved names without running their Lua scripts. Without an image the initializer prints nothing. With the bundled fictional image the JSON output shows Energy 100 and Movement speed 1.5. The latter follows two pointers. Advancing the virtual clock by 250 ms adds one timer callback and an Energy sample of 100. At 500 ms the second callback starts at the second pointer and rebuilds the final offset. Movement speed should read 3FC00000 in hexadecimal and 1.5 as a number. At 750 ms the third callback reads Nova from UTF-16LE data and looks up the label Full for energy 100. At 1,000 ms with simulation enabled, the final callback reads 64 00 00 00 and changes five bits to obtain 676. The report shows one write spanning two bytes. A new run starts at 100. At 1,250 ms a temporary group is duplicated. The callback deletes the original, reads Nova from its copy and deletes the copy. The final count should be five. At 1,500 ms the byte pattern and UTF-16 scans agree on address 00001400 for Nova. Expect five callbacks at 1,500 ms without simulation. At 1,750 ms the demo scans for the Single value 1.5, the Double value 12 and a five-bit field starting at bit 6. The last output ends in 00001 for a read-only run or 01010 with simulated writes. All record and list changes stay in Lua. Use `--run-lua` only with trusted scripts. To permit an additional script dependency append `--allow-record ID` after the selected record’s decimal ID. The package checks exercise a two-record table with a synthetic memory image. They verify denial without the extra ID, then activation, context restoration and automatic cleanup with it. See the [English guide](GUIDE.md#offline-lua-53-engine) for the offline API subset and limits.

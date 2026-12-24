@@ -1,5 +1,5 @@
 //! Keep execution out of the editor. Only an explicit inspection compiles Lua.
-use crate::{Editor, MUTED, i18n::tr};
+use crate::desktop::{Editor, MUTED, i18n::tr};
 use cheat_star::lua::Capability;
 use eframe::egui::Ui;
 
@@ -32,7 +32,7 @@ impl Editor {
                         .trim_end_matches(" · "),
                     )
                 }
-                Err(error) => ui.weak(crate::i18n::engine(&error)),
+                Err(error) => ui.weak(crate::desktop::i18n::engine(&error)),
             };
             return;
         }
@@ -76,6 +76,7 @@ impl Editor {
             }
             Capability::Watch { .. } => tr("Read only").to_owned(),
             Capability::Blocked { reason } => {
+                let reason = crate::desktop::i18n::diagnostic(reason);
                 localized_format!("Blocked · {reason}", "Bloccata · {reason}")
             }
         };
@@ -108,7 +109,7 @@ impl Editor {
             }
             Ok(None) => {}
             Err(error) => {
-                ui.label(crate::i18n::engine(error));
+                ui.label(crate::desktop::i18n::engine(error));
             }
         }
     }

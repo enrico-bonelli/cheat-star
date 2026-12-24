@@ -2,10 +2,14 @@ mod cli;
 mod lua_batch;
 mod terminal;
 
-// Keep the desktop modules at the crate root while CLI-only builds omit
-// the entire UI, including its window system and graphics dependencies.
 #[cfg(feature = "gui")]
-include!("desktop.rs");
+#[path = "desktop.rs"]
+mod desktop;
+
+#[cfg(feature = "gui")]
+fn main() -> eframe::Result {
+    desktop::run()
+}
 
 #[cfg(not(feature = "gui"))]
 fn main() {

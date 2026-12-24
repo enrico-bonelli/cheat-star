@@ -18,9 +18,12 @@ fn exact(k: Kind, s: &str) -> Filter {
     Filter::exact(k, s).unwrap()
 }
 #[test]
-fn only_scans_private_writable_data() {
+fn scans_writable_mappings_except_devices() {
     let maps = "1000-2000 rw-p 0 00:00 0 [heap]\n2000-3000 r--p 0 00:00 0\n3000-4000 rw-s 0 00:00 0\n4000-5000 rw-p 0 00:00 10 /dev/example\n5000-6000 rwxp 0 00:00 0";
-    assert_eq!(regions(maps), vec![0x1000..0x2000]);
+    assert_eq!(
+        regions(maps),
+        vec![0x1000..0x2000, 0x3000..0x4000, 0x5000..0x6000]
+    );
 }
 
 #[test]
@@ -681,10 +684,21 @@ fn measure_snapshots() {
 }
 
 #[test]
-fn inspect_policy_excludes_shared_executable_and_device_maps() {
+fn inspect_policy_includes_shared_executable_but_excludes_device_maps() {
     let maps = "1000-2000 r--p 0 00:00 0\n2000-3000 rw-p 0 00:00 0\n3000-4000 rw-s 0 00:00 0\n4000-5000 rwxp 0 00:00 0\n5000-6000 r--p 0 00:00 0 /dev/example";
-    assert_eq!(mappings(maps, true), vec![0x1000..0x2000, 0x2000..0x3000]);
-    assert_eq!(regions(maps), vec![0x2000..0x3000]);
+    assert_eq!(
+        mappings(maps, true),
+        vec![
+            0x1000..0x2000,
+            0x2000..0x3000,
+            0x3000..0x4000,
+            0x4000..0x5000
+        ]
+    );
+    assert_eq!(
+        regions(maps),
+        vec![0x2000..0x3000, 0x3000..0x4000, 0x4000..0x5000]
+    );
     assert_eq!(
         access::classify(std::io::Error::from(ErrorKind::PermissionDenied).into())
             .downcast_ref::<AccessError>(),
@@ -747,4 +761,64 @@ fn dense_exact_refinement_drops_the_unmapped_tail_of_a_shared_page() {
     assert_eq!(after.lost, 1023);
     assert_eq!(after.count(), bytes / 4 + 1);
     assert_eq!(after.count() + after.lost, before.count());
+}
+
+#[test]
+fn full_capture_text_budget_charges_compared_prefix() {
+    let len = 4 * 1024 * 1024;
+    for (vartype, kind) in [(6, Kind::Utf8), (7, Kind::Utf16)] {
+        let mut data = vec![0; len];
+        let text = "0123456789ABCDEF longer text";
+        let pattern = kind.encode(text).unwrap();
+        let at = len - pattern.len();
+        data[at..].copy_from_slice(&pattern);
+        let range = 0x1000..0x1000 + len as u64;
+        let image = MemoryImage::captured(range.clone(), data, 2, 0x20000);
+        let request = Request {
+            range,
+            vartype,
+            option: 1,
+            low: text.into(),
+            ..Default::default()
+        };
+        let hits = image.query(request, None, &Progress::default()).unwrap();
+        assert_eq!(hits.rows.len(), 1);
+        assert_eq!(hits.rows[0].address, 0x1000 + at as u64);
+    }
+}
+
+#[test]
+fn interrupted_partial_and_faults_stop_at_page_boundary() {
+    struct Gaps;
+    impl Source for Gaps {
+        fn chunk(&self, out: &mut [u8], at: u64) -> std::io::Result<usize> {
+            match at {
+                0 => Ok(19),
+                19 => Err(std::io::Error::from_raw_os_error(14)),
+                4096 => Ok(out.len()),
+                _ => panic!("invalid offset {at}"),
+            }
+        }
+    }
+    let mut visits = Vec::new();
+    let lost = blocks(
+        &Gaps,
+        std::slice::from_ref(&(0..8192)),
+        &Progress::default(),
+        |at, buf, joined| {
+            visits.push((at, buf.len(), joined));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(lost, 4096 - 19);
+    assert_eq!(visits, [(0, 19, false), (4096, 4096, false)]);
+    for (errno, expected) in [
+        (3, AccessError::Closed),
+        (5, AccessError::Missing(19)),
+        (14, AccessError::Missing(19)),
+    ] {
+        let err = access::classify_at(std::io::Error::from_raw_os_error(errno).into(), 19);
+        assert_eq!(err.downcast_ref::<AccessError>(), Some(&expected));
+    }
 }

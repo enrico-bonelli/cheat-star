@@ -1,8 +1,10 @@
 # Cheat Star · Pianificazione fino alla 1.0
 
-**Base verificata** — 0.7.1, motore `3111506`, 24 dicembre 2026. **Prossima attività** — 0.8.x, ripetere `bash packaging/check.sh` dai sorgenti estratti su un secondo sistema Linux pulito.
+**Base di lavoro — 0.7.2, 24 dicembre 2026.** La [roadmap](ROADMAP.md#verifica-della-072) riporta i risultati. La parità operativa resta aperta per tutte le tappe dalla 0.2.x alla 0.7.x. Per ogni voce vanno distinti lettura XML, compilazione, preparazione ed esecuzione con effetto osservabile.
 
-La [roadmap](ROADMAP.md#verifica-della-071) riporta i risultati. La 0.7.0 ha integrato le tappe dalla 0.1.41 alla 0.7.x. La 0.7.1 completa i controlli delle tappe dalla 0.2.x alla 0.7.x nel perimetro documentato. Le sezioni operative corrispondenti restano come criteri di verifica. Mancano tempi di lavoro separati per iterazione, quindi non è disponibile una stima per estrapolazione. Il porting Linux preesistente rimane separato.
+**Ultima prova bloccata.** `bash packaging/windows-check.sh wine32` e `bash packaging/windows-check.sh proton32` avviano il PE x86 in un processo distinto. Il sistema nega l’accesso alla memoria. Il controllo sulle intestazioni compilate è passato. Restano da verificare i cicli dal vivo in un ambiente autorizzato.
+
+**Attività aperte.** Completare la separazione fra diagnostica del motore e traduzione, verificare gli input del compositor Wayland e le tabelle reali autorizzate, ampliare l’editing XML e il supporto ai formati, verificare gli offset delle catene e la risoluzione dei simboli ELF. Restano separati i controlli in un secondo ambiente Linux pulito.
 
 ## Perimetro della 1.0
 
@@ -25,7 +27,7 @@ Il traguardo proposto è una prima versione stabile MIT per Linux x86_64. Una pe
 | 0.1.41–0.1.44 completate | [Figlio e immagini](tests/linux_child.rs), [letture parziali](src/scan/source.rs) e [misure](ROADMAP.md#prestazioni-di-scansione). | I filtri nativi includono interi con segno e virgola fissa. Il percorso compatibile CE tratta gli interi senza segno. Per ±0 il confronto numerico coincide, il confronto dei byte distingue i segni. |
 | 0.2.x | [Accesso](src/scan/access.rs), [catene](src/scan/chains.rs), [Windows](tests/windows_child.rs) e [CLI](tests/terminal.rs). | Un pacchetto Cargo, GUI facoltativa e profilo `dom6` escluso dalla build minima. Catene note e verifica esplicita di radici su due immagini. Nessuna ricerca generale degli offset. |
 | 0.3.x | [Veto e cicli annidati](tests/lua_matrix.rs) e [copie su disco](examples/check.rs) per 17/17 tabelle. | Un veto ripristina le transizioni dei discendenti. Verificate le modifiche ricorsive su dati numerici privati. |
-| 0.4.x | [Campo cooperativo](src/lua/runtime/cooperative.rs) e [figlio](tests/linux_child.rs). Timer, callback, simboli, liste, letture, conversioni, hotkey, limiti e riavvio. | Il figlio applica valori nominati dopo la chiusura del ciclo. Nessun accesso di Lua ai processi. |
+| 0.4.x | [Campo cooperativo](tests/fixtures/cooperative.rs) e [figlio](tests/linux_child.rs). Timer, callback, simboli, liste, letture, conversioni, hotkey, limiti e riavvio. | Il test invia il risultato della simulazione al figlio dopo la chiusura del ciclo. Nessun accesso di Lua ai processi. |
 | 0.5.x | [Cicli di prova](tests/lua_matrix.rs) su dati locali e immagini, con e senza Lua. | Origini, etichette, pattern univoci e dati interi. Istruzioni native e AA generato restano esclusi. |
 | 0.6.x | [Matrice](COMPATIBILITY.md), 1.754 voci, 755/755 blocchi compilati, 14/83 miste preparabili. | Linux, Wine e caricatore Proton verificati su programmi di prova. Partite reali non provate. |
 | 0.7.x | [Recupero desktop](src/scanner/flow.rs) e [portale](packaging/portal-check.sh) in italiano e inglese. Sessioni CLI riconnettibili. | Prove automatizzate passate. Registrare separatamente il controllo manuale con tastiera fisica, focus e posizionamento dei dialoghi. |

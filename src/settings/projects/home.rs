@@ -1,6 +1,6 @@
 //! Launch screen. Browsing the catalog is independent of activating a project.
 use super::{Book, Change, Project};
-use crate::{ACCENT, App, INK, MUTED, Pending, SURFACE, TEXT, filename, i18n::tr};
+use crate::desktop::{ACCENT, App, INK, MUTED, Pending, SURFACE, TEXT, filename, i18n::tr};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, FontId, Layout, Rect, RichText, ScrollArea, Sense,
     Stroke, Ui, UiBuilder, vec2,
@@ -117,7 +117,7 @@ impl App {
         };
         match action {
             Action::Browse => {
-                if let Some(path) = crate::picker().pick_file() {
+                if let Some(path) = crate::desktop::picker().pick_file() {
                     self.open(path);
                 }
             }
@@ -184,7 +184,7 @@ fn quick_actions(ui: &mut Ui, compact: bool, action: &mut Option<Action>) {
 }
 
 impl Home {
-    pub(in crate::settings) fn new(book: &Book) -> Self {
+    pub(in crate::desktop::settings) fn new(book: &Book) -> Self {
         Self {
             preview: (!book.catalog.projects.is_empty()).then_some(0),
         }
@@ -214,7 +214,7 @@ impl Home {
                 tr("Group your tables by game and save your scanner settings."),
             );
             ui.add_space(6.);
-            if crate::primary(ui, tr("Create project")).clicked() {
+            if crate::desktop::primary(ui, tr("Create project")).clicked() {
                 *action = Some(Action::Manage);
             }
         } else {
@@ -271,7 +271,7 @@ impl Home {
             recent = &p.recent;
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if crate::primary(ui, tr("Open project")).clicked() {
+                    if crate::desktop::primary(ui, tr("Open project")).clicked() {
                         *action = Some(Action::Project(i));
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -412,7 +412,7 @@ fn file_row(ui: &mut Ui, rect: Rect, response: egui::Response, path: &Path) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
+    use crate::desktop::{
         EXAMPLE,
         settings::Settings,
         tests::{click, frame, label, shortcut},
@@ -425,7 +425,7 @@ mod tests {
         let settings = Settings::from_path(Some(dir.join("settings.json")));
         let mut app = App::from_settings(settings);
         let ctx = Context::default();
-        crate::style(&ctx);
+        crate::desktop::style(&ctx);
         frame(&ctx, &mut app, vec![]);
         (app, ctx)
     }

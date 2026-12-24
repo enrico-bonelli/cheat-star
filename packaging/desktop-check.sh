@@ -9,6 +9,6 @@ for CHEAT_STAR_LANG in it en; do
     export CHEAT_STAR_LANG
     for unset_var in DISPLAY WAYLAND_DISPLAY; do
         echo "Keyboard $CHEAT_STAR_LANG without $unset_var"
-        timeout 60s env -u "$unset_var" cargo test --locked --bin cheat-star scanner::flow::native_keyboard -- --exact --ignored --nocapture
+        timeout 60s env -u "$unset_var" cargo test --locked --bin cheat-star desktop::scanner::flow::native_keyboard -- --exact --ignored --nocapture
     done
 done

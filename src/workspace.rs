@@ -1,5 +1,5 @@
 //! Shared dividers keep the result and address columns aligned.
-use crate::{ACCENT, INK, SURFACE};
+use crate::desktop::{ACCENT, INK, SURFACE};
 use eframe::egui::{Color32, CursorIcon, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 
 const GAP: f32 = 9.;

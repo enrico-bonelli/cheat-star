@@ -1,14 +1,14 @@
-// Freestanding Windows x64 test child. Exposes one field to its parent over pipes.
+// Freestanding Windows x86/x64 test child. Exposes one field to its parent over pipes.
 typedef unsigned long DWORD;
 typedef unsigned long long U64;
 typedef void *HANDLE;
-__declspec(dllimport) HANDLE GetStdHandle(DWORD);
-__declspec(dllimport) int WriteFile(HANDLE, const void *, DWORD, DWORD *, void *);
-__declspec(dllimport) int ReadFile(HANDLE, void *, DWORD, DWORD *, void *);
-__declspec(dllimport) void ExitProcess(DWORD);
+__declspec(dllimport) HANDLE __stdcall GetStdHandle(DWORD);
+__declspec(dllimport) int __stdcall WriteFile(HANDLE, const void *, DWORD, DWORD *, void *);
+__declspec(dllimport) int __stdcall ReadFile(HANDLE, void *, DWORD, DWORD *, void *);
+__declspec(dllimport) void __stdcall ExitProcess(DWORD);
 
 static volatile DWORD score = 40;
-static volatile DWORD *volatile root = &score;
+static struct { volatile DWORD *volatile pointer; DWORD guard; } root = { &score, 0x12345678 };
 
 static void send(U64 word) {
     char text[17];

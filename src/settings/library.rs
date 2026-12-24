@@ -286,7 +286,7 @@ impl Dialog {
 
     fn add(&mut self, files: Vec<PathBuf>) -> Result<()> {
         if files.is_empty() {
-            self.message = Some(crate::i18n::tr("No .CT files found.").into());
+            self.message = Some(crate::desktop::i18n::tr("No .CT files found.").into());
             return Ok(());
         }
         let first = std::path::absolute(&files[0])?;
@@ -343,7 +343,7 @@ impl Dialog {
             })
             .collect();
         self.rows
-            .sort_by_cached_key(|r| crate::filename(&r.path).to_lowercase());
+            .sort_by_cached_key(|r| crate::desktop::filename(&r.path).to_lowercase());
         self.selected = current.and_then(|path| self.rows.iter().position(|r| r.path == path));
         self.completed = 0;
         self.groups.clear();
@@ -407,7 +407,7 @@ impl Dialog {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.task = None;
-                    self.message = Some(crate::i18n::tr("Analysis interrupted.").into());
+                    self.message = Some(crate::desktop::i18n::tr("Analysis interrupted.").into());
                 }
             }
         }

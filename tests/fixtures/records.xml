@@ -29,8 +29,9 @@ local matches=AOBScan('A? 71 ?? C4')
 assert(matches.Count==2 and AOBScan('DE AD BE EF')==nil)
 matches.destroy()
 assert(not pcall(function() return matches.Count end))
-assert(not pcall(g.setValue,'256'))
-assert(score.Value=='40' and small.Value=='163')
+g.Value='256'
+assert(score.Value=='256' and small.Value=='163')
+score.Value='40'
 small.Address='1004'
 assert(not pcall(g.setValue,'41') and score.Value=='40')
 small.Address='2000'

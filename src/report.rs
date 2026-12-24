@@ -1,7 +1,7 @@
 //! Static compatibility report, built on demand for the current table revision.
 mod graph;
-use crate::i18n::tr;
-use crate::{ACCENT, Editor, MUTED, watch::Watches};
+use crate::desktop::i18n::tr;
+use crate::desktop::{ACCENT, Editor, MUTED, watch::Watches};
 use cheat_star::{
     Table,
     compat::{Origin, Report, Status},
@@ -47,13 +47,13 @@ fn row_count(n: usize) -> String {
 impl Dialog {
     pub fn new(table: &Table) -> Self {
         let mut report = table.compatibility();
-        if crate::i18n::italian() {
+        if crate::desktop::i18n::italian() {
             for row in &mut report.rows {
-                row.detail = crate::i18n::diagnostic(&row.detail);
+                row.detail = crate::desktop::i18n::diagnostic(&row.detail);
             }
             for symbol in &mut report.symbols {
                 if let Some(issue) = &mut symbol.issue {
-                    *issue = crate::i18n::diagnostic(issue);
+                    *issue = crate::desktop::i18n::diagnostic(issue);
                 }
             }
         }
@@ -309,7 +309,7 @@ impl Dialog {
         ui: &mut Ui,
         table: &Table,
         watches: &mut Watches,
-        live: &crate::Live,
+        live: &crate::desktop::Live,
     ) -> Option<usize> {
         // Use existing samples only. Opening a report never starts a watch.
         let sampled = |i: usize, watches: &Watches| {
@@ -493,7 +493,7 @@ impl Dialog {
 }
 
 impl Editor {
-    pub fn draw_report(&mut self, ctx: &Context, live: &crate::Live) {
+    pub fn draw_report(&mut self, ctx: &Context, live: &crate::desktop::Live) {
         let Some(mut dialog) = self.report.take() else {
             return;
         };
@@ -538,7 +538,7 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use crate::{
+    use crate::desktop::{
         App, Editor, Table,
         tests::{click, frame, label, shortcut},
     };
@@ -559,7 +559,7 @@ unregistersymbol(player)</AssemblerScript></CheatEntry>
 <VariableType>4 Bytes</VariableType><Address>[Player]+20</Address></CheatEntry>
 </CheatEntries></CheatEntry></CheatEntries></CheatTable>"#;
         let ctx = Context::default();
-        crate::style(&ctx);
+        crate::desktop::style(&ctx);
         let mut app = App {
             doc: Some(Editor::new(Table::parse(xml.into()).unwrap(), None)),
             ..Default::default()

@@ -12,15 +12,7 @@ use std::{
 
 fn replay(mut cmd: Command) {
     let exe = std::env::var("SCORE_EXE").unwrap();
-    let path = if cmd
-        .get_program()
-        .to_string_lossy()
-        .ends_with("wine-preloader")
-    {
-        format!("Z:{}", exe.replace('/', "\\"))
-    } else {
-        exe.clone()
-    };
+    let path = format!("Z:{}", exe.replace('/', "\\"));
     let mut child = cmd
         .arg(path)
         .stdin(Stdio::piped())
@@ -39,11 +31,13 @@ fn replay(mut cmd: Command) {
     };
     let score = read();
     let root = read();
+    // Wine can insert start.exe for WoW64. Match the private per-run
+    // image path, never a process name alone or the launcher PID.
     let processes: Vec<_> = Process::list()
         .unwrap()
         .into_iter()
         .filter(|p| {
-            p.pid == child.id()
+            (p.pid == child.id() || p.name.starts_with("cs-score"))
                 && fs::read_to_string(format!("/proc/{}/maps", p.pid))
                     .is_ok_and(|maps| maps.lines().any(|line| line.ends_with(&exe)))
         })
@@ -51,6 +45,9 @@ fn replay(mut cmd: Command) {
     eprintln!("Windows fixture {processes:?}");
     assert_eq!(processes.len(), 1);
     let session = processes[0].attach().unwrap();
+    let width = if exe.ends_with("32.exe") { 4 } else { 8 };
+    assert_eq!(session.pointer_width().unwrap(), width);
+    eprintln!("Verified {}-bit pointer width", 8 * width);
     let table=Table::parse(format!("<CheatTable><CheatEntries><CheatEntry><ID>41</ID><VariableType>4 Bytes</VariableType><Address>[{root:X}]</Address></CheatEntry></CheatEntries></CheatTable>")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("score.CT");

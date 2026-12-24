@@ -1,7 +1,7 @@
-//! Native event loop with deterministic keyboard events. Only the portal's
-//! selected filenames are supplied by the test. No global keyboard injection.
+//! Native event loop. On isolated Xvfb send keys via XTest and wait for
+//! winit delivery. Other backends use deterministic egui input.
 use super::*;
-use crate::{App, i18n::Language};
+use crate::desktop::{App, i18n::Language};
 use egui::{Event, Key, Modifiers};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -13,6 +13,8 @@ struct Flow {
     child: Child,
     output: BufReader<ChildStdout>,
     step: u8,
+    awaiting: Option<Key>,
+    x11: bool,
     start: Instant,
     dir: tempfile::TempDir,
     done: Arc<std::sync::atomic::AtomicBool>,
@@ -51,6 +53,8 @@ impl Flow {
             child,
             output,
             step: 0,
+            x11: std::env::var_os("CHEAT_STAR_TEST_X11").is_some(),
+            awaiting: None,
             start: Instant::now(),
             dir,
             done,
@@ -123,6 +127,13 @@ impl Flow {
                 key(F5, none)
             }
             8 if s.busy() => return vec![],
+            8 if self.x11 => {
+                // Real key delivery can outlast an entire refinement.
+                // Cancellation is tested separately with deterministic input.
+                assert!(s.results.is_some(), "{:?}", s.error);
+                self.step = 10;
+                return vec![];
+            }
             8 => {
                 assert!(s.results.is_some(), "{:?}", s.error);
                 key(F6, none)
@@ -148,6 +159,7 @@ impl Flow {
                 assert_eq!(s.history.len(), 1);
                 key(Enter, ctrl)
             }
+            14 if doc().watches.status_text(0) == Some("…") => return vec![],
             14 => {
                 assert_eq!(doc().watches.value(0), Some("713942877"));
                 key(N, ctrl)
@@ -211,6 +223,7 @@ impl Flow {
                 assert!(s.error.is_none() && s.history.is_empty());
                 key(Enter, ctrl)
             }
+            34 if doc().watches.status_text(1) == Some("…") => return vec![],
             34 => {
                 assert_eq!(doc().table.entries.len(), 2);
                 assert_eq!(doc().watches.value(0), None);
@@ -237,7 +250,54 @@ impl Flow {
 }
 impl eframe::App for Flow {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        input.events = self.events(ctx);
+        if !self.x11 {
+            input.events = self.events(ctx);
+            return;
+        }
+        assert!(
+            self.start.elapsed() < Duration::from_secs(45),
+            "X11 delivery timeout at {} {:?}",
+            self.step,
+            self.awaiting
+        );
+        if let Some(expected) = self.awaiting {
+            if input
+                .events
+                .iter()
+                .any(|e| matches!(e,Event::Key{key,pressed:false,..} if *key==expected))
+            {
+                self.awaiting = None;
+            }
+            return;
+        }
+        if self.start.elapsed() < Duration::from_millis(300) {
+            return;
+        }
+        let events = self.events(ctx);
+        let (command, key) = match events.first() {
+            None => return,
+            Some(Event::Key { key, modifiers, .. }) => (
+                format!(
+                    "{}{}{:?}",
+                    if modifiers.command { "ctrl+" } else { "" },
+                    if modifiers.shift { "shift+" } else { "" },
+                    key
+                ),
+                *key,
+            ),
+            Some(Event::Text(text)) => (
+                text.clone(),
+                Key::from_name(&text[text.len() - 1..]).unwrap(),
+            ),
+            _ => panic!("Unexpected test input"),
+        };
+        eprintln!("X11 step {}", self.step);
+        let status = Command::new("python3")
+            .args(["packaging/x11-keys.py", &command])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        self.awaiting = Some(key);
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.app.draw(ui);
@@ -265,7 +325,7 @@ fn native_keyboard() {
         "Cheat Star · keyboard test",
         options,
         Box::new(move |cc| {
-            crate::style(&cc.egui_ctx);
+            crate::desktop::style(&cc.egui_ctx);
             Ok(Box::new(Flow::new(finished)))
         }),
     )

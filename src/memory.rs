@@ -1,6 +1,6 @@
 //! Floating, read-only memory viewer owned by a single scanner session.
-use crate::i18n::tr;
-use crate::{ACCENT, INK, MUTED, SURFACE, TEXT, kind_picker, primary};
+use crate::desktop::i18n::tr;
+use crate::desktop::{ACCENT, INK, MUTED, SURFACE, TEXT, kind_picker, primary};
 use cheat_star::{
     Address, Record,
     scan::{
@@ -24,6 +24,7 @@ pub struct Viewer {
     selected: Option<u64>,
     kind: Kind,
     start: u64,
+    pending: super::sampling::Pending<MemoryPage>,
     page: Option<MemoryPage>,
     previous: Option<MemoryPage>,
     last: Option<Instant>,
@@ -54,6 +55,7 @@ impl Viewer {
     }
 
     fn move_page(&mut self, start: u64, at: u64) {
+        self.pending.invalidate();
         self.start = start;
         self.selected = Some(at);
         self.input = format!("{at:X}");
@@ -74,7 +76,7 @@ impl Viewer {
         }
     }
 
-    fn refresh(&mut self, ctx: &Context, session: &Session) {
+    fn refresh(&mut self, ctx: &Context, session: &std::sync::Arc<Session>) {
         if self.selected.is_none() {
             return;
         }
@@ -82,7 +84,14 @@ impl Viewer {
             .last
             .is_none_or(|t| !self.paused && t.elapsed() >= INTERVAL)
         {
-            match session.memory_page(self.start) {
+            let Some(result) = self.pending.poll(ctx, || {
+                let session = session.clone();
+                let start = self.start;
+                move || session.memory_page(start)
+            }) else {
+                return;
+            };
+            match result {
                 Ok(page) => {
                     if self.page.is_none() {
                         self.error = None;
@@ -92,6 +101,7 @@ impl Viewer {
                 Err(err) => {
                     self.page = None;
                     self.previous = None;
+                    let err = crate::desktop::i18n::engine(&err);
                     self.error = Some(localized_format!(
                         "Read stopped. {err:#}",
                         "Lettura interrotta. {err:#}"
@@ -136,7 +146,7 @@ impl Viewer {
             {
                 match Address::parse(&self.input, Kind::U8, 1) {
                     Ok(addr) => self.jump(addr.location),
-                    Err(err) => self.error = Some(err.to_string()),
+                    Err(err) => self.error = Some(crate::desktop::i18n::engine(&err)),
                 }
             }
             if ui
@@ -236,7 +246,7 @@ impl Viewer {
         });
         if self.error.is_none() {
             let hint = if page.byte(at).is_none() {
-                tr("Selected byte unavailable. Only private, writable game data is readable.")
+                tr("Selected byte unavailable. Choose a readable mapping.")
             } else if !available {
                 tr(
                     "The value crosses a page or mapping boundary. Choose Go to center the page here.",
@@ -253,7 +263,7 @@ impl Viewer {
         add
     }
 
-    pub fn draw(&mut self, ctx: &Context, session: &Session) -> Option<Record> {
+    pub fn draw(&mut self, ctx: &Context, session: &std::sync::Arc<Session>) -> Option<Record> {
         if !self.open {
             return None;
         }
@@ -272,13 +282,36 @@ impl Viewer {
                 ui.spacing_mut().item_spacing = vec2(6., 5.);
                 ui.spacing_mut().button_padding = vec2(8., 4.);
                 self.toolbar(ui, session);
+                if ui.ui_contains_pointer()
+                    && let Some(at) = self.selected
+                {
+                    let scroll = ui.input(|i| {
+                        i.events
+                            .iter()
+                            .filter_map(|event| match event {
+                                egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                                _ => None,
+                            })
+                            .sum::<f32>()
+                    });
+                    if scroll != 0. {
+                        let shift = if scroll > 0. {
+                            -(ROW_BYTES as i64)
+                        } else {
+                            ROW_BYTES as i64
+                        };
+                        let start = self.start.saturating_add_signed(shift).min(LAST_PAGE);
+                        self.move_page(start, start + (at - self.start));
+                    }
+                }
                 self.refresh(ctx, session);
                 add = self.contents(ui);
                 if let Some(err) = &self.error {
-                    ui.colored_label(Color32::LIGHT_RED, crate::i18n::diagnostic(err));
+                    ui.colored_label(Color32::LIGHT_RED, err);
                 }
             });
         if !open || add.is_some() {
+            self.pending.invalidate();
             self.open = false;
             self.page = None;
             self.previous = None;
@@ -401,6 +434,7 @@ fn grid(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "dom6")]
     use cheat_star::{dom6::Game, scan::Process};
 
     #[test]
@@ -420,6 +454,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "dom6")]
     #[ignore = "Requires DOM6_PID. Browse the four resource locations for a single human player."]
     fn live_memory_viewer() {
         let pid = std::env::var("DOM6_PID").unwrap().parse::<u32>().unwrap();
@@ -437,9 +472,9 @@ mod tests {
             .into_iter()
             .find(|p| game.same_process(p))
             .unwrap();
-        let session = process.attach().unwrap();
+        let session = std::sync::Arc::new(process.attach().unwrap());
         let ctx = Context::default();
-        crate::style(&ctx);
+        crate::desktop::style(&ctx);
         let mut viewer = Viewer::default();
         for (symbol, value) in [
             "dp6_nation",
@@ -452,7 +487,7 @@ mod tests {
         {
             let at = monitor.resource_location(player, symbol).unwrap();
             viewer.browse(at, Kind::I32);
-            for _ in 0..2 {
+            for _ in 0..100 {
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -465,6 +500,10 @@ mod tests {
                 })
                 .textures_delta
                 .clear();
+                if viewer.page.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
             let page = viewer.page.as_ref().unwrap();
             assert_eq!(page.preview(at, Kind::I32), Some((value.to_string(), 4)));

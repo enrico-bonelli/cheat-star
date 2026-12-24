@@ -130,6 +130,15 @@ impl Samples {
 }
 
 fn main() -> io::Result<()> {
+    // Opt-in oversized sparse mapping. Touch a single byte, leaving the
+    // remaining anonymous pages uncommitted for the pagemap integration test.
+    let mut sparse = Vec::<u8>::new();
+    if std::env::args().nth(1).as_deref() == Some("--sparse") {
+        sparse
+            .try_reserve_exact(5u64.wrapping_mul(1024 * 1024 * 1024) as usize)
+            .map_err(io::Error::other)?;
+        sparse.push(7);
+    }
     let mut s = Box::new(Samples {
         i8: -101,
         u8: 229,
@@ -196,5 +205,6 @@ fn main() -> io::Result<()> {
         writeln!(out, "{reply}")?;
         out.flush()?;
     }
+    drop(black_box(sparse));
     Ok(())
 }

@@ -21,10 +21,21 @@ fn write_json(value: &impl serde::Serialize) {
 }
 
 fn deadline() -> std::sync::mpsc::Sender<()> {
+    let seconds = match std::env::var_os("CHEAT_STAR_LUA_TIMEOUT") {
+        None => 5,
+        Some(v) => v
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| (1..=3600).contains(n))
+            .unwrap_or_else(|| {
+                eprintln!("CHEAT_STAR_LUA_TIMEOUT must be 1..3600 seconds");
+                std::process::exit(2)
+            }),
+    };
     let (done, wait) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
         if matches!(
-            wait.recv_timeout(std::time::Duration::from_secs(5)),
+            wait.recv_timeout(std::time::Duration::from_secs(seconds)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ) {
             eprintln!("Lua wall time limit exceeded");
@@ -43,36 +54,9 @@ pub fn dispatch() -> Action {
         ""
     };
     let usage = format!(
-        "Usage: cheat-star {desktop}--session (--pid PID | --image IMAGE.json) | --cooperative TABLE.CT ID[@ENTRY] (score|reserve) VALUE MS | --capabilities TABLE.CT [--memory IMAGE.json] | --check-table TABLE.CT | --check-aa TABLE.CT [--memory IMAGE.json] | --check-mixed TABLE.CT [--local-data] | --check-hotkeys TABLE.CT | --check-lua TABLE.CT | --audit-lua TABLE.CT... | --run-lua TABLE.CT [ID[@ENTRY]] [--memory IMAGE.json [--simulate-writes]] [--allow-record ID[@ENTRY]]... [--local-data ID[@ENTRY]]... [--allow-hotkey ID[@ENTRY]]... [--advance-ms N] [--responses INPUT.json] | --compare-tables BEFORE.CT AFTER.CT | --version | --help"
+        "Usage: cheat-star {desktop}--session (--pid PID | --image IMAGE.json) | --capabilities TABLE.CT [--memory IMAGE.json] | --check-table TABLE.CT | --check-aa TABLE.CT [--memory IMAGE.json] | --check-mixed TABLE.CT [--local-data] | --check-hotkeys TABLE.CT | --check-lua TABLE.CT | --audit-lua TABLE.CT... | --run-lua TABLE.CT [ID[@ENTRY]] [--memory IMAGE.json [--simulate-writes]] [--allow-record ID[@ENTRY]]... [--local-data ID[@ENTRY]]... [--allow-hotkey ID[@ENTRY]]... [--advance-ms N] [--responses INPUT.json] | --compare-tables BEFORE.CT AFTER.CT | --version | --help\nCHEAT_STAR_LUA_TIMEOUT sets the watchdog in seconds (1..3600, default 5)"
     );
     let path = match first.as_deref().and_then(|arg| arg.to_str()) {
-        Some("--cooperative") if args.len() == 5 => {
-            let path = PathBuf::from(args.next().unwrap());
-            let mut next = || {
-                args.next()
-                    .unwrap()
-                    .into_string()
-                    .map_err(|_| anyhow::anyhow!("Expected UTF-8 argument"))
-            };
-            let mut execute = || -> anyhow::Result<_> {
-                let t = Table::open(&path)?;
-                let _guard = deadline();
-                t.cooperative_tick(
-                    next()?.parse()?,
-                    next()?.parse()?,
-                    next()?.parse()?,
-                    next()?.parse()?,
-                )
-            };
-            match (execute)() {
-                Ok(tick) => write_json(&tick),
-                Err(e) => {
-                    eprintln!("{}: {e:#}", path.display());
-                    std::process::exit(1);
-                }
-            }
-            return Action::Done;
-        }
         Some("--session") if args.len() == 2 => {
             let mode = args.next().unwrap();
             if let Err(e) =

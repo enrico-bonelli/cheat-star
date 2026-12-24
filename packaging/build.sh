@@ -8,6 +8,7 @@ case "$*" in
     *) echo "Usage: $0 [--fetch]" >&2; exit 2 ;;
 esac
 export CARGO_TARGET_DIR="$PWD/target"
+bash packaging/check.sh
 tools=$PWD/target/appimage-tools
 mkdir -p "$tools" dist
 work=$(mktemp -d "$PWD/target/package.XXXXXXXX")
@@ -69,7 +70,7 @@ ARCH=x86_64 VERSION="$version" "$tools/appimagetool-x86_64.AppImage" \
 # Only project sources, synthetic test data, packaging inputs, documentation and the fictional demo.
 {
     printf '%s\0' Cargo.toml Cargo.lock README.md GUIDE.md GUIDA.md ROADMAP.md pianificazione.md COMPATIBILITY.md RELEASE.md LICENSE .gitignore examples/tour.CT examples/tour.json src/lua/api.lua src/lua/lifecycle.lua src/lua/custom.lua src/lua/streams.lua src/lua/virtual.lua src/lua/timers.lua src/lua/hotkeys.lua src/lua/addresses.lua src/lua/types.lua src/lua/list.lua src/lua/dropdowns.lua src/lua/search.lua \
-        packaging/{AppRun,desktop-integration,build.sh,verify.sh,check.sh,desktop-check.sh,x11-check.sh,portal-check.sh,chooser.py,windows-check.sh,matrix.py,inputs.txt,notices.py,roadmap.py,cheat-star.{desktop,svg,png}}
+        packaging/{AppRun,desktop-integration,build.sh,verify.sh,check.sh,desktop-check.sh,x11-check.sh,x11-keys.py,portal-check.sh,chooser.py,windows-check.sh,matrix.py,inputs.txt,notices.py,roadmap.py,cheat-star.{desktop,svg,png}}
     printf '%s\0' tests/fixtures/lifecycle.xml tests/fixtures/local-data.xml tests/fixtures/bytes.xml tests/fixtures/bytes.json tests/fixtures/group.xml tests/fixtures/{score.c,cooperative.xml,layout.xml,records.xml}
     find src tests examples -type f -name '*.rs' -print0
 } | sort -z | tar --no-recursion --null -T - --owner=0 --group=0 --mtime=@0 \

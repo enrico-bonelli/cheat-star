@@ -1,8 +1,8 @@
 # Cheat Star · Roadmap
 
-**Versione di riferimento — 0.7.1, 24 dicembre 2026.** Cheat Star è una preview MIT per Linux x86_64. Questa pagina riassume il percorso verso la 1.0 e conserva le misure di ogni versione. La [pianificazione operativa](pianificazione.md) contiene le attività, le dipendenze, le prove di accettazione e le decisioni aperte.
+**Versione di riferimento — 0.7.2, 24 dicembre 2026.** Cheat Star è una preview MIT per Linux x86_64. Questa pagina riassume il percorso verso la 1.0 e conserva le misure di ogni versione. La [pianificazione operativa](pianificazione.md) contiene le attività, le dipendenze, le prove di accettazione e le decisioni aperte.
 
-**Prossimo traguardo — 0.8.x.** Ripetere i controlli in un secondo ambiente Linux pulito e provare aggiornamento e recupero della versione precedente. La [verifica della 0.7.1](#verifica-della-071) copre i criteri delle fasi dalla 0.2.x alla 0.7.x. La [matrice](COMPATIBILITY.md) distingue prove automatiche, limiti e verifiche ancora da fare.
+**Obiettivo aperto — parità con Cheat Engine.** La [verifica della 0.7.2](#verifica-della-072) documenta la stabilizzazione. La [matrice](COMPATIBILITY.md) distingue prove automatiche e limiti. Il lavoro sulla distribuzione 0.8.x resta indipendente dalle funzioni mancanti.
 
 ## Stato del progetto
 
@@ -22,12 +22,12 @@ La 1.0 punta a un flusso completo sulle tabelle dichiarate compatibili. Il [peri
 | 0.1.40 · completata | Letture ripetibili senza gioco | Anteprime numeriche e catena di puntatori confrontate tra immagine e figlio. Test di annullamento, intervalli mancanti e uscita. |
 | 0.1.41 · completata | Parità dei filtri numerici | Stessi indirizzi e valori attesi sui dati comuni. Differenze di tipo esplicite e prime misure del costo per scansione. |
 | 0.1.42–0.1.44 · completata | Lettura condivisa, ricerche e prestazioni | Un contratto per immagini e sessioni. AOB, testo, intervalli e arrotondamenti verificati sul figlio. Costi e annullamento misurati. |
-| 0.2.x · completata | Linux e separazione del motore | Politiche di lettura distinte, moduli e puntatori verificabili, errori comprensibili. Motore testabile senza GUI né profili di gioco. |
-| 0.3.x · completata | Ciclo delle voci .CT | Modifica, salvataggio, riapertura, attivazione e disattivazione su tabelle di prova, con gestione degli errori. |
-| 0.4.x · completata | Lua 5.3 e dati di sessione | Le funzioni dichiarate passano prove di esecuzione, limiti e rilascio delle risorse. Effetti verificati con un bersaglio cooperativo. |
-| 0.5.x · completata | Auto Assembler e voci miste | Sottoinsieme dichiarato verificato da attivazione a disattivazione su immagini. Rifiuto preventivo delle operazioni non supportate. |
-| 0.6.x · completata | Compatibilità sul campo | Matrice per famiglia di tabelle, piattaforma e capacità. Ogni esito rimanda a una prova o a un limite documentato. |
-| 0.7.x · completata | Flussi desktop e CLI | Percorsi del motore utilizzabili da interfaccia e terminale, con recupero dagli errori e prove Wayland e X11. |
+| 0.2.x · parziale | Linux e separazione del motore | Politiche di lettura distinte, moduli e puntatori verificabili, errori comprensibili. Motore testabile senza GUI né profili di gioco. |
+| 0.3.x · parziale | Ciclo delle voci .CT | Modifica, salvataggio, riapertura, attivazione e disattivazione su tabelle di prova, con gestione degli errori. |
+| 0.4.x · parziale | Lua 5.3 e dati di sessione | Le funzioni dichiarate passano prove di esecuzione, limiti e rilascio delle risorse. Effetti verificati con un bersaglio cooperativo. |
+| 0.5.x · parziale | Auto Assembler e voci miste | Sottoinsieme dichiarato verificato da attivazione a disattivazione su immagini. Rifiuto preventivo delle operazioni non supportate. |
+| 0.6.x · parziale | Compatibilità sul campo | Matrice per famiglia di tabelle, piattaforma e capacità. Ogni esito rimanda a una prova o a un limite documentato. |
+| 0.7.x · parziale | Flussi desktop e CLI | Percorsi del motore utilizzabili da interfaccia e terminale, con recupero dagli errori e prove Wayland e X11. |
 | 0.8.x · prossima | Preparazione della distribuzione | Build pulita, prove automatiche senza gioco, prestazioni confrontabili, pacchetti e documentazione verificati. |
 | 0.9.x | Beta e candidata al rilascio | Prove di aggiornamento e rimozione, segnalazioni classificate, difetti bloccanti risolti e candidata riprovata. |
 | 1.0 | Prima versione stabile | Matrice verificata, nessun blocco aperto, pacchetti verificati e limiti pubblicati. |
@@ -238,10 +238,20 @@ Motore `3111506`, 24 dicembre 2026. La [matrice](COMPATIBILITY.md) riporta i cas
 - Desktop in italiano e inglese, 4/4 casi su Wayland e XWayland, 2/2 su Xvfb e 4/4 col portale GTK. Verificati perdita e sostituzione del processo, seconda ricerca e salvataggio del documento recuperato. Controllo manuale e giochi reali esclusi.
 - Con i comandi e il carico della 0.7.0, l’affinamento denso di 64 MiB ha richiesto 28.323 µs [28.045–29.446] e il processo di misura ha raggiunto 84.276 KiB di RSS. Sul figlio, in µs, avvio e collegamento 2569 [2063–2857], mappe 35 [21–38], ricerca 134 [65–155], affinamento 43 [23–49]. Le misure sono locali.
 
+## Verifica della 0.7.2
+
+La revisione del 24 dicembre riapre le tappe 0.2.x–0.7.x rispetto alla parità operativa con Cheat Engine. I risultati storici riguardano il perimetro di ciascuna prova.
+
+- Le [regressioni](tests/stabilization.rs) coprono frazioni, interi con segno in esadecimale, UTF-8 e UTF-16, converter personalizzati, gruppi con veto, simboli su immagine, audit e conservazione di `ShowAsHex`.
+- Il controllo della copia passa dal serializzatore XML, dal disco e dalla riapertura. Sullo stesso campione di 17 tabelle, 24 voci prima classificate come dipendenti da un’immagine risultano bloccate. L’audit conta 5.797 chiamate, di cui 59 irrisolte. Compilati 755 blocchi, preparate 14 voci miste su 83. Nessuno script del campione è stato eseguito.
+- Il figlio Linux verifica `+X`, protezioni e una scansione `Unknown` con 5 GiB virtuali usando `pagemap`. Wine e Proton x64 verificano ricerca, puntatore e uscita. Su x86 le intestazioni compilate sono verificate, mentre il processo ha negato l’accesso.
+- Desktop, CLI e profilo opzionale hanno build distinte. I test X11 usano la consegna di eventi sul display privato. Per le differenze fra ambienti vedere la [matrice](COMPATIBILITY.md).
+- Il protocollo cooperativo è confinato ai test. L’interfaccia pubblica non espone i campi del figlio. La simulazione di Lua resta separata dal processo.
+
 ## Aggiornamento a ogni versione
 
 1. Eseguire i comandi seguenti dalla radice dei sorgenti. Usare lo stesso insieme di file per il confronto e tenere i rapporti locali in `target/`.
-2. Confrontare `corpus_sha256` tra i rapporti. Se cambia, misurare separatamente il nuovo campione. Per la 0.7.1 l’impronta è `62dda5e6091581f1fdbdcd4d74e478a3597dae1183897d5bf1a697488cbad98e`.
+2. Confrontare `corpus_sha256` tra i rapporti. Se cambia, misurare separatamente il nuovo campione. Per la 0.7.2 l’impronta è `62dda5e6091581f1fdbdcd4d74e478a3597dae1183897d5bf1a697488cbad98e`.
 3. Aggiornare le misure e indicare i test esclusi. Spiegare le regressioni e aggiungere un esempio sintetico per ogni correzione significativa.
 4. Aggiornare il prossimo traguardo e lo [stato delle attività](pianificazione.md#avanzamento). Seguire la [verifica dei pacchetti](RELEASE.md). Controllare il rapporto anche con il binario distribuito.
 
@@ -252,13 +262,13 @@ cargo run --locked --offline -- --check-mixed tests/fixtures/local-data.xml --lo
 python3 packaging/roadmap.py examples/tour.CT
 # Per il campione locale impostare CT_DIR sulla directory delle tabelle.
 cargo run --locked --offline --example local_memory -- "$CT_DIR"/*.ct
-python3 packaging/roadmap.py "$CT_DIR"/*.ct > target/roadmap-0.7.1.json
-python3 packaging/roadmap.py --binary dist/Cheat_Star-0.7.1-x86_64.AppImage \
-  --appimage "$CT_DIR"/*.ct > target/roadmap-appimage-0.7.1.json
-cmp target/roadmap-0.7.1.json target/roadmap-appimage-0.7.1.json
-python3 packaging/matrix.py "$CT_DIR"/*.ct > target/matrix-0.7.1.json
-python3 packaging/matrix.py --binary dist/Cheat_Star-0.7.1-x86_64.AppImage --appimage "$CT_DIR"/*.ct > target/matrix-appimage-0.7.1.json
-cmp target/matrix-0.7.1.json target/matrix-appimage-0.7.1.json
+python3 packaging/roadmap.py "$CT_DIR"/*.ct > target/roadmap-0.7.2.json
+python3 packaging/roadmap.py --binary dist/Cheat_Star-0.7.2-x86_64.AppImage \
+  --appimage "$CT_DIR"/*.ct > target/roadmap-appimage-0.7.2.json
+cmp target/roadmap-0.7.2.json target/roadmap-appimage-0.7.2.json
+python3 packaging/matrix.py "$CT_DIR"/*.ct > target/matrix-0.7.2.json
+python3 packaging/matrix.py --binary dist/Cheat_Star-0.7.2-x86_64.AppImage --appimage "$CT_DIR"/*.ct > target/matrix-appimage-0.7.2.json
+cmp target/matrix-0.7.2.json target/matrix-appimage-0.7.2.json
 ```
 
 Il rapporto usa solo `--audit-lua`, `--check-aa`, `--check-mixed` e `--check-hotkeys`. Contiene nomi di file e diagnostica. Prima di condividerlo controllare che questi dati siano pubblicabili. Per una guida alle prove offline consultare la [guida italiana](GUIDA.md#motore-lua-53-offline).

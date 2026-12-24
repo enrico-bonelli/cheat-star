@@ -28,12 +28,12 @@ for backend in x11 wayland; do
             python3 packaging/chooser.py &
             driver=$!
             if [[ $backend == wayland ]]; then
-                printf "#!/bin/bash\nunset DISPLAY\ncargo test --locked --bin cheat-star scanner::flow::native_keyboard -- --exact --ignored --nocapture && touch \"\$XDG_RUNTIME_DIR/passed\"\n" >"$XDG_RUNTIME_DIR/test"
+                printf "#!/bin/bash\nunset DISPLAY\ncargo test --locked --bin cheat-star desktop::scanner::flow::native_keyboard -- --exact --ignored --nocapture && touch \"\$XDG_RUNTIME_DIR/passed\"\n" >"$XDG_RUNTIME_DIR/test"
                 chmod +x "$XDG_RUNTIME_DIR/test"
                 env -u DISPLAY kwin_wayland --virtual --width 1366 --height 900 --no-lockscreen --no-kactivities --no-global-shortcuts --exit-with-session "$XDG_RUNTIME_DIR/test"
                 test -f "$XDG_RUNTIME_DIR/passed"
             else
-                cargo test --locked --bin cheat-star scanner::flow::native_keyboard -- --exact --ignored --nocapture
+                cargo test --locked --bin cheat-star desktop::scanner::flow::native_keyboard -- --exact --ignored --nocapture
             fi
             wait "$driver"
             test "$(grep -c member=OpenFile "$XDG_RUNTIME_DIR/calls")" = 3

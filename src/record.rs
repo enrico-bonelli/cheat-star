@@ -1,11 +1,11 @@
 //! Direct address entries shared by the table editor and the scanner.
+use crate::partial_escape;
 use crate::{
     Entry, Field, Table, child,
     scan::{DisplayMode, Kind},
     text,
 };
 use anyhow::{Context, Result, ensure};
-use quick_xml::escape::partial_escape;
 use roxmltree::Node;
 use std::fmt::Write;
 

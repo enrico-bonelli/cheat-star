@@ -1,6 +1,6 @@
 //! Selection, table commands and bounded, document-local undo.
-use crate::Editor;
-use crate::i18n::tr;
+use crate::desktop::Editor;
+use crate::desktop::i18n::tr;
 use cheat_star::{Arrange, Entry, Outline, Table};
 use eframe::egui::{self, Context, Key, Modifiers, Ui};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -313,7 +313,7 @@ impl Editor {
             {
                 self.dialog = self.table.entries[i]
                     .settings()
-                    .map(|settings| crate::value_editor::Dialog::new(i, settings));
+                    .map(|settings| crate::desktop::value_editor::Dialog::new(i, settings));
             }
             return Ok(());
         }

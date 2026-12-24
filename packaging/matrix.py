@@ -23,7 +23,7 @@ for path in args.tables:
     counts = Counter()
     for i, row in enumerate(report["entries"]):
         assert i == row["entry"]
-        assert row["copy_reopen"] == "passed_in_memory"
+        assert row["copy_reopen"] == "passed_disk"
         assert row["activation"] in ("not_tested", "not_applicable")
         counts["entries"] += 1
         families[row["family"]] += 1

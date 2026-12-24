@@ -256,7 +256,7 @@ fn group_roundtrip_and_veto_release_the_first_child() {
         let r = run(&t).unwrap();
         assert_eq!(
             r.output,
-            ["start first", "start second", "stop second", "stop first"]
+            ["start first", "start second", "stop first", "stop second"]
         );
         assert_eq!(
             r.dependencies
@@ -266,8 +266,8 @@ fn group_roundtrip_and_veto_release_the_first_child() {
             [
                 (1, true, false),
                 (2, true, false),
-                (2, false, false),
-                (1, false, false)
+                (1, false, false),
+                (2, false, false)
             ]
         );
     }
@@ -411,21 +411,26 @@ fn explicit_field_transport_has_no_results_on_failed_cleanup() {
     for _ in 0..2 {
         for field in ["score", "reserve"] {
             for (id, ms, ok) in [("8", "2", true), ("9", "2", false), ("8", "0", false)] {
-                let result = t
-                    .cooperative_tick(
-                        id.parse().unwrap(),
-                        field.parse().unwrap(),
-                        40,
-                        ms.parse().unwrap(),
-                    )
-                    .map(|r| serde_json::to_value(r).unwrap())
-                    .map_err(|e| format!("{e:#}"));
+                let result = cooperative::cooperative_tick(
+                    &t,
+                    id.parse().unwrap(),
+                    field.parse().unwrap(),
+                    40,
+                    ms.parse().unwrap(),
+                )
+                .map(|r| serde_json::to_value(r).unwrap())
+                .map_err(|e| format!("{e:#}"));
                 assert_eq!(result.is_ok(), ok);
                 if let Ok(ref tick) = result {
                     assert_eq!(tick["after"], 42);
                     assert_eq!(tick["run"]["timers"]["callbacks"], 2);
                 }
-                compare_frontends(path, "--cooperative", &[id, field, "40", ms], &result);
+                let rejected = Command::new(env!("CARGO_BIN_EXE_cheat-star"))
+                    .args(["--cooperative", path, id, field, "40", ms])
+                    .output()
+                    .unwrap();
+                assert_eq!(rejected.status.code(), Some(2));
+                assert!(!String::from_utf8_lossy(&rejected.stderr).contains("--cooperative"));
             }
         }
     }
@@ -437,7 +442,7 @@ fn record_and_data_families_repeat_with_and_without_permission() {
     let input = "tests/fixtures/bytes.json";
     let m = MemoryImage::open(input.as_ref()).unwrap();
     for (path, id, count) in [
-        ("tests/fixtures/records.xml", "14", 4),
+        ("tests/fixtures/records.xml", "14", 6),
         ("tests/fixtures/layout.xml", "50", 4),
         ("tests/fixtures/layout.xml", "51", 3),
     ] {
@@ -673,7 +678,7 @@ fn matrix_distinguishes_preparation_resolution_and_actual_execution() {
         let matrix = t.compatibility_matrix(Some(&image)).unwrap();
         assert_eq!(matrix["executed"], false);
         for row in matrix["entries"].as_array().unwrap() {
-            assert_eq!(row["copy_reopen"], "passed_in_memory");
+            assert_eq!(row["copy_reopen"], "passed_disk");
             assert_ne!(row["activation"], "passed");
         }
         let rows = &matrix["entries"];
@@ -734,3 +739,6 @@ end
         assert!(error.contains("verified nested cleanup"), "{error}");
     }
 }
+
+#[path = "fixtures/cooperative.rs"]
+mod cooperative;

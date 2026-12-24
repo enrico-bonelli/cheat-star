@@ -1,9 +1,10 @@
+mod controls;
 #[cfg(test)]
 mod flow;
 mod keyboard;
 mod range;
 use super::{ACCENT, INK, MUTED, watch};
-use crate::i18n::tr;
+use crate::desktop::i18n::tr;
 use anyhow::{Context, Result};
 use cheat_star::Record;
 use cheat_star::scan::{Filter, Kind, Process, Progress, ScanOptions, Session, Snapshot};
@@ -172,7 +173,7 @@ impl Preset {
 #[derive(Default)]
 pub(super) struct Scanner {
     pub hidden: bool,
-    pub viewer: crate::memory::Viewer,
+    pub viewer: crate::desktop::memory::Viewer,
     picker_open: bool,
     focus_process: bool,
     range: Option<range::RangeSearch>,
@@ -252,7 +253,7 @@ impl Scanner {
     fn refresh(&mut self) {
         match Process::list() {
             Ok(items) => self.games = items,
-            Err(e) => self.error = Some(crate::i18n::engine(&e)),
+            Err(e) => self.error = Some(crate::desktop::i18n::engine(&e)),
         }
     }
 
@@ -431,7 +432,7 @@ impl Scanner {
                     self.error = Some(format!(
                         "{} · {}",
                         tr("Session expired. Select a process again."),
-                        crate::i18n::engine(&e)
+                        crate::desktop::i18n::engine(&e)
                     ));
                     return;
                 }
@@ -470,7 +471,7 @@ impl Scanner {
                 self.copied = None;
                 self.selection = Selection::default();
             }
-            Ok(Err(err)) => self.error = Some(crate::i18n::engine(&err)),
+            Ok(Err(err)) => self.error = Some(crate::desktop::i18n::engine(&err)),
             Err(_) => self.error = Some(tr("Scan worker stopped unexpectedly").into()),
         }
     }
@@ -517,7 +518,7 @@ impl Scanner {
                                 );
                                 if !self.picker_open {
                                     self.refresh();
-                                    crate::focus_text(&input, &self.search);
+                                    crate::desktop::focus_text(&input, &self.search);
                                 }
                                 if ui.button(tr("Refresh")).clicked() {
                                     self.refresh();
@@ -576,7 +577,7 @@ impl Scanner {
                             self.transfer = Some(Transfer::Connect);
                             self.error = None;
                         }
-                        Err(err) => self.error = Some(crate::i18n::engine(&err)),
+                        Err(err) => self.error = Some(crate::desktop::i18n::engine(&err)),
                     }
                 }
                 if self.session.is_some()
@@ -597,7 +598,7 @@ impl Scanner {
         });
     }
 
-    pub fn draw(&mut self, panes: &mut crate::workspace::Row, live: &super::Live) {
+    pub fn draw(&mut self, panes: &mut crate::desktop::workspace::Row, live: &super::Live) {
         let ui = &mut panes.list;
         self.process_picker(ui);
         ui.separator();
@@ -623,300 +624,9 @@ impl Scanner {
                     self.range = Some(Default::default());
                 }
                 if let Some(err) = &self.error {
-                    ui.colored_label(Color32::LIGHT_RED, crate::i18n::diagnostic(err));
+                    ui.colored_label(Color32::LIGHT_RED, err);
                 }
             });
-    }
-
-    fn snapshot_limit(&mut self, ui: &mut Ui) {
-        if self.unknown
-            && self.estimate.is_none()
-            && let Some(game) = &self.selected
-        {
-            self.estimate = game.coverage_mib().ok();
-        }
-        ui.label(tr("Limit"));
-        ui.add(
-            egui::DragValue::new(self.limit_mib.get_or_insert(512))
-                .range(1..=4096)
-                .suffix(" MiB")
-                .speed(32.),
-        )
-        .on_hover_text(tr(
-            "MiB of address space per snapshot. Undo and the current search may coexist.",
-        ));
-        if !self.unknown {
-            ui.small(tr("of matching pages"));
-        } else if let Some(size) = self.estimate {
-            if size > 4096 {
-                ui.colored_label(
-                    Color32::LIGHT_RED,
-                    localized_format!(
-                        "{size} MiB exceeds the limit. Use an exact value.",
-                        "{size} MiB oltre il limite. Usa un valore esatto."
-                    ),
-                );
-            } else if size > self.limit_mib.unwrap_or(512) as u64 {
-                let suggested = size.next_multiple_of(256) as usize;
-                if ui
-                    .button(localized_format!(
-                        "Use {suggested} MiB",
-                        "Usa {suggested} MiB"
-                    ))
-                    .on_hover_text(localized_format!(
-                        "{size} MiB mapped at selection",
-                        "{size} MiB mappati alla selezione"
-                    ))
-                    .clicked()
-                {
-                    self.limit_mib = Some(suggested);
-                    self.error = None;
-                }
-            } else {
-                ui.small(localized_format!(
-                    "~{size} MiB mapped",
-                    "~{size} MiB mappati"
-                ));
-            }
-        }
-    }
-
-    pub fn focus_value(&mut self) {
-        if self.job.is_none() {
-            self.hidden = false;
-            self.unknown = false;
-            if self.mode != Mode::Between {
-                self.mode = Mode::Exact;
-            }
-            self.focus_value = true;
-        }
-    }
-
-    fn can_refine(&self) -> bool {
-        !self.unknown
-            && self.results.as_ref().is_some_and(|s| {
-                s.snapshot.count() > 0
-                    && s.snapshot.kind() == self.kind
-                    && s.snapshot.unaligned() == (self.unaligned && self.can_unalign())
-            })
-    }
-
-    fn controls(&mut self, ui: &mut Ui) {
-        if let Some(job) = &self.job {
-            ui.label(job.terms.label());
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::ProgressBar::new(job.progress.fraction())
-                        .show_percentage()
-                        .desired_width(ui.available_width() - 88.),
-                );
-                if ui.button(tr("Cancel")).clicked() {
-                    job.progress.cancel();
-                }
-            });
-            return;
-        }
-        if !self.can_refine() && self.mode != Mode::Between {
-            self.mode = Mode::Exact;
-        }
-        let previous = self.kind;
-        ui.horizontal(|ui| {
-            let width = ui.available_width() - 108.;
-            crate::kind_picker(ui, "type", &mut self.kind, width);
-            if previous != self.kind {
-                self.unknown = false;
-                if !self.can_unalign() {
-                    self.unaligned = false;
-                }
-                self.estimate = None;
-                self.mode = Mode::Exact;
-                self.error = None;
-            }
-            ui.add_enabled_ui(!self.unknown, |ui| {
-                egui::ComboBox::from_id_salt("filter")
-                    .width(99.)
-                    .selected_text(self.mode.title())
-                    .show_ui(ui, |ui| {
-                        for mode in [
-                            Mode::Exact,
-                            Mode::Between,
-                            Mode::Changed,
-                            Mode::Unchanged,
-                            Mode::Increased,
-                            Mode::Decreased,
-                        ] {
-                            if (!self.can_refine() && !matches!(mode, Mode::Exact | Mode::Between))
-                                || self.kind.text()
-                                    && matches!(
-                                        mode,
-                                        Mode::Between | Mode::Increased | Mode::Decreased
-                                    )
-                            {
-                                continue;
-                            }
-                            ui.selectable_value(&mut self.mode, mode, mode.title());
-                        }
-                    })
-                    .response
-                    .on_hover_text(tr(
-                        "Choose Exact or Between for a first scan, or narrow existing matches",
-                    ));
-            });
-        });
-        let focus = std::mem::take(&mut self.focus_value);
-        let compare = !matches!(self.mode, Mode::Exact | Mode::Between);
-        let submit = if compare || self.unknown {
-            let hint = if self.unknown {
-                tr("Capture a baseline, then change the value in game.")
-            } else {
-                tr("Compare with the last scan. No value needed.")
-            };
-            ui.add(egui::Label::new(RichText::new(hint).small().color(MUTED)).truncate())
-                .on_hover_text(hint);
-            false
-        } else if self.mode == Mode::Between {
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 42.) * 0.5;
-                let lo = ui.add(
-                    TextEdit::singleline(&mut self.value)
-                        .hint_text(tr("Minimum"))
-                        .desired_width(width),
-                );
-                if focus {
-                    crate::focus_text(&lo, &self.value);
-                }
-                ui.label(tr("to"));
-                let hi = ui.add(
-                    TextEdit::singleline(&mut self.high)
-                        .hint_text(tr("Maximum"))
-                        .desired_width(width),
-                );
-                (lo.lost_focus() || hi.lost_focus())
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-            })
-            .inner
-        } else {
-            let input = ui
-                .add(
-                    TextEdit::singleline(&mut self.value)
-                        .hint_text(match self.kind.fixed_decimals() {
-                            Some(3) => tr("Exact value · e.g. 1.125"),
-                            Some(_) => tr("Exact value · e.g. 1.00025"),
-                            None if self.kind.text() => tr("Search text"),
-                            None => tr("Exact value"),
-                        })
-                        .desired_width(f32::INFINITY),
-                )
-                .on_hover_text(tr("Focus value · Ctrl+L"));
-            if focus {
-                crate::focus_text(&input, &self.value);
-            }
-            input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
-        };
-        ui.horizontal_wrapped(|ui| {
-            if !self.kind.text() {
-                if ui
-                    .checkbox(&mut self.unknown, tr("Unknown initial value"))
-                    .changed()
-                {
-                    self.estimate = None;
-                    self.error = None;
-                    self.mode = Mode::Exact;
-                }
-                if self.can_unalign()
-                    && ui
-                        .checkbox(&mut self.unaligned, tr("Unaligned"))
-                        .on_hover_text(tr(
-                            "Check every byte. This may find more results and take longer.",
-                        ))
-                        .changed()
-                {
-                    if !self.can_refine() && self.mode != Mode::Between {
-                        self.mode = Mode::Exact;
-                    }
-                    self.error = None;
-                }
-            } else {
-                ui.small(tr("Case sensitive"));
-            }
-        });
-        let can_refine = self.can_refine();
-        ui.horizontal_wrapped(|ui| {
-            let enabled = self.selected.is_some();
-            let action = |title: &'static str, primary: bool| {
-                if primary {
-                    Button::new(RichText::new(tr(title)).color(INK).strong()).fill(ACCENT)
-                } else {
-                    Button::new(tr(title))
-                }
-            };
-            let first = ui
-                .add_enabled(enabled && !compare, action("First scan", !can_refine))
-                .on_hover_text(tr(
-                    "Start over with an exact value, inclusive interval or unknown value",
-                ))
-                .on_disabled_hover_text(if compare {
-                    tr("Choose Exact, Between or Unknown to start over.")
-                } else {
-                    tr("Select a game first")
-                })
-                .clicked();
-            let next = ui
-                .add_enabled(can_refine, action("Next scan", can_refine))
-                .on_hover_text(tr("Filter the previous results"))
-                .clicked();
-            if enabled
-                && (first || next || (submit && !focus))
-                && let Err(e) = self.start(first || !can_refine)
-            {
-                self.error = Some(crate::i18n::engine(&e));
-            }
-            if ui
-                .add_enabled(
-                    !self.history.is_empty() && self.job.is_none(),
-                    Button::new(tr("Undo")),
-                )
-                .clicked()
-            {
-                self.restore(0);
-            }
-        });
-        if self.unknown || self.mode == Mode::Between {
-            ui.horizontal_wrapped(|ui| self.snapshot_limit(ui));
-        }
-        if let Some(set) = &self.results {
-            ui.separator();
-            ui.colored_label(
-                MUTED,
-                format!(
-                    "{}{}   ·   {}",
-                    tr(set.snapshot.kind().name()),
-                    if set.snapshot.unaligned() {
-                        tr(" · unaligned")
-                    } else {
-                        ""
-                    },
-                    set.label()
-                ),
-            );
-            if set.snapshot.skipped_bytes > 0 {
-                ui.small(localized_format!(
-                    "{} bytes skipped",
-                    "{} byte ignorati",
-                    set.snapshot.skipped_bytes
-                ));
-            }
-            if set.snapshot.lost > 0 {
-                ui.small(localized_format!(
-                    "{} inaccessible",
-                    "{} inaccessibili",
-                    set.snapshot.lost
-                ));
-            }
-        }
-        if self.job.is_some() {
-            ui.ctx().request_repaint();
-        }
     }
 
     fn results(&mut self, ui: &mut Ui, live: &super::Live) {
@@ -960,14 +670,14 @@ impl Scanner {
             ui.label(tr("No matches. Undo or run a new first scan."));
             return;
         }
-        let labels = self
+        let profile = self
             .selected
             .as_ref()
             .filter(|_| matches!(set.snapshot.kind(), Kind::I32 | Kind::U32))
-            .and_then(|process| live.labels_for(process));
+            .filter(|process| live.connected(process));
         let record_for = |i: usize| {
-            let name = labels
-                .and_then(|(monitor, nation)| monitor.resource_at(nation, hits[i].address))
+            let name = profile
+                .and_then(|_| live.label(hits[i].address))
                 .unwrap_or_default()
                 .to_owned();
             set.snapshot.record(i, name)
@@ -1019,7 +729,7 @@ impl Scanner {
                 tr("Select up to 256 results at a time."),
             );
         }
-        let columns = if labels.is_some() { 4 } else { 3 };
+        let columns = if profile.is_some() { 4 } else { 3 };
         ui.horizontal(|ui| {
             ui.add_space(28.);
             ui.columns(columns, |cols| {
@@ -1096,8 +806,7 @@ impl Scanner {
                                         self.transfer = record_for(index).map(|r| Transfer::Single(index, r));
                                     }
                                 }
-                                if let Some((monitor, nation)) = labels
-                                    && let Some(resource) = monitor.resource_at(nation, hit.address)
+                                if let Some(resource)=profile.and_then(|_|live.label(hit.address))
                                 {
                                     cols[3].colored_label(ACCENT, resource);
                                 }
@@ -1110,484 +819,4 @@ impl Scanner {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{
-        io::{BufRead, BufReader, Write},
-        process::{Command, Stdio},
-        sync::atomic::AtomicI32,
-    };
-
-    #[test]
-    fn project_preset_restores_controls_without_private_session_data() {
-        let mut scanner = Scanner::default();
-        scanner.load_preset(
-            Preset {
-                kind: Kind::I32,
-                between: true,
-                unaligned: true,
-                limit_mib: 124,
-            },
-            "private-process",
-        );
-        scanner.value = "private-low".into();
-        scanner.high = "private-high".into();
-        let preset = scanner.preset();
-        assert!(!serde_json::to_string(&preset).unwrap().contains("private"));
-        scanner.load_preset(preset, "game");
-        scanner.select(None);
-        assert!(scanner.preset() == preset);
-        assert_eq!(scanner.search, "game");
-        assert!(scanner.value.is_empty() && scanner.high.is_empty());
-        assert!(scanner.selected.is_none() && scanner.session.is_none());
-        scanner.load_preset(
-            Preset {
-                kind: Kind::Utf8,
-                limit_mib: 9999,
-                ..preset
-            },
-            "",
-        );
-        assert!(scanner.mode == Mode::Exact && !scanner.unaligned);
-        assert_eq!(scanner.limit_mib, Some(4096));
-    }
-
-    fn render(scanner: &mut Scanner, ctx: &egui::Context) {
-        ctx.run_ui(Default::default(), |ui| {
-            scanner.poll(ui);
-            let mut panes = crate::workspace::Workspace::default().panes(ui, true);
-            scanner.draw(panes.scan.as_mut().unwrap(), &super::super::Live::default())
-        })
-        .textures_delta
-        .clear();
-    }
-
-    fn finish(scanner: &mut Scanner, ctx: &egui::Context) {
-        let start = Instant::now();
-        while scanner.job.is_some() {
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "Worker did not finish"
-            );
-            render(scanner, ctx);
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    #[test]
-    fn shift_range_preserves_other_checks_and_rejects_oversized_batches() {
-        let mut selection = Selection::default();
-        selection.toggle(2, true, false);
-        selection.toggle(9, true, false);
-        selection.toggle(5, true, true);
-        assert_eq!(selection.rows, BTreeSet::from([2, 5, 6, 7, 8, 9]));
-        selection.toggle(8, false, true);
-        assert_eq!(selection.rows, BTreeSet::from([2, 9]));
-        selection.toggle(20, true, false);
-        selection.toggle(20 + watch::LIMIT - 3, true, true);
-        assert_eq!(selection.rows.len(), watch::LIMIT);
-        selection.toggle(200_000, true, true);
-        assert!(selection.overflow && !selection.rows.contains(&200_000));
-        selection.toggle(10, true, false);
-        assert!(selection.overflow && !selection.rows.contains(&10));
-        selection.toggle(9, false, false);
-        assert!(!selection.overflow && !selection.rows.contains(&9));
-    }
-
-    #[test]
-    fn keyboard_chooses_one_process_then_selects_the_value_without_scanning() {
-        use crate::tests::{click, frame, shortcut};
-        use egui::{Event, Key, Modifiers};
-        let ctx = egui::Context::default();
-        crate::style(&ctx);
-        let mut app = crate::App::default();
-        frame(&ctx, &mut app, vec![]);
-        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
-        click(&ctx, &mut app, "Select a game");
-        frame(&ctx, &mut app, vec![]);
-        let pid = child.id();
-        app.scanner.games.retain(|p| p.pid == pid);
-        assert!(!app.scanner.games.is_empty());
-        app.scanner.games.push(app.scanner.games[0].clone());
-        frame(&ctx, &mut app, vec![Event::Text(pid.to_string())]);
-        shortcut(&ctx, &mut app, Key::Enter, Modifiers::NONE);
-        assert!(app.scanner.selected.is_none());
-        app.scanner.games.pop();
-        shortcut(&ctx, &mut app, Key::Enter, Modifiers::NONE);
-        assert_eq!(app.scanner.selected.as_ref().unwrap().pid, pid);
-        frame(&ctx, &mut app, vec![Event::Text("1234".into())]);
-        assert_eq!(app.scanner.value, "1234");
-        app.scanner.hidden = true;
-        app.scanner.unknown = true;
-        shortcut(&ctx, &mut app, Key::L, Modifiers::COMMAND);
-        frame(&ctx, &mut app, vec![Event::Text("567".into())]);
-        assert_eq!(app.scanner.value, "567");
-        assert!(!app.scanner.hidden && !app.scanner.unknown);
-        assert!(app.scanner.job.is_none() && app.scanner.session.is_none());
-        assert!(child.wait().unwrap().success());
-    }
-
-    #[test]
-    fn interval_controls_and_history_restore_the_completed_scan() {
-        use crate::tests::{click, frame, label};
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "scanner::tests::worker_cancel_and_failed_scan_keep_results",
-                "--nocapture",
-            ])
-            .env("CHEAT_STAR_WORKER_FIXTURE", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let address = lines
-            .by_ref()
-            .map(Result::unwrap)
-            .find_map(|s| s.strip_prefix("ready ").and_then(|v| v.parse::<u64>().ok()))
-            .unwrap();
-        let ctx = egui::Context::default();
-        crate::style(&ctx);
-        let mut app = crate::App::default();
-        app.scanner.select(
-            Process::list()
-                .unwrap()
-                .into_iter()
-                .find(|p| p.pid == child.id()),
-        );
-        frame(&ctx, &mut app, vec![]);
-        click(&ctx, &mut app, "Exact");
-        frame(&ctx, &mut app, vec![]);
-        click(&ctx, &mut app, "Between");
-        let out = frame(&ctx, &mut app, vec![]);
-        assert!(label(&out, "Minimum").is_some() && label(&out, "Maximum").is_some());
-        click(&ctx, &mut app, "Unaligned");
-        app.scanner.value = "552310084".into();
-        app.scanner.high = "552310086".into();
-        click(&ctx, &mut app, "First scan");
-        finish(&mut app.scanner, &ctx);
-        let first = app.scanner.results.as_ref().unwrap().snapshot.clone();
-        assert!(first.unaligned() && first.hits().iter().any(|h| h.address == address));
-        click(&ctx, &mut app, "All");
-        assert_eq!(app.scanner.selection.rows.len(), first.count());
-        let full = crate::EXAMPLE.replace("<ID>10", "<ID>4294967295");
-        app.doc = Some(crate::Editor::new(
-            cheat_star::Table::parse(full.clone()).unwrap(),
-            None,
-        ));
-        click(&ctx, &mut app, &format!("Add selected ({})", first.count()));
-        assert!(app.error.is_some());
-        assert_eq!(app.scanner.selection.rows.len(), first.count());
-        assert_eq!(app.doc.take().unwrap().table.to_xml().unwrap(), full);
-        app.error = None;
-        click(&ctx, &mut app, "Clear");
-        assert!(app.scanner.selection.rows.is_empty());
-        click(&ctx, &mut app, "Unaligned");
-        assert!(!app.scanner.can_refine());
-        click(&ctx, &mut app, "Unaligned");
-        assert!(app.scanner.can_refine());
-        app.scanner.value = "552310085".into();
-        app.scanner.high = "552310085".into();
-        click(&ctx, &mut app, "Next scan");
-        finish(&mut app.scanner, &ctx);
-        assert_eq!(app.scanner.history.len(), 1);
-        let second = app.scanner.results.as_ref().unwrap().snapshot.clone();
-        assert!(second.hits().iter().any(|h| h.address == address));
-        app.scanner.high = "1".into();
-        assert!(app.scanner.start(false).is_err());
-        assert_eq!(app.scanner.history.len(), 1);
-        assert!(Arc::ptr_eq(
-            &second,
-            &app.scanner.results.as_ref().unwrap().snapshot
-        ));
-        app.scanner.mode = Mode::Exact;
-        app.scanner.unaligned = false;
-        app.scanner.start(true).unwrap();
-        finish(&mut app.scanner, &ctx);
-        assert_eq!(app.scanner.history.len(), 2);
-        frame(&ctx, &mut app, vec![]);
-        click(&ctx, &mut app, "History (2)");
-        frame(&ctx, &mut app, vec![]);
-        let item = format!(
-            "{} · {} matches · unaligned\n{}",
-            first.kind().name(),
-            first.count(),
-            app.scanner.history[1].label()
-        );
-        click(&ctx, &mut app, &item);
-        assert!(app.scanner.history.is_empty());
-        assert!(app.scanner.unaligned && app.scanner.mode == Mode::Between);
-        assert_eq!(app.scanner.value, "552310084");
-        assert_eq!(app.scanner.high, "552310086");
-        assert!(Arc::ptr_eq(
-            &first,
-            &app.scanner.results.as_ref().unwrap().snapshot
-        ));
-        app.scanner.mode = Mode::Unchanged;
-        for _ in 0..13 {
-            app.scanner.start(false).unwrap();
-            finish(&mut app.scanner, &ctx);
-        }
-        assert_eq!(app.scanner.history.len(), 12);
-        frame(&ctx, &mut app, vec![]);
-        click(&ctx, &mut app, "Undo");
-        assert_eq!(app.scanner.history.len(), 11);
-        click(&ctx, &mut app, "History (11)");
-        frame(&ctx, &mut app, vec![]);
-        click(&ctx, &mut app, "Clear history");
-        assert!(app.scanner.history.is_empty() && app.scanner.results.is_some());
-        app.scanner.select(None);
-        writeln!(child.stdin.take().unwrap(), "done").unwrap();
-        assert!(child.wait().unwrap().success());
-    }
-
-    #[test]
-    fn worker_cancel_and_failed_scan_keep_results() {
-        if std::env::var_os("CHEAT_STAR_WORKER_FIXTURE").is_some() {
-            let buffer = std::array::from_fn::<_, 64, _>(|i| {
-                AtomicI32::new(if i == 16 { 552_310_085 } else { i as i32 })
-            });
-            let score = &buffer[16];
-            let slot = std::sync::atomic::AtomicUsize::new(score.as_ptr() as usize);
-            println!("\nready {}", score.as_ptr() as usize);
-            println!("{:X}", slot.as_ptr() as usize);
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line).unwrap();
-            std::hint::black_box((&buffer, &slot));
-            return;
-        }
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "scanner::tests::worker_cancel_and_failed_scan_keep_results",
-                "--nocapture",
-            ])
-            .env("CHEAT_STAR_WORKER_FIXTURE", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let address = lines
-            .by_ref()
-            .map(Result::unwrap)
-            .find_map(|s| s.strip_prefix("ready ").and_then(|v| v.parse::<u64>().ok()))
-            .unwrap();
-        let slot = lines.next().unwrap().unwrap();
-        let ctx = egui::Context::default();
-        crate::style(&ctx);
-        let mut app = crate::App::default();
-        crate::tests::frame(&ctx, &mut app, vec![]);
-        crate::tests::click(&ctx, &mut app, "Select a game");
-        crate::tests::frame(&ctx, &mut app, vec![]);
-        crate::tests::frame(
-            &ctx,
-            &mut app,
-            vec![egui::Event::Text(child.id().to_string())],
-        );
-        let game = app
-            .scanner
-            .games
-            .iter()
-            .find(|p| p.pid == child.id())
-            .unwrap();
-        let label = format!("{}  ·  {}", game.name, game.pid);
-        crate::tests::click(&ctx, &mut app, &label);
-        assert_eq!(app.scanner.selected.as_ref().unwrap().pid, child.id());
-        let mut scanner = app.scanner;
-        scanner.value = "552310085".into();
-        scanner.start(true).unwrap();
-        finish(&mut scanner, &ctx);
-        let hit = scanner.results.as_ref().unwrap().snapshot.clone();
-        assert!(hit.hits().iter().any(|h| h.address == address));
-        scanner.mode = Mode::Unchanged;
-        scanner.start(false).unwrap();
-        scanner.job.as_ref().unwrap().progress.cancel();
-        finish(&mut scanner, &ctx);
-        assert!(Arc::ptr_eq(
-            &hit,
-            &scanner.results.as_ref().unwrap().snapshot
-        ));
-        scanner.value = "bad".into();
-        assert!(scanner.start(true).is_err());
-        assert!(Arc::ptr_eq(
-            &hit,
-            &scanner.results.as_ref().unwrap().snapshot
-        ));
-        scanner.start(false).unwrap();
-        finish(&mut scanner, &ctx);
-        assert!(Arc::ptr_eq(
-            &hit,
-            &scanner.history.front().unwrap().snapshot
-        ));
-        scanner.unknown = true;
-        render(&mut scanner, &ctx);
-        assert!(scanner.estimate.is_some());
-        scanner.start(true).unwrap();
-        finish(&mut scanner, &ctx);
-        assert!(!scanner.unknown && scanner.mode == Mode::Changed);
-        scanner.mode = Mode::Exact;
-        scanner.value = "552310085".into();
-        scanner.start(false).unwrap();
-        finish(&mut scanner, &ctx);
-        assert!(
-            scanner
-                .results
-                .as_ref()
-                .unwrap()
-                .snapshot
-                .hits()
-                .iter()
-                .any(|h| h.address == address)
-        );
-        let row = scanner
-            .results
-            .as_ref()
-            .unwrap()
-            .snapshot
-            .hits()
-            .iter()
-            .position(|h| h.address == address)
-            .unwrap();
-        scanner.selection.rows.insert(row);
-
-        let mut app = crate::App {
-            scanner,
-            ..Default::default()
-        };
-        crate::style(&ctx);
-        crate::tests::frame(&ctx, &mut app, vec![]);
-        crate::tests::click(&ctx, &mut app, "Add selected (1)");
-        crate::tests::frame(&ctx, &mut app, vec![]);
-        let doc = app.doc.as_ref().unwrap();
-        assert_eq!(
-            doc.table.entries[0].direct_address().unwrap().location,
-            address
-        );
-        assert_eq!(doc.watches.value(0), Some("552310085"));
-        assert!(!doc.table.to_xml().unwrap().contains("<Value>"));
-        let hex = format!("{address:X}");
-        crate::tests::click(&ctx, &mut app, &hex);
-        crate::tests::click(&ctx, &mut app, &hex);
-        assert!(!app.scanner.hidden);
-        let doc = app.doc.as_ref().unwrap();
-        assert_eq!(doc.table.entries.len(), 2);
-        assert_eq!(
-            doc.table.entries[1].direct_address().unwrap().location,
-            address
-        );
-        check_memory_viewer(&ctx, &mut app, address);
-        let doc = app.doc.as_mut().unwrap();
-        doc.selected = Some(0);
-        doc.organization.extra.insert(1);
-        doc.execute_command(crate::organize::Command::Arrange(
-            cheat_star::Arrange::Group,
-        ))
-        .unwrap();
-        assert!(!doc.watches.contains(0));
-        assert_eq!(doc.watches.value(1), Some("552310085"));
-        doc.execute_command(crate::organize::Command::Undo).unwrap();
-        assert_eq!(doc.watches.value(0), Some("552310085"));
-        assert!(!doc.watches.contains(3));
-        check_bound_symbol(&ctx, &mut app, slot, address);
-        app.scanner.select(None);
-        let out = crate::tests::frame(&ctx, &mut app, vec![]);
-        assert!(crate::tests::label(&out, "Memory viewer").is_none());
-        assert!(app.doc.as_ref().unwrap().watches.value(0).is_none());
-        let scanner = app.scanner;
-
-        assert!(scanner.history.is_empty() && scanner.results.is_none());
-        writeln!(child.stdin.take().unwrap(), "done").unwrap();
-        assert!(child.wait().unwrap().success());
-    }
-
-    fn check_memory_viewer(ctx: &egui::Context, app: &mut crate::App, address: u64) {
-        use crate::tests::{click, click_with, frame, label};
-        click_with(
-            ctx,
-            app,
-            &format!("{address:X}"),
-            egui::PointerButton::Secondary,
-        );
-        frame(ctx, app, vec![]);
-        click(ctx, app, "Browse memory");
-        frame(ctx, app, vec![]);
-        let out = frame(ctx, app, vec![]);
-        for text in [
-            "Memory viewer",
-            "ASCII",
-            "Next page",
-            "Auto · 1 s",
-            "Add to table",
-        ] {
-            assert!(label(&out, text).is_some(), "missing {text}");
-        }
-        click(ctx, app, "95");
-        let out = frame(ctx, app, vec![]);
-        assert!(label(&out, &format!("{:016X}", address + 1)).is_some());
-        click(ctx, app, "E");
-        let out = frame(ctx, app, vec![]);
-        assert!(label(&out, &format!("{address:016X}")).is_some());
-        click(ctx, app, "Next page");
-        let out = frame(ctx, app, vec![]);
-        let next = address + cheat_star::scan::memory::VIEW_BYTES as u64;
-        assert!(label(&out, &format!("{next:016X}")).is_some());
-        click(ctx, app, "Previous page");
-        click(ctx, app, "Add to table");
-        let doc = app.doc.as_ref().unwrap();
-        assert_eq!(doc.table.entries.len(), 3);
-        assert_eq!(
-            doc.table.entries[2].direct_address().unwrap().location,
-            address
-        );
-        assert!(!doc.table.to_xml().unwrap().contains("552310085"));
-    }
-
-    fn check_bound_symbol(ctx: &egui::Context, app: &mut crate::App, slot: String, address: u64) {
-        use crate::tests::{click, frame};
-        let source = "<CheatTable><CheatEntries><CheatEntry><VariableType>4 Bytes</VariableType><Address>[scoreSlot]</Address></CheatEntry></CheatEntries></CheatTable>";
-        let table = cheat_star::Table::parse(source.into()).unwrap();
-        app.doc = Some(crate::Editor::new(table, None));
-        app.scanner.hidden = true;
-        frame(ctx, app, vec![]);
-        click(ctx, app, "Watch value");
-        frame(ctx, app, vec![]);
-        assert_eq!(
-            app.doc.as_ref().unwrap().watches.status_text(0),
-            Some("Unavailable")
-        );
-        click(ctx, app, "Compatibility");
-        frame(ctx, app, vec![]);
-        click(ctx, app, "Symbols (1)");
-        frame(ctx, app, vec![]);
-        click(ctx, app, "scoreslot");
-        frame(ctx, app, vec![]);
-        click(ctx, app, "Hex base address");
-        frame(ctx, app, vec![egui::Event::Text(slot.clone())]);
-        click(ctx, app, "Bind");
-        frame(ctx, app, vec![]);
-        let doc = app.doc.as_ref().unwrap();
-        let result = doc.watches.reading(0).unwrap();
-        assert_eq!(result.location, address);
-        assert_eq!(result.value, "552310085");
-        assert_eq!(doc.table.to_xml().unwrap(), source);
-        click(ctx, app, "Unbind");
-        frame(ctx, app, vec![]);
-        click(ctx, app, "Close");
-        frame(ctx, app, vec![]);
-        assert_eq!(
-            app.doc.as_ref().unwrap().watches.status_text(0),
-            Some("Unavailable")
-        );
-        click(ctx, app, "Hex base address");
-        frame(ctx, app, vec![egui::Event::Text(slot)]);
-        click(ctx, app, "Bind");
-        frame(ctx, app, vec![]);
-        click(ctx, app, "Browse memory");
-        frame(ctx, app, vec![]);
-        let out = frame(ctx, app, vec![]);
-        assert!(crate::tests::label(&out, "Memory viewer").is_some());
-        assert!(crate::tests::label(&out, &format!("{address:016X}")).is_some());
-    }
-}
+mod tests;

@@ -1,4 +1,4 @@
-//! A bounded read-only view over private, non-executable data.
+//! A bounded read-only view over readable mappings.
 use super::{Kind, MemoryImage, Session};
 use anyhow::{Context, Result};
 use std::{fs::File, ops::Range, os::unix::fs::FileExt};
@@ -17,8 +17,7 @@ pub struct MemoryPage {
 impl Session {
     pub fn memory_page(&self, start: u64) -> Result<MemoryPage> {
         self.process.check()?;
-        let maps = std::fs::read(format!("/proc/{}/maps", self.process.pid))?;
-        let ranges = super::mappings(&String::from_utf8_lossy(&maps), true);
+        let ranges = super::mappings(&self.process.maps()?, true);
         let page = MemoryPage::read(&self.memory, &ranges, start)?;
         self.process.check()?;
         Ok(page)
@@ -48,7 +47,16 @@ impl MemoryPage {
     fn read(memory: &File, ranges: &[Range<u64>], start: u64) -> Result<Self> {
         let first = ranges.partition_point(|r| r.end <= start);
         Self::from_ranges(start, ranges[first..].iter(), |at, buf| {
-            memory.read_at(buf, at).ok()
+            let mut used = 0;
+            while used < buf.len() {
+                match memory.read_at(&mut buf[used..], at + used as u64) {
+                    Ok(0) => break,
+                    Ok(n) => used += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            Some(used)
         })
     }
 
@@ -135,7 +143,10 @@ mod tests {
         let page = MemoryPage::read(&file, &ranges, 0x1000).unwrap();
         assert_eq!(page.byte(0xfff), None);
         assert_eq!(page.byte(0x1000), Some(0xAA));
-        assert!((0x1004..0x1018).all(|a| page.byte(a).is_none()));
+        assert!(page.byte(0x1004).is_none());
+        assert_eq!(page.byte(0x1008), Some(0xAA));
+        assert_eq!(page.byte(0x100c), Some(0xAA));
+        assert!((0x1010..0x1018).all(|a| page.byte(a).is_none()));
         assert!(page.preview(0x101f, Kind::U16).is_none());
         assert_eq!(page.byte(0x1025), Some(0xAA));
         assert_eq!(page.byte(0x1026), None);

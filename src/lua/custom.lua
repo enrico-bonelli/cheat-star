@@ -99,12 +99,12 @@ local function read(index,row)
   local result=decode(t,{byte(data,1,#data)},at)
   return tostring(result),result
 end
-local function write(index,row,value)
+local function write(index,row,value,recursive)
   local t=lookup(row)
-  if not t then return false end
+  if not t then return nil end
+  if recursive and not pcall(number,value,t.float) then return false end
   local at=host.current(index,false)
   local data=encode(t,value,at)
-  host.patch(at,char(unpack(data,1,t.size)))
-  return true
+  return char(unpack(data,1,t.size)),at
 end
 return read,write

@@ -77,7 +77,7 @@ fn node(
         if hover {
             Color32::from_rgb(44, 63, 80)
         } else {
-            crate::SURFACE
+            crate::desktop::SURFACE
         },
     );
     painter.rect_stroke(
@@ -90,7 +90,10 @@ fn node(
         StrokeKind::Inside,
     );
     let painter = ui.painter_at(rect.shrink(5.));
-    for (dy, text, size, ink) in [(-8., title, 13., crate::TEXT), (9., subtitle, 11., color)] {
+    for (dy, text, size, ink) in [
+        (-8., title, 13., crate::desktop::TEXT),
+        (9., subtitle, 11., color),
+    ] {
         let mut job = egui::text::LayoutJob::simple_singleline(
             text.replace(['\n', '\r'], " "),
             FontId::proportional(size),
@@ -326,7 +329,7 @@ impl super::Dialog {
             );
         });
         let (canvas, _) = ui.allocate_exact_size(vec2(ui.available_width(), 205.), Sense::hover());
-        ui.painter().rect_filled(canvas, 8., crate::INK);
+        ui.painter().rect_filled(canvas, 8., crate::desktop::INK);
         let center = Rect::from_center_size(canvas.center(), vec2(155., 55.));
         let ambiguous = links.ambiguous(key);
         let subtitle = if ambiguous {
@@ -410,7 +413,7 @@ impl super::Dialog {
 
 #[cfg(test)]
 mod tests {
-    use crate::{
+    use crate::desktop::{
         App, Editor, Table,
         tests::{click, frame, label, shortcut},
     };
@@ -427,7 +430,7 @@ mod tests {
 </CheatEntries><LuaScript>registerSymbol("hero", 1)
 list.getMemoryRecordByID(12)</LuaScript></CheatTable>"#;
         let ctx = Context::default();
-        crate::style(&ctx);
+        crate::desktop::style(&ctx);
         let mut app = App {
             doc: Some(Editor::new(Table::parse(xml.into()).unwrap(), None)),
             ..Default::default()

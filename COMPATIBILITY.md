@@ -1,4 +1,4 @@
-# Cheat Star 0.7.1 · Matrice di compatibilità
+# Cheat Star 0.7.2 · Matrice di compatibilità
 
 Linux x86_64, 24 dicembre 2026, motore `3111506`. Ogni riga riguarda solo il contesto indicato. **S** significa superato, **B** bloccato dal limite indicato, **N** non provato, **—** non applicabile. Una prova negativa passa quando il motore rifiuta l’operazione attesa. Il rifiuto resta un limite per chi usa la tabella.
 
@@ -19,7 +19,7 @@ Linux x86_64, 24 dicembre 2026, motore `3111506`. Ogni riga riguarda solo il con
 | Layout 50, AA e Lua su immagine | S | S | S | S | S | S | S | S | [Layout](tests/fixtures/layout.xml). Modulo con nome, etichetta, due parole e un intero. Lettura di 42 e ripristino di 40. |
 | Layout 51, solo AA su immagine | S | S | S | — | S | S | S | S | Una riga `dq`, quattro byte e un intero. Confronto di tutti i byte iniziali e finali su due cicli. |
 | Layout, varianti errate | S | — | B | — | B | — | — | — | Etichette duplicate, prive di posizione o di origine, dimensioni errate e istruzioni escluse si fermano prima dell’inizializzatore. |
-| Cooperative 8, Linux e campo nominato | S | — | S | S | S | S | S | S | [Tabella](tests/fixtures/cooperative.xml) e [protocollo](tests/linux_child.rs). Due callback, due cicli per campo, due processi. A 0 ms e con la voce 9 in errore nessun valore è consegnato al figlio. |
+| Cooperative 8, Linux e campo nominato | S | — | S | S | S | S | S | S | [Tabella](tests/fixtures/cooperative.xml) e [protocollo](tests/linux_child.rs). Lua su quattro byte simulati. Il test applica il valore col protocollo del figlio. Due callback, due cicli per campo, due processi. A 0 ms e con la voce 9 in errore nessun valore è consegnato al figlio. |
 | Hotkey 41, tasto A, copia simulata | S | — | S | S | S | S | S | S | [Due invii indipendenti](tests/lua_matrix.rs) con esito 42. Rifiuto senza consenso alla simulazione. |
 | Score 41, Wine 11.23 x64 | S | S | S | — | — | S | — | — | [Figlio Windows](tests/windows_child.rs), ricerca e puntatore, due cicli 40 → 42 → 40 e uscita. |
 | Score 41, Proton Experimental 11.0-20261221 x64 | S | S | S | — | — | S | — | — | Stesso PE e stessi controlli nel prefisso temporaneo Proton tramite il suo caricatore x64. |
@@ -27,6 +27,8 @@ Linux x86_64, 24 dicembre 2026, motore `3111506`. Ogni riga riguarda solo il con
 | Giochi sotto Wine o Proton | N | N | N | N | N | N | N | N | Nessuna partita provata. Una voce “Proton” nel campione indica soltanto il nome della variante. |
 
 Il runtime opera su XML in chiaro. Formati binari o cifrati, patch su processi, freeze live, debugger, iniezione, istruzioni native e assembler restituito da Lua sono esclusi. La risoluzione di catene note è disponibile. [Due immagini](src/scan/chains.rs) permettono anche di verificare radici fornite e puntatori esatti. La ricerca generale di offset resta esclusa.
+
+Il test delle intestazioni PE32 e PE32+ usa entrambi i binari compilati. Nei test live `wine32` e `proton32` Linux ha negato la lettura del processo x86 dopo il passaggio attraverso il launcher. Il valore del puntatore a 32 bit in esecuzione resta da verificare. I risultati x64 restano separati.
 
 I test Windows usano esclusivamente [score.c](tests/fixtures/score.c) e [prefissi temporanei](packaging/windows-check.sh). Il percorso di lancio standard di Proton ha trasferito il figlio ad un altro processo e Linux ha negato la lettura. Il test ripetibile avvia il caricatore incluso in Proton come figlio diretto e verifica il PID e il percorso del PE. Nessuna modifica alle autorizzazioni del sistema. Il lancio tramite Steam e i giochi restano fuori dai risultati.
 
@@ -47,13 +49,13 @@ Le colonne confrontano i filtri di `first` e `next` con `query` sulla stessa seq
 - Gli interi con segno e le scale fisse richiedono il percorso nativo. Il percorso per intervallo usa interi senza segno. Non interpretare automaticamente uno come l’altro.
 - Il percorso nativo confronta i valori numerici esatti e i limiti inclusivi nel tipo di origine. Il percorso per intervallo segue le [regole di arrotondamento](src/scan/offline/floating.rs). Da −0 a +0 i byte cambiano e il valore numerico rimane uguale. `Changed` rileva la differenza solo nel percorso nativo.
 - La ricerca testuale nativa confronta i byte. Per confrontarla con `query` usare `case_sensitive` e la stessa codifica e lunghezza. Maschere AOB, campi di bit e filtri per variazione di una quantità specifica sono disponibili tramite `query`. Il [percorso nativo](src/scan/source.rs) separa le regioni adiacenti. La ricerca per intervallo sull’immagine può unire segmenti contigui compatibili. Nessun percorso riempie le lacune.
-- Il figlio Linux fornisce mappe reali `rw-p` per la ricerca e una pagina `r--p` per la consultazione. Le [mappe simulate](src/scan/tests.rs) coprono anche le esclusioni `rw-s`, `rwxp` e `/dev/`. Una [ricerca per intervallo](src/scan/query.rs) sul processo richiede una sola mappatura ammessa e fino a 4 MiB.
+- Il figlio Linux fornisce mappe reali `rw-p` per la ricerca e una pagina `r--p` per la consultazione. Il test `executable_range_uses_real_mapping_flags` controlla `+X-W` sul figlio. Le [mappe simulate](src/scan/tests.rs) coprono `rw-s`, `rwxp` e l’esclusione di `/dev/`. Una [ricerca per intervallo](src/scan/query.rs) sul processo richiede una sola mappatura ammessa e fino a 4 MiB.
 
 ## Campione storico di terzi
 
 Il [rapporto statico](packaging/roadmap.py) verifica 17 tabelle. L’impronta è `62dda5e6091581f1fdbdcd4d74e478a3597dae1183897d5bf1a697488cbad98e`. Ogni famiglia ha superato la lettura XML e la compilazione dei blocchi indicati. Tutti gli effetti e i cicli sui giochi restano **N**. I dati dei singoli file rimangono in locale. [La prova su disco](examples/check.rs) ha salvato una copia di ciascuna tabella, ha verificato la riapertura, il rifiuto della sovrascrittura e una modifica in un secondo file temporaneo. Tutte le 17 prove sono passate.
 
-`--capabilities` restituisce per ogni indice e ID una famiglia, gli esiti XML, la compilazione, le chiamate dirette, i vincoli delle hotkey e le fasi non provate. `--memory` aggiunge la risoluzione delle voci e il controllo del piano con e senza simulazione. Il [riepilogo](packaging/matrix.py) sul campione senza immagine distingue 316 gruppi, 1.019 valori e 419 script. Il primo esito è una lettura predisposta per 1.000 voci, un gruppo per 316, una compilazione offline per 311, una richiesta di immagine per 56, un possibile modello locale per 48 e un blocco per 23. Le 13 preparazioni locali confermate fanno parte delle 48 candidate. Le 393 voci con Lua contengono i 755 blocchi compilati.
+`--capabilities` restituisce per ogni indice e ID una famiglia, gli esiti XML, la compilazione, le chiamate dirette, i vincoli delle hotkey e le fasi non provate. `--memory` aggiunge la risoluzione delle voci e il controllo del piano con e senza simulazione. Il [riepilogo](packaging/matrix.py) sul campione senza immagine distingue 316 gruppi, 1.019 valori e 419 script. Il primo esito è una lettura predisposta per 1.000 voci, un gruppo per 316, una compilazione offline per 311, una richiesta di immagine per 32, un possibile modello locale per 48 e un blocco per 47. Le 13 preparazioni locali confermate fanno parte delle 48 candidate. Le 393 voci con Lua contengono i 755 blocchi compilati.
 
 | Famiglia e varianti del campione | File | Blocchi compilati | Miste preparate / miste | Hotkey preparate / hotkey |
 |---|---:|---:|---:|---:|
@@ -71,7 +73,7 @@ La preparazione standard avviene senza immagine, con un secondo tentativo per i 
 
 ## Desktop
 
-La [prova da tastiera](src/scanner/flow.rs) usa il ciclo grafico di eframe. Dopo la prima riapertura termina il figlio, verifica che le letture siano scadute e che il documento sia intatto, sceglie un nuovo PID, esegue un’altra scansione, aggiunge il risultato e riapre dal disco la seconda copia. Gli eventi nell’applicazione sono simulati in egui.
+La [prova da tastiera](src/scanner/flow.rs) usa il ciclo grafico di eframe. Dopo la prima riapertura termina il figlio, verifica che le letture siano scadute e che il documento sia intatto, sceglie un nuovo PID, esegue un’altra scansione, aggiunge il risultato e riapre dal disco la seconda copia. La prova X11 indipendente usa [XTest](packaging/x11-keys.py) sul server Xvfb privato e attende gli eventi consegnati da winit. Le altre prove simulano i tasti della finestra principale in egui. Il test di annullamento usa eventi deterministici.
 
 | Procedura | Wayland IT / EN | XWayland IT / EN | X11 indipendente IT / EN |
 |---|---|---|---|
@@ -80,4 +82,4 @@ La [prova da tastiera](src/scanner/flow.rs) usa il ciclo grafico di eframe. Dopo
 | [Selettore GTK tramite portale](packaging/portal-check.sh) con annullamento, tre chiamate di apertura e due salvataggi | S / S | — | S / S |
 | Tastiera fisica e controllo visivo manuale | N / N | N / N | N / N |
 
-Il portale GTK gira su Xvfb privato in entrambe le configurazioni, mentre la finestra principale usa il backend indicato. GTK ha segnalato di non poter associare il dialogo alla finestra principale. Il test verifica i file e i risultati. La posizione della finestra e il focus fisico restano da controllare manualmente con la [sequenza di tasti](GUIDA.md#scorciatoie-e-sessioni). Per ripetere i controlli consultare [RELEASE.md](RELEASE.md#checking-the-071-changes).
+Il portale GTK gira su Xvfb privato in entrambe le configurazioni, mentre la finestra principale usa il backend indicato. GTK ha segnalato di non poter associare il dialogo alla finestra principale. Il test verifica i file e i risultati. La posizione della finestra e il focus fisico restano da controllare manualmente con la [sequenza di tasti](GUIDA.md#scorciatoie-e-sessioni). Per ripetere i controlli consultare [RELEASE.md](RELEASE.md#checking-the-072-changes).

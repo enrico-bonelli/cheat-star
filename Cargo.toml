@@ -1,6 +1,6 @@
 [package]
 name = "cheat-star"
-version = "0.7.1"
+version = "0.7.2"
 default-run = "cheat-star"
 edition = "2024"
 license = "MIT"
@@ -16,16 +16,15 @@ bench = false
 doc = false
 
 [features]
-default = ["gui"]
+default = ["gui", "dom6"]
 dom6 = []
-gui = ["dom6", "dep:winit", "dep:eframe", "dep:rfd", "dep:sha2"]
+gui = ["dep:winit", "dep:eframe", "dep:rfd", "dep:sha2"]
 
 [dependencies]
 winit = { optional = true, version = "0.30", default-features = false }
 anyhow = "1"
 memchr = "2"
 eframe = { optional = true, version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-quick-xml = "0.42"
 rfd = { version = "0.17", optional = true }
 roxmltree = "0.21"
 tempfile = "3"

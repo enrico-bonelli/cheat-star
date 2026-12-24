@@ -1,7 +1,7 @@
 //! Tree edits on the flat, pre-order entry list. The original XML stays immutable.
+use crate::partial_escape;
 use crate::{Entry, Field, MAX_DEPTH, Table, child};
 use anyhow::{Context, Result, ensure};
-use quick_xml::escape::partial_escape;
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
