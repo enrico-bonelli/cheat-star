@@ -19,6 +19,9 @@ pub(super) struct RangeSearch {
     regions: Vec<cheat_star::scan::Region>,
     loading: crate::desktop::sampling::Pending<Vec<cheat_star::scan::Region>>,
     list_requested: bool,
+    modules: Vec<cheat_star::scan::Module>,
+    loading_modules: crate::desktop::sampling::Pending<Vec<cheat_star::scan::Module>>,
+    modules_requested: bool,
     choice: Option<(cheat_star::Address, bool)>,
     start: String,
     end: String,
@@ -34,6 +37,9 @@ impl Default for RangeSearch {
             regions: Vec::new(),
             loading: Default::default(),
             list_requested: false,
+            modules: Vec::new(),
+            loading_modules: Default::default(),
+            modules_requested: false,
             choice: None,
             start: String::new(),
             end: String::new(),
@@ -105,6 +111,20 @@ impl RangeSearch {
             }
         }
     }
+    fn load_image(&mut self, name: String, image: MemoryImage) {
+        self.loading.invalidate();
+        self.loading_modules.invalidate();
+        self.list_requested = false;
+        self.modules_requested = false;
+        self.regions.clear();
+        self.modules = image.modules().into_iter().filter(|m| m.size > 0).collect();
+        self.image = Some((name, Arc::new(image)));
+        self.matches = None;
+        self.error = None;
+        self.start = "1".into();
+        self.end = "8000000000000000".into();
+    }
+
     fn form(&mut self, ui: &mut Ui, live: Option<&Arc<Session>>) {
         ui.horizontal_wrapped(|ui| {
             if ui.button(tr("Open image…")).clicked()
@@ -114,11 +134,7 @@ impl RangeSearch {
             {
                 match MemoryImage::open(&path) {
                     Ok(m) => {
-                        self.image = Some((crate::desktop::filename(&path), Arc::new(m)));
-                        self.matches = None;
-                        self.error = None;
-                        self.start = "1".into();
-                        self.end = "8000000000000000".into();
+                        self.load_image(crate::desktop::filename(&path), m);
                     }
                     Err(e) => self.error = Some(crate::desktop::i18n::engine(&e)),
                 }
@@ -132,11 +148,7 @@ impl RangeSearch {
                     *self = Default::default();
                 }
             } else if let Some(s) = live {
-                ui.label(format!(
-                    "{} · PID {} · 4 MiB max",
-                    tr("Read only"),
-                    s.process().pid
-                ));
+                ui.label(format!("{} · PID {}", tr("Read only"), s.process().pid));
             } else {
                 ui.label(tr("Use an image or connect a process."));
             }
@@ -150,9 +162,62 @@ impl RangeSearch {
                 ui.add(TextEdit::singleline(v).desired_width(145.));
             }
         });
-        if self.image.is_none()
-            && let Some(s) = live
-        {
+        let live = live.filter(|_| self.image.is_none());
+        if live.is_some() || !self.modules.is_empty() {
+            ui.horizontal(|ui| {
+                if let Some(s) = live {
+                    if ui.button(tr("Modules")).clicked() {
+                        self.modules_requested = true;
+                    }
+                    if self.modules_requested
+                        && let Some(result) = self.loading_modules.poll(ui.ctx(), || {
+                            let session = s.clone();
+                            move || session.modules()
+                        })
+                    {
+                        self.modules_requested = false;
+                        match result {
+                            Ok(rows) => self.modules = rows,
+                            Err(err) => self.error = Some(crate::desktop::i18n::engine(&err)),
+                        }
+                    }
+                }
+                if !self.modules.is_empty() {
+                    egui::ComboBox::from_id_salt("modules")
+                        .width(275.)
+                        .selected_text(tr("Select module"))
+                        .show_ui(ui, |ui| {
+                            ScrollArea::vertical().max_height(190.).show_rows(
+                                ui,
+                                20.,
+                                self.modules.len(),
+                                |ui, range| {
+                                    for module in &self.modules[range] {
+                                        let end = module.base.saturating_add(module.size);
+                                        let label = format!(
+                                            "{} {:X}–{:X} {}",
+                                            module.format.label(),
+                                            module.base,
+                                            end,
+                                            module.name
+                                        );
+                                        if ui
+                                            .add(egui::Button::new(&label).truncate())
+                                            .on_hover_text(&label)
+                                            .clicked()
+                                        {
+                                            self.start = format!("{:X}", module.base);
+                                            self.end = format!("{end:X}");
+                                            ui.close();
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                }
+            });
+        }
+        if let Some(s) = live {
             ui.horizontal(|ui| {
                 if ui.button(tr("Regions")).clicked() {
                     self.list_requested = true;
@@ -172,7 +237,7 @@ impl RangeSearch {
                 if !self.regions.is_empty() {
                     egui::ComboBox::from_id_salt("mappings")
                         .width(275.)
-                        .selected_text(tr("Select region · first 4 MiB"))
+                        .selected_text(tr("Select region"))
                         .show_ui(ui, |ui| {
                             ScrollArea::vertical().max_height(190.).show_rows(
                                 ui,
@@ -193,15 +258,7 @@ impl RangeSearch {
                                             .clicked()
                                         {
                                             self.start = format!("{:X}", region.span.start);
-                                            self.end = format!(
-                                                "{:X}",
-                                                region.span.end.min(
-                                                    region
-                                                        .span
-                                                        .start
-                                                        .saturating_add(4 * 1024 * 1024)
-                                                )
-                                            );
+                                            self.end = format!("{:X}", region.span.end);
                                             ui.close();
                                         }
                                     }
@@ -212,8 +269,23 @@ impl RangeSearch {
             });
         }
         let q = &mut self.request;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(tr("Protection"));
+            egui::ComboBox::from_id_salt("range-protection")
+                .width(120.)
+                .selected_text(match q.flags.as_str() {
+                    "" => tr("Any"),
+                    "+X" => tr("+X (code)"),
+                    "+X-W" => tr("+X-W (code)"),
+                    "+W" => tr("+W (writable)"),
+                    _ => tr("Custom"),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut q.flags, String::new(), tr("Any"));
+                    ui.selectable_value(&mut q.flags, "+X".into(), tr("+X (code)"));
+                    ui.selectable_value(&mut q.flags, "+X-W".into(), tr("+X-W (code)"));
+                    ui.selectable_value(&mut q.flags, "+W".into(), tr("+W (writable)"));
+                });
             ui.add(
                 TextEdit::singleline(&mut q.flags)
                     .desired_width(85.)
@@ -323,9 +395,16 @@ impl RangeSearch {
             });
             if let Some(job) = &self.worker {
                 ctx.request_repaint_after(Duration::from_millis(40));
-                if ui.button(tr("Cancel")).clicked() {
-                    job.progress.cancel();
-                }
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::ProgressBar::new(job.progress.fraction())
+                            .desired_width(360.)
+                            .show_percentage(),
+                    );
+                    if ui.button(tr("Cancel")).clicked() {
+                        job.progress.cancel();
+                    }
+                });
             } else {
                 self.form(ui, live);
             }
@@ -412,7 +491,12 @@ mod tests {
     fn simulated_range_keeps_last_matches_after_invalid_refinement() {
         let mut dialog = RangeSearch::default();
         let m = MemoryImage::parse(include_bytes!("../../tests/fixtures/bytes.json")).unwrap();
-        dialog.image = Some(("demo".into(), Arc::new(m)));
+        dialog.load_image("demo".into(), m);
+        assert_eq!(dialog.modules.len(), 1);
+        assert_eq!(
+            (dialog.modules[0].base, dialog.modules[0].size),
+            (0x1000, 8)
+        );
         dialog.start = "1000".into();
         dialog.end = "1004".into();
         dialog.request.low = "A? 71 ?? C4".into();

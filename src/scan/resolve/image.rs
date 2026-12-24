@@ -206,6 +206,27 @@ impl MemoryImage {
             .size
     }
 
+    pub fn modules(&self) -> Vec<crate::scan::Module> {
+        self.module_list
+            .iter()
+            .map(|m| crate::scan::Module {
+                name: m.name.clone(),
+                base: m.base,
+                size: m.size.unwrap_or(0),
+                format: crate::scan::ModuleFormat::Mapped,
+                pointer_width: Some(self.width),
+            })
+            .collect()
+    }
+
+    pub fn module(&self, name: &str) -> Result<crate::scan::Module> {
+        let wanted = name.trim();
+        self.modules()
+            .into_iter()
+            .find(|m| m.name.eq_ignore_ascii_case(wanted))
+            .with_context(|| format!("Unknown module ‘{wanted}’"))
+    }
+
     pub(crate) fn module_at(&self, at: u64) -> Option<&ImageModule> {
         let end = self.module_list.partition_point(|m| m.base <= at);
         self.module_list[..end]
@@ -307,6 +328,7 @@ impl MemoryImage {
     }
 }
 
+#[cfg(test)]
 impl MemoryImage {
     pub(in crate::scan) fn captured(
         span: std::ops::Range<u64>,

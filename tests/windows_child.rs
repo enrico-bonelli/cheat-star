@@ -2,11 +2,12 @@
 #![cfg(target_os = "linux")]
 use cheat_star::{
     Table,
-    scan::{AccessError, AccessMode, Kind, Process, Progress, Request},
+    scan::{AccessError, AccessMode, Kind, ModuleFormat, Process, Progress, Request},
 };
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
+    path::Path,
     process::{Command, Stdio},
 };
 
@@ -48,12 +49,61 @@ fn replay(mut cmd: Command) {
     let width = if exe.ends_with("32.exe") { 4 } else { 8 };
     assert_eq!(session.pointer_width().unwrap(), width);
     eprintln!("Verified {}-bit pointer width", 8 * width);
+
+    let exe_basename = Path::new(&exe).file_name().unwrap().to_str().unwrap();
+    let module = session.module(exe_basename).unwrap();
+    assert_eq!(module.format, ModuleFormat::Pe);
+    assert_eq!(module.pointer_width, Some(width));
+    // Compare the loaded span against the actual PE fixture produced by
+    // this linker, including any alignment or section layout differences.
+    let bytes = fs::read(&exe).unwrap();
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let pe = word(0x3c) as usize;
+    let size_of_image = word(pe + 24 + 56);
+    assert_eq!(module.size, u64::from(size_of_image));
+    assert!(
+        score >= module.base && score < module.base + module.size,
+        "score {score:#x} outside PE module {}..{}",
+        module.base,
+        module.base + module.size
+    );
+    let module_watch = Table::parse(format!(
+        "<CheatTable><CheatEntries><CheatEntry><ID>42</ID><VariableType>4 Bytes</VariableType><Address>\"{exe_basename}\"+{:X}</Address></CheatEntry></CheatEntries></CheatTable>",
+        score - module.base
+    ))
+    .unwrap()
+    .watch(0)
+    .unwrap();
+    let mod_reading = session
+        .observe(&[&module_watch], &Default::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(
+        (mod_reading.location, mod_reading.value),
+        (score, "40".into())
+    );
+
+    let progress = Progress::default();
+    let guard_addr = root + width as u64;
+    let aob_hits = session
+        .aob_scan_module(exe_basename, "78 56 34 12", "", &progress)
+        .unwrap();
+    assert!(
+        aob_hits.rows.iter().any(|row| row.address == guard_addr),
+        "expected PE AOB hit at guard {guard_addr:#x}, got {:?}",
+        aob_hits.rows
+    );
+    eprintln!(
+        "Verified PE module {} ({:#x}, size {:#x}) and module AOB scan",
+        module.name, module.base, module.size
+    );
+
     let table=Table::parse(format!("<CheatTable><CheatEntries><CheatEntry><ID>41</ID><VariableType>4 Bytes</VariableType><Address>[{root:X}]</Address></CheatEntry></CheatEntries></CheatTable>")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("score.CT");
     table.save_copy(&path).unwrap();
     let watch = Table::open(&path).unwrap().watch(0).unwrap();
-    let progress = Progress::default();
     let request = |option| Request {
         range: score..score + 4,
         option,

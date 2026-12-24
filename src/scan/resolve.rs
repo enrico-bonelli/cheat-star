@@ -100,63 +100,6 @@ pub use image::MemoryImage;
 
 type Modules = BTreeMap<String, Option<u64>>;
 
-fn modules(maps: &str) -> Modules {
-    // A second view of a file need not be a second loaded module. Prefer
-    // the unique offset-zero base corroborated by that file's executable
-    // segment. Multiple loaded copies or distinct files remain ambiguous.
-    let mut bases = BTreeMap::<_, Vec<_>>::new();
-    let mut code = std::collections::BTreeSet::new();
-    for line in maps.lines() {
-        let Some((fields, path)) = line.split_once('/') else {
-            continue;
-        };
-        let mut fields = fields.split_whitespace();
-        let Some((address, _)) = fields.next().and_then(|r| r.split_once('-')) else {
-            continue;
-        };
-        let (Some(flags), Some(offset), Some(dev), Some(inode)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if !flags.starts_with('r') || inode == "0" || path.starts_with("dev/") {
-            continue;
-        }
-        let (Ok(address), Ok(offset)) = (hex(address), hex(offset)) else {
-            continue;
-        };
-        let path = path.strip_suffix(" (deleted)").unwrap_or(path);
-        let id = (dev, inode, path);
-        if flags.as_bytes().get(2) == Some(&b'x')
-            && let Some(base) = address.checked_sub(offset)
-        {
-            code.insert((id, base));
-        }
-        if offset == 0 {
-            let name = path.rsplit('/').next().unwrap().to_ascii_lowercase();
-            bases.entry(name).or_default().push((id, address));
-        }
-    }
-    bases
-        .into_iter()
-        .map(|(name, views)| {
-            let first = views[0];
-            let base = if views.len() == 1 {
-                Some(first.1)
-            } else if views.iter().all(|v| v.0 == first.0) {
-                let mut candidates = views.iter().filter(|v| code.contains(*v));
-                candidates
-                    .next()
-                    .filter(|_| candidates.next().is_none())
-                    .map(|v| v.1)
-            } else {
-                None
-            };
-            (name, base)
-        })
-        .collect()
-}
-
 fn elf_width(pid: u32) -> Option<usize> {
     let mut header = [0; 6];
     File::open(format!("/proc/{pid}/exe"))
@@ -360,7 +303,11 @@ impl Session {
             modules: if watches.iter().any(|w| !matches!(w.base, Base::Literal(_))) {
                 cache
                     .modules
-                    .get_or_init(|| Arc::new(modules(&cache.maps)))
+                    .get_or_init(|| {
+                        let discovered =
+                            super::modules::discover_modules(&self.memory, &cache.maps);
+                        Arc::new(super::modules::to_base_map(&discovered))
+                    })
                     .clone()
             } else {
                 Arc::default()
@@ -394,7 +341,8 @@ impl Session {
             ranges: ranges.into(),
             symbols,
             modules: if !matches!(watch.base, Base::Literal(_)) {
-                Arc::new(modules(&maps))
+                let discovered = super::modules::discover_modules(&self.memory, &maps);
+                Arc::new(super::modules::to_base_map(&discovered))
             } else {
                 Arc::default()
             },
@@ -419,31 +367,6 @@ impl Session {
 
 // Inspect the mapped image, never reopen a pathname supplied by a process.
 // A Wine loader may be ELF64 even when the main PE is 32 bit.
-fn pe_width(file: &File, span: &Range<u64>) -> Option<usize> {
-    let mut dos = [0; 64];
-    if span.end - span.start < 64 {
-        return None;
-    }
-    file.read_exact_at(&mut dos, span.start).ok()?;
-    if &dos[..2] != b"MZ" {
-        return None;
-    }
-    let offset = u32::from_le_bytes(dos[60..].try_into().ok()?) as u64;
-    let mut head = [0; 26];
-    if offset < 64 || offset + 26 > span.end - span.start {
-        return None;
-    }
-    file.read_exact_at(&mut head, span.start + offset).ok()?;
-    let field = |i: usize| u16::from_le_bytes([head[i], head[i + 1]]);
-    if &head[..4] != b"PE\0\0" || field(20) < 2 || field(22) & 0x2002 != 2 {
-        return None;
-    }
-    match (field(4), field(24)) {
-        (0x14c, 0x10b) => Some(4),
-        (0x8664, 0x20b) => Some(8),
-        _ => None,
-    }
-}
 fn choose_width(widths: impl Iterator<Item = usize>, pid: u32) -> Option<usize> {
     let mut pe = None;
     for width in widths {
@@ -456,15 +379,37 @@ fn choose_width(widths: impl Iterator<Item = usize>, pid: u32) -> Option<usize> 
 }
 impl Session {
     fn pointer_width_in(&self, maps: &str) -> Option<usize> {
-        let widths = super::readable(maps)
+        let mut saw_exe = false;
+        let mut exe_pe = None;
+        for region in super::readable(maps).filter(|r| {
+            r.name
+                .trim_end_matches(" (deleted)")
+                .to_ascii_lowercase()
+                .ends_with(".exe")
+        }) {
+            if let Some(pe) = super::modules::inspect_pe(&self.memory, &region.span)
+                && !pe.is_dll
+            {
+                saw_exe = true;
+                if exe_pe.is_some_and(|prior| prior != pe.width) {
+                    return elf_width(self.process.pid);
+                }
+                exe_pe = Some(pe.width);
+            }
+        }
+        if saw_exe {
+            return exe_pe;
+        }
+        let anon_widths = super::readable(maps)
             .filter(|r| {
-                r.name
-                    .trim_end_matches(" (deleted)")
-                    .to_ascii_lowercase()
-                    .ends_with(".exe")
+                r.name.is_empty() || r.name.starts_with("/memfd:") || r.name.starts_with("memfd:")
             })
-            .filter_map(|r| pe_width(&self.memory, &r.span));
-        choose_width(widths, self.process.pid)
+            .take(256)
+            .filter_map(|r| {
+                let pe = super::modules::inspect_pe(&self.memory, &r.span)?;
+                (!pe.is_dll).then_some(pe.width)
+            });
+        choose_width(anon_widths, self.process.pid)
     }
     pub fn pointer_width(&self) -> Result<usize> {
         self.process.check()?;
@@ -551,17 +496,24 @@ mod tests {
         let path = std::path::PathBuf::from(std::env::var_os("SCORE_EXE").unwrap());
         for (file, width) in [("cs-score32.exe", 4), ("cs-score.exe", 8)] {
             let f = File::open(path.with_file_name(file)).unwrap();
-            assert_eq!(pe_width(&f, &(0..4096)), Some(width));
-            assert_eq!(pe_width(&f, &(0..64)), None);
+            let info = super::super::modules::inspect_pe(&f, &(0..4096)).unwrap();
+            assert_eq!(info.width, width);
+            assert!(!info.is_dll);
+            assert!(info.size >= 0x1000);
+            assert_eq!(super::super::modules::inspect_pe(&f, &(0..64)), None);
         }
     }
 
     #[test]
     fn module_views_require_a_unique_loaded_base() {
+        let f = tempfile().unwrap();
         let maps = "1000-2000 r--s 0 00:01 1 /tmp/unit.so (deleted)\n2000-3000 r-xp 1000 00:01 1 /tmp/unit.so (deleted)\n5000-6000 r--p 0 00:01 1 /tmp/unit.so";
-        assert_eq!(modules(maps)["unit.so"], Some(0x1000));
+        let resolved = |m: &str| {
+            super::super::modules::to_base_map(&super::super::modules::discover_modules(&f, m))
+        };
+        assert_eq!(resolved(maps)["unit.so"], Some(0x1000));
         assert_eq!(
-            modules(&format!("{maps}\n6000-7000 r-xp 1000 00:01 1 /tmp/unit.so"))["unit.so"],
+            resolved(&format!("{maps}\n6000-7000 r-xp 1000 00:01 1 /tmp/unit.so"))["unit.so"],
             None
         );
     }
@@ -585,10 +537,13 @@ mod tests {
     }
 
     fn reader<'a>(memory: &'a File, symbols: &'a BTreeMap<String, u64>) -> Reader<'a> {
+        let mods = super::super::modules::to_base_map(&super::super::modules::discover_modules(
+            memory, MAPS,
+        ));
         Reader {
             memory,
             ranges: crate::scan::regions(MAPS).into(),
-            modules: modules(MAPS).into(),
+            modules: mods.into(),
             symbols,
             width: Some(8),
         }

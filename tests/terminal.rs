@@ -877,3 +877,66 @@ fn cli_watch_exposes_editable_for_whole_fixed_point_and_nul_padded_strings() {
     );
     assert_eq!(r[4], json!({"quit":true}));
 }
+
+#[test]
+fn cli_modules_and_aob_module_work_on_linux_and_image_sessions() {
+    // 1. Live Linux session via --launch.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    cmd.args([
+        "--session",
+        "--launch",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut session = Interactive::start(cmd);
+
+    let mods = session.call(json!({"op":"modules"}));
+    assert_eq!(mods["context"], "linux", "{mods}");
+    let list = mods["modules"].as_array().unwrap();
+    let fixture = list
+        .iter()
+        .find(|m| m["name"] == "cheat-star-fixture")
+        .expect("cheat-star-fixture missing from modules reply");
+    assert_eq!(fixture["format"], "elf");
+    assert_eq!(fixture["pointer_width"], size_of::<usize>());
+    assert!(fixture["size"].as_u64().unwrap() >= 0x1000);
+
+    let aob = session.call(json!({
+        "op": "aob_module",
+        "module": "cheat-star-fixture",
+        "pattern": "DE AD 42 19 ?? C3 55 A8 11 9F 6B 04 E2 3C 8D 77"
+    }));
+    assert_eq!(aob["context"], "linux", "{aob}");
+    assert!(aob["count"].as_u64().unwrap() >= 1, "{aob}");
+    assert!(!aob["matches"].as_array().unwrap().is_empty());
+
+    let missing = session.call(json!({
+        "op": "aob_module",
+        "module": "does-not-exist.so",
+        "pattern": "90 90"
+    }));
+    assert_eq!(missing["code"], "request", "{missing}");
+
+    assert_eq!(session.call(json!({"op":"quit"})), json!({"quit":true}));
+    session.finish();
+
+    // 2. Offline image session.
+    let mut img_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    img_cmd.args(["--session", "--image", "tests/fixtures/bytes.json"]);
+    let r = replay(
+        img_cmd,
+        vec![
+            json!({"op":"modules"}),
+            json!({"op":"aob_module","module":"Demo.bin","pattern":"A? 71 ?? C4"}),
+            json!({"op":"quit"}),
+        ],
+    );
+    assert_eq!(r[0]["context"], "image");
+    assert_eq!(r[0]["modules"][0]["name"], "Demo.bin");
+    assert_eq!(r[0]["modules"][0]["base"], 0x1000);
+    assert_eq!(r[0]["modules"][0]["size"], 8);
+    assert_eq!(r[0]["modules"][0]["format"], "mapped");
+    assert_eq!(r[1]["count"], 1);
+    assert_eq!(r[1]["matches"][0]["address"], 0x1000);
+    assert_eq!(r[2], json!({"quit":true}));
+}

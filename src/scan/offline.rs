@@ -1,8 +1,9 @@
 //! Bounded searches within a sparse MemoryImage. No process access.
 mod binary;
 mod floating;
-use super::{Filter, Kind, MemoryImage};
+use super::{Filter, Kind, MemoryImage, Progress};
 use anyhow::{Context, Result, bail, ensure};
+use binary::Fields;
 use std::ops::Range;
 
 const MAX_HITS: usize = 16_384;
@@ -27,7 +28,7 @@ pub(super) fn protection(text: &str) -> Result<u8> {
     Ok(mask)
 }
 
-fn permissions(input: &str) -> Result<(u8, u8)> {
+pub(super) fn permissions(input: &str) -> Result<(u8, u8)> {
     let (pairs, tail) = input.as_bytes().as_chunks::<2>();
     ensure!(tail.is_empty(), "Incomplete scan protection");
     let (mut required, mut excluded) = (0, 0);
@@ -46,7 +47,7 @@ fn permissions(input: &str) -> Result<(u8, u8)> {
 
 // Return the first eligible address and the stride between candidates.
 // A full 16-digit suffix identifies at most one address in the image.
-fn alignment(mode: u8, param: &str) -> Result<(u64, u64)> {
+pub(super) fn alignment(mode: u8, param: &str) -> Result<(u64, u64)> {
     if mode == 0 {
         return Ok((1, 0));
     }
@@ -225,6 +226,190 @@ impl Request {
     }
 }
 
+pub(super) struct ByteMatcher {
+    pub(super) kind: Option<Kind>,
+    pub(super) width: usize,
+    test: Test,
+}
+
+impl ByteMatcher {
+    pub(super) fn accepts(&self, data: &[u8], old: &[u8]) -> bool {
+        self.evaluate(data, old).0
+    }
+
+    // Offline scans charge the actual prefix compared. Live scans use the
+    // same predicate and discard the cost.
+    fn evaluate(&self, data: &[u8], old: &[u8]) -> (bool, usize) {
+        let mut inspected = 0;
+        let found = match &self.test {
+            Test::Masked(p) => data.iter().zip(p).all(|(&b, &(value, mask))| {
+                inspected += 1;
+                b & mask == value
+            }),
+            Test::Text(text, case) => {
+                let unit = if self.kind == Some(Kind::Utf16) { 2 } else { 1 };
+                data.chunks_exact(unit)
+                    .zip(text.chunks_exact(unit))
+                    .all(|(a, b)| {
+                        inspected += unit;
+                        a == b
+                            || (!*case
+                                && (unit == 1 || (a[1] == 0 && b[1] == 0))
+                                && a[0].eq_ignore_ascii_case(&b[0]))
+                    })
+            }
+            Test::Float(f) => f.accepts(data, old),
+            Test::Delta(n, up) => {
+                let read = |b: &[u8]| {
+                    let mut raw = [0; 8];
+                    raw[..self.width].copy_from_slice(b);
+                    u64::from_le_bytes(raw)
+                };
+                let (now, before) = (read(data), read(old));
+                if *up {
+                    now.checked_sub(before) == Some(*n)
+                } else {
+                    before.checked_sub(now) == Some(*n)
+                }
+            }
+            Test::Numeric(k, f) => f.accepts(*k, old, data),
+            Test::Compare(n, greater) => {
+                let mut raw = [0; 8];
+                raw[..self.width].copy_from_slice(data);
+                let value = u64::from_le_bytes(raw);
+                if *greater { value > *n } else { value < *n }
+            }
+            Test::Any => true,
+            Test::Changed(changed) => (data != old) == *changed,
+        };
+        (found, 1 + inspected)
+    }
+
+    pub(super) fn aob_anchor(&self) -> Option<(usize, u8)> {
+        let Test::Masked(p) = &self.test else {
+            return None;
+        };
+        p.iter()
+            .enumerate()
+            .find(|&(_, &(v, m))| m == 0xFF && v != 0)
+            .or_else(|| p.iter().enumerate().find(|&(_, &(_, m))| m == 0xFF))
+            .map(|(i, &(v, _))| (i, v))
+    }
+}
+
+pub(super) enum CompiledQuery {
+    Bytes(ByteMatcher),
+    Bits(binary::BitMatcher),
+}
+
+impl CompiledQuery {
+    pub(super) fn max_read_width(&self) -> usize {
+        match self {
+            Self::Bytes(m) => m.width,
+            Self::Bits(m) => m.max_span(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Criteria {
+    required: u8,
+    excluded: u8,
+    pub(super) stride: u64,
+    suffix: u64,
+}
+
+impl Criteria {
+    pub(super) fn first_aligned(self, start: u64) -> u64 {
+        let stride = u128::from(self.stride);
+        let offset = (u128::from(self.suffix) + stride - u128::from(start) % stride) % stride;
+        start.saturating_add(offset as u64)
+    }
+
+    // Join only adjacent eligible spans. Every byte of a candidate must
+    // remain in one such span, including on subsequent scans.
+    pub(super) fn spans<'a>(
+        self,
+        range: &Range<u64>,
+        regions: impl Iterator<Item = (&'a Range<u64>, u8)>,
+    ) -> (Vec<Range<u64>>, bool) {
+        let mut spans: Vec<Range<u64>> = Vec::new();
+        let mut mapped = false;
+        for (span, flags) in regions {
+            let overlap = span.start.max(range.start)..span.end.min(range.end);
+            if overlap.is_empty() {
+                continue;
+            }
+            mapped = true;
+            if flags & self.required != self.required || flags & self.excluded != 0 {
+                continue;
+            }
+            if let Some(last) = spans.last_mut()
+                && last.end == overlap.start
+            {
+                last.end = overlap.end;
+            } else {
+                spans.push(overlap);
+            }
+        }
+        (spans, mapped)
+    }
+}
+
+pub(super) struct QueryPlan {
+    pub(super) criteria: Criteria,
+    pub(super) first_only: bool,
+    pub(super) matcher: CompiledQuery,
+}
+
+impl QueryPlan {
+    pub(super) fn compile(request: &Request, previous: Option<&Results>) -> Result<Self> {
+        ensure!(
+            request.range.start <= request.range.end,
+            "Reversed scan range"
+        );
+        let (required, excluded) = permissions(&request.flags)?;
+        let (stride, suffix) = alignment(request.mode, &request.param)?;
+        let matcher = if request.vartype == 9 {
+            CompiledQuery::Bits(binary::BitMatcher::compile(request, previous)?)
+        } else {
+            let (kind, width, test) = request.predicate(previous)?;
+            if let Some(old) = previous {
+                ensure!(width == old.width, "Scan width changed");
+            }
+            CompiledQuery::Bytes(ByteMatcher { kind, width, test })
+        };
+        Ok(Self {
+            criteria: Criteria {
+                required,
+                excluded,
+                stride,
+                suffix,
+            },
+            first_only: request.first_only,
+            matcher,
+        })
+    }
+}
+
+pub(super) fn format_bytes(kind: Option<Kind>, data: &[u8]) -> String {
+    match kind {
+        Some(k) => k.format(data),
+        None => {
+            const HEX: &[u8] = b"0123456789ABCDEF";
+            let mut out = String::with_capacity(data.len() * 3);
+            for &byte in data {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push(HEX[usize::from(byte >> 4)] as char);
+                out.push(HEX[usize::from(byte & 15)] as char);
+            }
+            out
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Budget {
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -262,29 +447,57 @@ pub(crate) struct Results {
     fields: Option<binary::Fields>,
 }
 impl Results {
-    fn new(kind: Option<Kind>, width: usize) -> Self {
+    pub(super) fn for_plan(plan: &QueryPlan) -> Self {
+        let (kind, width, fields) = match &plan.matcher {
+            CompiledQuery::Bytes(m) => (m.kind, m.width, None),
+            CompiledQuery::Bits(m) => (
+                None,
+                8,
+                Some(Fields {
+                    size: m.size,
+                    decimal: m.decimal,
+                    starts: Vec::new(),
+                }),
+            ),
+        };
         Self {
-            addresses: vec![],
-            samples: vec![],
+            addresses: Vec::new(),
+            samples: Vec::new(),
             kind,
             width,
-            fields: None,
+            fields,
         }
     }
 
-    fn push(&mut self, at: u64, data: &[u8], extra: usize, budget: &mut Budget) -> Result<()> {
+    pub(super) fn record(&mut self, at: u64, data: &[u8], bit: Option<u8>) {
+        debug_assert_eq!(data.len(), self.width);
+        self.addresses.push(at);
+        self.samples.extend_from_slice(data);
+        if let (Some(fields), Some(start_bit)) = (&mut self.fields, bit) {
+            fields.starts.push(start_bit);
+        }
+    }
+
+    pub(super) fn samples(&self) -> &[u8] {
+        &self.samples
+    }
+
+    pub(super) fn fields(&self) -> Option<&binary::Fields> {
+        self.fields.as_ref()
+    }
+
+    fn push(&mut self, at: u64, data: &[u8], bit: Option<u8>, budget: &mut Budget) -> Result<()> {
         debug_assert_eq!(data.len(), self.width);
         ensure!(
             self.addresses.len() < MAX_HITS,
             "Offline scan exceeds 16384 results"
         );
-        budget.stored += 8 + self.width + extra;
+        budget.stored += 8 + self.width + usize::from(bit.is_some());
         ensure!(
             budget.stored <= 16 * 1024 * 1024,
             "Offline scan snapshot limit exceeded"
         );
-        self.addresses.push(at);
-        self.samples.extend_from_slice(data);
+        self.record(at, data, bit);
         Ok(())
     }
 
@@ -302,14 +515,7 @@ impl Results {
             return f.value(image, at, index);
         }
         let data = image.bytes(at, self.width).context("Missing scan value")?;
-        Ok(match self.kind {
-            Some(k) => k.format(data),
-            None => data
-                .iter()
-                .map(|b| format!("{b:02X}"))
-                .collect::<Vec<_>>()
-                .join(" "),
-        })
+        Ok(format_bytes(self.kind, data))
     }
 }
 
@@ -320,144 +526,122 @@ impl MemoryImage {
         previous: Option<&Results>,
         budget: &mut Budget,
     ) -> Result<Results> {
+        // Count rejected attempts too, including invalid Lua requests.
         budget.runs += 1;
         ensure!(budget.runs <= 256, "Offline scan count limit exceeded");
-        ensure!(
-            request.range.start <= request.range.end,
-            "Reversed scan range"
-        );
-        if request.vartype == 9 {
-            return self.search_bits(&request, previous, budget);
-        }
-        let (kind, width, test) = request.predicate(previous)?;
-        if let Some(old) = previous {
-            ensure!(width == old.width, "Scan width changed")
-        }
-        let mut result = Results::new(kind, width);
-        let mut visit = |at: u64, data: &[u8], old: &[u8]| -> Result<bool> {
-            budget.charge(1)?;
-            let found = match &test {
-                Test::Masked(p) => {
-                    let mut equal = true;
-                    for (&b, &(value, mask)) in data.iter().zip(p) {
-                        budget.charge(1)?;
-                        if b & mask != value {
-                            equal = false;
-                            break;
+        let plan = QueryPlan::compile(&request, previous)?;
+        self.search_plan(&request.range, &plan, previous, budget, None)
+    }
+
+    pub(super) fn search_plan(
+        &self,
+        range: &Range<u64>,
+        plan: &QueryPlan,
+        previous: Option<&Results>,
+        budget: &mut Budget,
+        progress: Option<&Progress>,
+    ) -> Result<Results> {
+        let (spans, _) = plan
+            .criteria
+            .spans(range, self.regions.iter().map(|(r, f, _)| (r, *f)));
+        let mut result = Results::for_plan(plan);
+        let mut visit =
+            |at: u64, bytes: &[u8], old: &[u8], start_bit: Option<u8>| -> Result<bool> {
+                match &plan.matcher {
+                    CompiledQuery::Bytes(m) => {
+                        let data = &bytes[..m.width];
+                        let (found, cost) = m.evaluate(data, old);
+                        budget.charge(cost)?;
+                        if found {
+                            result.push(at, data, None, budget)?;
+                            return Ok(plan.first_only);
                         }
                     }
-                    equal
-                }
-                Test::Text(text, case) => {
-                    let unit = if kind == Some(Kind::Utf16) { 2 } else { 1 };
-                    let mut equal = true;
-                    let mut inspected = 0;
-                    for (a, b) in data.chunks_exact(unit).zip(text.chunks_exact(unit)) {
-                        inspected += unit;
-                        if a != b
-                            && (*case
-                                || (unit == 2 && (a[1] != 0 || b[1] != 0))
-                                || !a[0].eq_ignore_ascii_case(&b[0]))
-                        {
-                            equal = false;
-                            break;
+                    CompiledQuery::Bits(m) => {
+                        let before = if old.is_empty() {
+                            0
+                        } else {
+                            u64::from_le_bytes(old.try_into()?)
+                        };
+                        let bits = start_bit.map_or(0..8, |b| b..b + 1);
+                        for bit in bits {
+                            budget.charge(1)?;
+                            let Some(data) = bytes.get(..m.span(bit)) else {
+                                continue;
+                            };
+                            let now = m.extract(data, bit);
+                            if m.accepts(now, before) {
+                                result.push(at, &now.to_le_bytes(), Some(bit), budget)?;
+                                if plan.first_only {
+                                    return Ok(true);
+                                }
+                            }
                         }
                     }
-                    budget.charge(inspected)?;
-                    equal
                 }
-                Test::Float(f) => f.accepts(data, old),
-                Test::Delta(n, up) => {
-                    let read = |b: &[u8]| {
-                        let mut raw = [0; 8];
-                        raw[..width].copy_from_slice(b);
-                        u64::from_le_bytes(raw)
-                    };
-                    let (now, before) = (read(data), read(old));
-                    if *up {
-                        now.checked_sub(before) == Some(*n)
-                    } else {
-                        before.checked_sub(now) == Some(*n)
-                    }
-                }
-                Test::Numeric(k, f) => f.accepts(*k, old, data),
-                Test::Compare(n, greater) => {
-                    let mut raw = [0; 8];
-                    raw[..width].copy_from_slice(data);
-                    let value = u64::from_le_bytes(raw);
-                    if *greater { value > *n } else { value < *n }
-                }
-                Test::Any => true,
-                Test::Changed(changed) => (data != old) == *changed,
+                Ok(false)
             };
-            if found {
-                result.push(at, data, 0, budget)?;
-            }
-            Ok(found && request.first_only)
-        };
         if let Some(old) = previous {
-            for (&at, sample) in old.addresses.iter().zip(old.samples.chunks_exact(width)) {
+            if let Some(p) = progress {
+                p.begin_query(old.addresses.len() as u64);
+            }
+            let mut spans = spans.iter().peekable();
+            for (i, &at) in old.addresses.iter().enumerate() {
+                if i.is_multiple_of(256)
+                    && let Some(p) = progress
+                {
+                    p.query_progress(i as u64)?;
+                }
+                while spans.next_if(|span| span.end <= at).is_some() {}
+                let Some(span) = spans.peek() else { break };
+                let bit = old.bit(i)?;
+                let width = old
+                    .fields
+                    .as_ref()
+                    .map_or(old.width, |f| f.span(f.starts[i]));
+                if !span.contains(&at) || width as u64 > span.end - at {
+                    continue;
+                }
                 let data = self.bytes(at, width).context("Missing previous result")?;
-                if visit(at, data, sample)? {
+                let sample = &old.samples[i * old.width..(i + 1) * old.width];
+                if visit(at, data, sample, bit)? {
                     break;
                 }
             }
         } else {
-            self.walk(&request, width, |at, bytes| visit(at, &bytes[..width], &[]))?;
+            if let Some(p) = progress {
+                p.begin_query(spans.iter().map(|s| s.end - s.start).sum());
+            }
+            let width = match &plan.matcher {
+                CompiledQuery::Bytes(m) => m.width,
+                CompiledQuery::Bits(m) => m.min_span(),
+            };
+            let mut done = 0;
+            'scan: for span in spans {
+                let mut at = plan.criteria.first_aligned(span.start);
+                let bytes = self
+                    .available(span.start)
+                    .context("Missing image segment")?;
+                let bytes = &bytes[..(span.end - span.start) as usize];
+                let mut checkpoint = at;
+                while at < span.end && span.end - at >= width as u64 {
+                    if at >= checkpoint
+                        && let Some(p) = progress
+                    {
+                        p.query_progress(done + (at - span.start))?;
+                        checkpoint = at.saturating_add(4096);
+                    }
+                    if visit(at, &bytes[(at - span.start) as usize..], &[], None)? {
+                        break 'scan;
+                    }
+                    if plan.criteria.stride >= span.end - at {
+                        break;
+                    }
+                    at += plan.criteria.stride;
+                }
+                done += span.end - span.start;
+            }
         }
         Ok(result)
-    }
-
-    // Give each visitor the remaining eligible bytes. An unaligned binary
-    // field may need one more byte than its minimum width.
-    fn walk(
-        &self,
-        request: &Request,
-        width: usize,
-        mut visit: impl FnMut(u64, &[u8]) -> Result<bool>,
-    ) -> Result<()> {
-        let (required, excluded) = permissions(&request.flags)?;
-        let (stride, suffix) = alignment(request.mode, &request.param)?;
-        // Join only adjacent eligible spans. Never match across a gap
-        // or a protected segment, even when ordinary reads span both.
-        let mut spans: Vec<Range<u64>> = vec![];
-        for (segment, flags, _) in &self.regions {
-            if flags & required != required || flags & excluded != 0 {
-                continue;
-            }
-            let range = segment.start.max(request.range.start)..segment.end.min(request.range.end);
-            if range.is_empty() {
-                continue;
-            }
-            if let Some(last) = spans.last_mut()
-                && last.end == range.start
-            {
-                last.end = range.end
-            } else {
-                spans.push(range)
-            }
-        }
-        'scan: for span in spans {
-            let offset =
-                (suffix as u128 + stride as u128 - (span.start % stride) as u128) % stride as u128;
-            let mut at = span.start.saturating_add(offset as u64);
-            if at >= span.end {
-                continue;
-            }
-            let bytes = self
-                .available(span.start)
-                .context("Missing image segment")?;
-            while span.end - at >= width as u64 {
-                let i = (at - span.start) as usize;
-                if visit(at, &bytes[i..(span.end - span.start) as usize])? {
-                    break 'scan;
-                }
-                if stride >= span.end - at {
-                    break;
-                }
-                at += stride;
-            }
-        }
-        Ok(())
     }
 }

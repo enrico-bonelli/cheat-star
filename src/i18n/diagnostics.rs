@@ -24,6 +24,7 @@ pub fn diagnostic(message: &str) -> String {
         ("Invalid offset at step ", "Offset non valido al passaggio "),
         ("Unknown numeric symbol ", "Simbolo numerico sconosciuto "),
         ("Unknown module or symbol ", "Modulo o simbolo sconosciuto "),
+        ("Unknown module ", "Modulo sconosciuto "),
         ("Ambiguous module ", "Modulo ambiguo "),
         ("Cyclic symbol ", "Riferimento ciclico al simbolo "),
         (

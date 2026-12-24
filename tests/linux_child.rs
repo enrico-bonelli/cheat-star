@@ -4,8 +4,9 @@
 use cheat_star::{
     Address, Table,
     scan::{
-        AccessError, AccessMode, Filter, Freezer, Kind, Launched, MAX_WRITE, MemoryImage, Process,
-        Progress, ScanOptions, Session, Snapshot, Watch, WritePolicy,
+        AccessError, AccessMode, Filter, Freezer, Kind, Launched, MAX_WRITE, MemoryImage,
+        ModuleFormat, Process, Progress, Request, ScanOptions, Session, Snapshot, Watch,
+        WritePolicy,
     },
 };
 use serde_json::{Value, json};
@@ -1777,4 +1778,195 @@ if sys.stdin.readline().strip() == "QUIT":
     output.read_line(&mut ok).unwrap();
     assert_eq!(ok.trim(), "OK");
     assert!(launched.child_mut().wait().unwrap().success());
+}
+
+#[test]
+fn elf_module_discovery_and_aob_scan_module() {
+    let t = Target::start();
+    let s = t.session();
+
+    let modules = s.modules().unwrap();
+    let fixture = modules
+        .iter()
+        .find(|m| m.name == "cheat-star-fixture")
+        .expect("cheat-star-fixture missing from Session::modules()");
+    assert_eq!(fixture.format, ModuleFormat::Elf);
+    assert_eq!(fixture.pointer_width, Some(size_of::<usize>()));
+    assert!(fixture.size >= 0x1000);
+    let mod_end = fixture.base + fixture.size;
+    assert!(
+        (fixture.base..mod_end).contains(&t.fields["score"]),
+        "score not within ELF module span"
+    );
+    assert!(
+        (fixture.base..mod_end).contains(&t.fields["readonly"]),
+        "readonly not within ELF module span"
+    );
+    assert!(
+        (fixture.base..mod_end).contains(&t.fields["marker"]),
+        "marker not within ELF module span"
+    );
+
+    // Case-insensitive single-module lookup matches Session::modules().
+    assert_eq!(s.module("CHEAT-STAR-FIXTURE").unwrap(), *fixture);
+    assert!(s.module("nonexistent-module.so").is_err());
+
+    // Module-wide AOB scan finds the static marker in .rodata.
+    let marker_hits = s
+        .aob_scan_module(
+            "cheat-star-fixture",
+            "DE AD 42 ?? 7E C3 55 A8 11 9F 6B 04 E2 3C 8D 77",
+            "",
+            &Progress::default(),
+        )
+        .unwrap();
+    assert!(
+        marker_hits
+            .rows
+            .iter()
+            .any(|row| row.address == t.fields["marker"]),
+        "expected marker hit at {:#x}, got {:?}",
+        t.fields["marker"],
+        marker_hits.rows
+    );
+
+    // Executable-only (+X) module scan finds live code bytes in r-xp and rejects +W.
+    let exec_region = s
+        .readable_regions()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.permissions == "r-xp" && r.name.ends_with("cheat-star-fixture"))
+        .expect("missing r-xp region for fixture");
+    let code_at = exec_region.span.start;
+    let page = s.memory_page(code_at).unwrap();
+    let code_pattern = (code_at..code_at + 16)
+        .map(|p| format!("{:02X}", page.byte(p).unwrap()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let exec_hits = s
+        .aob_scan_module(
+            "cheat-star-fixture",
+            &code_pattern,
+            "+X",
+            &Progress::default(),
+        )
+        .unwrap();
+    assert!(
+        exec_hits.rows.iter().any(|row| row.address == code_at),
+        "expected +X hit at {code_at:#x}"
+    );
+    let writable_hits = s
+        .aob_scan_module(
+            "cheat-star-fixture",
+            &code_pattern,
+            "+W",
+            &Progress::default(),
+        )
+        .unwrap();
+    assert!(
+        writable_hits.rows.iter().all(|row| row.address != code_at),
+        "+W scan must not match r-xp code"
+    );
+
+    t.quit();
+}
+
+#[test]
+fn streaming_query_crosses_4mib_boundary_disjoint_regions_and_refines() {
+    let mut t = Target::start();
+    let s = t.session();
+
+    let info: Value = serde_json::from_str(&t.send("BIGBUF")).unwrap();
+    let hex_field = |key: &str| {
+        u64::from_str_radix(info[key].as_str().unwrap().strip_prefix("0x").unwrap(), 16).unwrap()
+    };
+    let base = hex_field("base");
+    let len = info["len"].as_u64().unwrap();
+    let boundary_hit = hex_field("boundary_hit");
+    let val_a = hex_field("val_a");
+    let val_b = hex_field("val_b");
+    let second_base = hex_field("second_base");
+    let second_len = info["second_len"].as_u64().unwrap();
+    let second_hit = hex_field("second_hit");
+
+    // 1. Streaming AOB across the 6 MiB buffer finds the 4 MiB boundary-straddling pattern once.
+    let progress = Progress::default();
+    let boundary_hits = s
+        .aob_scan("5E A? ?? 37 D4 82 ?F B6", base..base + len, "", &progress)
+        .unwrap();
+    assert_eq!(boundary_hits.rows.len(), 1);
+    assert_eq!(boundary_hits.rows[0].address, boundary_hit);
+    assert_eq!(progress.fraction(), 1.0);
+
+    // 2. Check the actual mappings, not just that the allocations are distinct.
+    let regions = s.readable_regions().unwrap();
+    let mapping = |at| regions.iter().find(|r| r.span.contains(&at)).unwrap();
+    assert_ne!(mapping(boundary_hit).span, mapping(second_hit).span);
+    assert_ne!(mapping(base).span, mapping(second_base).span);
+    let span_start = base.min(second_base);
+    let span_end = (base + len).max(second_base + second_len);
+    let multi_hits = s
+        .aob_scan(
+            "6F B2 4E ?? C8 05 7A 3D",
+            span_start..span_end,
+            "",
+            &Progress::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        multi_hits
+            .rows
+            .iter()
+            .map(|r| r.address)
+            .collect::<Vec<_>>(),
+        vec![second_hit]
+    );
+
+    // 3. Multi-chunk (>4 MiB) query refinement tracks changed vs unchanged values accurately.
+    let base_req = Request {
+        option: 1,
+        vartype: 2, // U32
+        low: 0x1357_2468u32.to_string(),
+        range: base..base + len,
+        ..Default::default()
+    };
+    let initial = s
+        .query(base_req.clone(), None, &Progress::default())
+        .unwrap();
+    assert_eq!(
+        initial.rows.iter().map(|r| r.address).collect::<Vec<_>>(),
+        vec![val_a, val_b]
+    );
+
+    t.ok("BUMP_BIGBUF");
+
+    let increased = s
+        .query(
+            Request {
+                option: 5,
+                ..base_req.clone()
+            },
+            Some(&initial),
+            &Progress::default(),
+        )
+        .unwrap();
+    assert_eq!(increased.rows.len(), 1);
+    assert_eq!(increased.rows[0].address, val_a);
+    assert_eq!(increased.rows[0].value, 0x1357_2469u32.to_string());
+
+    let unchanged = s
+        .query(
+            Request {
+                option: 10,
+                ..base_req
+            },
+            Some(&initial),
+            &Progress::default(),
+        )
+        .unwrap();
+    assert_eq!(unchanged.rows.len(), 1);
+    assert_eq!(unchanged.rows[0].address, val_b);
+    assert_eq!(unchanged.rows[0].value, 0x1357_2468u32.to_string());
+
+    t.quit();
 }

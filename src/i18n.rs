@@ -83,14 +83,32 @@ pub fn tr(s: &str) -> &str {
         "No populated pages" => "Nessuna pagina presente o in swap",
         "Offline scan work limit exceeded" => "Limite di lavoro della ricerca superato",
         "Offline scan exceeds 16384 results" => "La ricerca supera 16384 risultati",
+        "Keep the original protection and alignment" => {
+            "Mantieni protezione e allineamento della prima scansione"
+        }
+        "Refine the original target and interval" => {
+            "Mantieni il processo e l’intervallo della prima scansione"
+        }
         "Incomplete scan protection" => "Protezione di ricerca incompleta",
         "Conflicting scan protection" => "Protezioni di ricerca in conflitto",
         "Expected X, W or C protection flag" => "Usa X, W o C per la protezione",
+        "Modules" => "Moduli",
+        "Select module" => "Scegli modulo",
         "Regions" => "Regioni",
-        "Select region · first 4 MiB" => "Scegli regione · primi 4 MiB",
+        "Select region" => "Scegli regione",
         "Protection" => "Protezione",
+        "Any" => "Qualsiasi",
+        "+X (code)" => "+X (codice)",
+        "+X-W (code)" => "+X-W (codice)",
+        "+W (writable)" => "+W (scrivibile)",
+        "Custom" => "Personalizzata",
         "Sampling worker stopped" => "Lettura in background interrotta",
-        "Select 1 byte to 4 MiB" => "Seleziona da 1 byte a 4 MiB",
+        "More than one million matches. Choose a less common value." => {
+            "Più di un milione di risultati. Scegli un valore meno comune."
+        }
+        "Too many long text matches to keep. Choose a more specific string." => {
+            "Troppi risultati lunghi da conservare. Scegli una sequenza più specifica."
+        }
         "Range scan" => "Ricerca per intervallo",
         "Start (hex)" => "Inizio (hex)",
         "End (exclusive)" => "Fine (esclusa)",

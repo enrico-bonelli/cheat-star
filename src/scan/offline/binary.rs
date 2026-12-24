@@ -1,24 +1,32 @@
 //! Multiple results may share one byte address. Retain the starting bit
 //! and snapshot only the selected bits, independent of neighboring fields.
-use super::{Budget, MemoryImage, Request, Results};
+use super::{MemoryImage, Request, Results};
 use anyhow::{Context, Result, bail, ensure};
 
-pub(super) struct Fields {
-    size: usize,
-    decimal: bool,
-    pub(super) starts: Vec<u8>,
+pub(in crate::scan) struct Fields {
+    pub(in crate::scan) size: usize,
+    pub(in crate::scan) decimal: bool,
+    pub(in crate::scan) starts: Vec<u8>,
+}
+
+fn extract(size: usize, bytes: &[u8], bit: u8) -> u64 {
+    // A 64-bit field starting at bit 7 occupies nine bytes.
+    let mut word = [0u8; 16];
+    word[..bytes.len()].copy_from_slice(bytes);
+    ((u128::from_le_bytes(word) >> bit) & ((1u128 << size) - 1)) as u64
+}
+
+fn format_value(size: usize, decimal: bool, value: u64) -> String {
+    if decimal {
+        value.to_string()
+    } else {
+        format!("{value:0size$b}")
+    }
 }
 
 impl Fields {
-    fn span(&self, bit: u8) -> usize {
+    pub(super) fn span(&self, bit: u8) -> usize {
         (self.size + usize::from(bit)).div_ceil(8)
-    }
-
-    fn extract(&self, bytes: &[u8], bit: u8) -> u64 {
-        // A 64-bit field starting at bit 7 occupies nine bytes.
-        let mut word = [0u8; 16];
-        word[..bytes.len()].copy_from_slice(bytes);
-        ((u128::from_le_bytes(word) >> bit) & ((1u128 << self.size) - 1)) as u64
     }
 
     pub(super) fn value(&self, image: &MemoryImage, at: u64, index: usize) -> Result<String> {
@@ -26,12 +34,73 @@ impl Fields {
         let bytes = image
             .bytes(at, self.span(bit))
             .context("Missing binary field")?;
-        let n = self.extract(bytes, bit);
-        Ok(if self.decimal {
-            n.to_string()
+        let n = extract(self.size, bytes, bit);
+        Ok(format_value(self.size, self.decimal, n))
+    }
+}
+
+pub(in crate::scan) struct BitMatcher {
+    pub(in crate::scan) size: usize,
+    pub(in crate::scan) decimal: bool,
+    pattern: Option<Pattern>,
+    option: u8,
+}
+
+impl BitMatcher {
+    pub(in crate::scan) fn compile(r: &Request, previous: Option<&Results>) -> Result<Self> {
+        let prior = previous
+            .map(|old| old.fields.as_ref().context("Expected binary results"))
+            .transpose()?;
+        let (size, decimal, pattern) = if r.option == 1 {
+            let p = Pattern::parse(r, prior)?;
+            (p.size, r.decimal, Some(p))
         } else {
-            format!("{n:0width$b}", width = self.size)
+            let old = prior.context("First binary scan requires an exact pattern")?;
+            ensure!(
+                matches!(r.option, 5 | 7 | 9 | 10),
+                "Unsupported binary refinement"
+            );
+            (old.size, old.decimal, None)
+        };
+        Ok(Self {
+            size,
+            decimal,
+            pattern,
+            option: r.option,
         })
+    }
+
+    pub(in crate::scan) fn span(&self, bit: u8) -> usize {
+        (self.size + usize::from(bit)).div_ceil(8)
+    }
+
+    pub(in crate::scan) fn min_span(&self) -> usize {
+        self.size.div_ceil(8)
+    }
+
+    pub(in crate::scan) fn max_span(&self) -> usize {
+        (self.size + 7).div_ceil(8)
+    }
+
+    pub(in crate::scan) fn extract(&self, bytes: &[u8], bit: u8) -> u64 {
+        extract(self.size, bytes, bit)
+    }
+
+    pub(in crate::scan) fn accepts(&self, now: u64, old: u64) -> bool {
+        match &self.pattern {
+            Some(p) => now & p.mask == p.bits,
+            None => match self.option {
+                5 => now > old,
+                7 => now < old,
+                9 => now != old,
+                10 => now == old,
+                _ => unreachable!(),
+            },
+        }
+    }
+
+    pub(in crate::scan) fn format(&self, value: u64) -> String {
+        format_value(self.size, self.decimal, value)
     }
 }
 
@@ -88,83 +157,5 @@ impl Pattern {
             ensure!(p.size == old.size, "Binary scan width changed")
         }
         Ok(p)
-    }
-}
-
-impl MemoryImage {
-    pub(super) fn search_bits(
-        &self,
-        r: &Request,
-        previous: Option<&Results>,
-        budget: &mut Budget,
-    ) -> Result<Results> {
-        let prior = previous
-            .map(|old| old.fields.as_ref().context("Expected binary results"))
-            .transpose()?;
-        let (size, decimal, pattern) = if r.option == 1 {
-            let p = Pattern::parse(r, prior)?;
-            (p.size, r.decimal, Some(p))
-        } else {
-            let old = prior.context("First binary scan requires an exact pattern")?;
-            ensure!(
-                matches!(r.option, 5 | 7 | 9 | 10),
-                "Unsupported binary refinement"
-            );
-            (old.size, old.decimal, None)
-        };
-        let mut fields = Fields {
-            size,
-            decimal,
-            starts: Vec::new(),
-        };
-        let mut result = Results::new(None, 8);
-        let mut visit = |at: u64, bytes: &[u8], bit: u8, old: u64| -> Result<bool> {
-            budget.charge(1)?;
-            let Some(data) = bytes.get(..fields.span(bit)) else {
-                return Ok(false);
-            };
-            let n = fields.extract(data, bit);
-            let found = match &pattern {
-                Some(p) => n & p.mask == p.bits,
-                None => match r.option {
-                    5 => n > old,
-                    7 => n < old,
-                    9 => n != old,
-                    10 => n == old,
-                    _ => unreachable!(),
-                },
-            };
-            if found {
-                result.push(at, &n.to_le_bytes(), 1, budget)?;
-                fields.starts.push(bit);
-            }
-            Ok(found && r.first_only)
-        };
-        if let (Some(old), Some(layout)) = (previous, prior) {
-            for ((&at, &bit), sample) in old
-                .addresses
-                .iter()
-                .zip(&layout.starts)
-                .zip(old.samples.as_chunks::<8>().0)
-            {
-                let bytes = self
-                    .bytes(at, layout.span(bit))
-                    .context("Missing binary field")?;
-                if visit(at, bytes, bit, u64::from_le_bytes(*sample))? {
-                    break;
-                }
-            }
-        } else {
-            self.walk(r, size.div_ceil(8), |at, bytes| {
-                for bit in 0..8 {
-                    if visit(at, bytes, bit, 0)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            })?;
-        }
-        result.fields = Some(fields);
-        Ok(result)
     }
 }

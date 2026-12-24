@@ -95,6 +95,13 @@ enum Command {
         #[serde(default)]
         refine: bool,
     },
+    Modules,
+    AobModule {
+        module: String,
+        pattern: String,
+        #[serde(default)]
+        protection: Option<String>,
+    },
     Add {
         row: usize,
         name: String,
@@ -315,6 +322,32 @@ impl State {
                 let hits = match target()? {
                     Target::Image(m) => m.query(request, before, &progress)?,
                     Target::Linux { session, .. } => session.query(request, before, &progress)?,
+                };
+                let response = json!({"context":context,"count":hits.rows.len(),"matches":hits.rows.iter().take(256).collect::<Vec<_>>()});
+                self.snapshot = None;
+                self.matches = Some(hits);
+                return Ok(response);
+            }
+            Modules => {
+                let modules = match target()? {
+                    Target::Image(m) => m.modules(),
+                    Target::Linux { session, .. } => session.modules()?,
+                };
+                return Ok(json!({"context": context, "modules": modules}));
+            }
+            AobModule {
+                module,
+                pattern,
+                protection,
+            } => {
+                let protection = protection.as_deref().unwrap_or("");
+                let hits = match target()? {
+                    Target::Image(m) => {
+                        m.aob_scan_module(&module, &pattern, protection, &progress)?
+                    }
+                    Target::Linux { session, .. } => {
+                        session.aob_scan_module(&module, &pattern, protection, &progress)?
+                    }
                 };
                 let response = json!({"context":context,"count":hits.rows.len(),"matches":hits.rows.iter().take(256).collect::<Vec<_>>()});
                 self.snapshot = None;

@@ -18,6 +18,9 @@ static RESERVE: AtomicI32 = AtomicI32::new(612_345_678);
 #[repr(align(4096))]
 struct Page([u8; 4096]);
 static READ_ONLY: Page = Page([0x56; 4096]);
+static MODULE_MARKER: [u8; 16] = [
+    0xDE, 0xAD, 0x42, 0x19, 0x7E, 0xC3, 0x55, 0xA8, 0x11, 0x9F, 0x6B, 0x04, 0xE2, 0x3C, 0x8D, 0x77,
+];
 
 // Start the four-byte value exactly one byte after a four-byte boundary.
 #[repr(align(4))]
@@ -53,6 +56,7 @@ struct Samples {
     odd: Odd,
     middle: AtomicUsize,
     root: usize,
+    bigbuf: Option<Vec<u8>>,
     decay: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
 }
 
@@ -103,6 +107,60 @@ impl Samples {
             }
             ["TOUCH"] => {
                 touch()?;
+                return Some("OK".into());
+            }
+            ["BIGBUF"] => {
+                const BOUNDARY: usize = 4 * 1024 * 1024;
+                const BIG_LEN: usize = 6 * 1024 * 1024;
+                const SECOND_LEN: usize = 512 * 1024;
+                const BOUNDARY_PAT: [u8; 8] = [0x5E, 0xA1, 0x9C, 0x37, 0xD4, 0x82, 0x0F, 0xB6];
+                const SECOND_PAT: [u8; 8] = [0x6F, 0xB2, 0x4E, 0x91, 0xC8, 0x05, 0x7A, 0x3D];
+                const TRACKED: u32 = 0x1357_2468;
+
+                let mut buf = vec![0u8; BIG_LEN];
+                buf[BOUNDARY - 3..BOUNDARY + 5].copy_from_slice(&BOUNDARY_PAT);
+                buf[0x1000..0x1004].copy_from_slice(&TRACKED.to_le_bytes());
+                buf[BOUNDARY + 0x1000..BOUNDARY + 0x1004].copy_from_slice(&TRACKED.to_le_bytes());
+
+                // Read-only static data cannot share the heap buffer's writable
+                // mapping, even when the allocator merges neighboring blocks.
+                static SECOND: [u8; SECOND_LEN] = {
+                    let mut data = [0; SECOND_LEN];
+                    let mut i = 0;
+                    while i < SECOND_PAT.len() {
+                        data[0x2000 + i] = SECOND_PAT[i];
+                        i += 1;
+                    }
+                    data
+                };
+                let second = black_box(&SECOND);
+
+                let base = addr(&buf[0]);
+                let boundary_hit = addr(&buf[BOUNDARY - 3]);
+                let val_a = addr(&buf[0x1000]);
+                let val_b = addr(&buf[BOUNDARY + 0x1000]);
+                let second_base = addr(&second[0]);
+                let second_hit = addr(&second[0x2000]);
+
+                self.bigbuf = Some(buf);
+                return Some(
+                    json!({
+                        "base": format!("{base:#x}"),
+                        "len": BIG_LEN,
+                        "boundary_hit": format!("{boundary_hit:#x}"),
+                        "val_a": format!("{val_a:#x}"),
+                        "val_b": format!("{val_b:#x}"),
+                        "second_base": format!("{second_base:#x}"),
+                        "second_len": SECOND_LEN,
+                        "second_hit": format!("{second_hit:#x}"),
+                    })
+                    .to_string(),
+                );
+            }
+            ["BUMP_BIGBUF"] => {
+                let buf = self.bigbuf.as_mut()?;
+                let old = u32::from_le_bytes(buf[0x1000..0x1004].try_into().ok()?);
+                buf[0x1000..0x1004].copy_from_slice(&old.checked_add(1)?.to_le_bytes());
                 return Some("OK".into());
             }
             ["READ", name] => ("READ", *name, ""),
@@ -216,9 +274,11 @@ fn main() -> io::Result<()> {
         odd: Odd([0xAC, 0x78, 0x56, 0x34, 0x12]),
         middle: AtomicUsize::new(addr(&SCORE)),
         root: 0,
+        bigbuf: None,
         decay: None,
     });
     s.root = addr(&s.middle);
+    black_box(&MODULE_MARKER);
     let fields: std::collections::BTreeMap<_, _> = [
         ("score", addr(&SCORE)),
         ("i32", addr(&SCORE)),
@@ -241,6 +301,7 @@ fn main() -> io::Result<()> {
         ("utf16", addr(&s.utf16[0])),
         ("pattern", addr(&s.pattern)),
         ("readonly", addr(&READ_ONLY.0)),
+        ("marker", addr(&MODULE_MARKER)),
     ]
     .into_iter()
     .map(|(key, address)| (key, format!("{address:#x}")))
