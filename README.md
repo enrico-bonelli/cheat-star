@@ -26,7 +26,7 @@ Run `cargo build --locked --no-default-features --features gui` for the desktop 
 
 The editor keeps the source XML in memory. It escapes changes to field contents and reuses the original XML of each moved entry. Comments and extension nodes between entries keep their positions in the original container. New groups use the Cheat Engine `GroupHeader` format. The result is parsed again before writing. Unknown tags, hotkeys, embedded data and scripts outside the edited fields keep their original bytes. Fields containing nested markup or attributes are read-only.
 
-Lua and Auto Assembler previews display up to 8 KiB. The desktop app never executes scripts. Only an explicit `--run-lua` command evaluates Lua. Encrypted and binary tables are outside the current scope. Input limits are 64 MiB, one million XML nodes and 128 nested entry levels. DTDs are disabled.
+Lua and Auto Assembler previews display up to 8 KiB. The desktop app never executes scripts. Only an explicit `--run-lua` command or JSONL `run_lua` session request evaluates Lua (supporting `AOBScanUnique`, `AOBScanModuleUnique`, and `bit32` including `lrotate`/`rrotate` in live/extended sessions). Encrypted and binary tables are outside the current scope. Input limits are 64 MiB, one million XML nodes and 128 nested entry levels. DTDs are disabled.
 
 ## Development
 

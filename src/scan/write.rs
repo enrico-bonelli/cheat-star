@@ -102,6 +102,25 @@ impl Session {
         Ok(())
     }
 
+    /// Check whether `[address, address + count)` lies inside a single
+    /// writable mapping allowed by this session's `WritePolicy`.
+    pub(crate) fn can_write_span(&self, address: u64, count: usize) -> Result<bool> {
+        if self.mode != AccessMode::ReadWrite || address == 0 || count == 0 || count > MAX_WRITE {
+            return Ok(false);
+        }
+        let Some(end) = address.checked_add(count as u64) else {
+            return Ok(false);
+        };
+        self.process.check()?;
+        let ranges = super::writable_ranges(&self.process.maps()?, self.write_policy);
+        let index = ranges.partition_point(|r| r.end <= address);
+        let ok = ranges
+            .get(index)
+            .is_some_and(|r| r.start <= address && end <= r.end);
+        self.process.check()?;
+        Ok(ok)
+    }
+
     /// Encode a value according to `kind` and write it to `address`.
     pub fn write_value(&self, address: u64, kind: Kind, value: &str) -> Result<Vec<u8>> {
         ensure!(self.mode == AccessMode::ReadWrite, AccessError::ReadOnly);

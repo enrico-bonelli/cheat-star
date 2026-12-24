@@ -325,6 +325,42 @@ impl Session {
         Ok(results)
     }
 
+    /// Resolve a compiled base and pointer/offset chain against fresh
+    /// `/proc/<pid>/maps`, bypassing the 3-second `WatchMaps` cache.
+    fn resolve_compiled(
+        &self,
+        base: &Base,
+        steps: &[Step],
+        symbols: &BTreeMap<String, u64>,
+    ) -> Result<u64> {
+        self.process.check()?;
+        let maps = self.process.maps()?;
+        let ranges = super::mappings(&maps, true);
+        ensure!(!ranges.is_empty(), "No readable mappings");
+        let reader = Reader {
+            memory: &self.memory,
+            ranges: ranges.into(),
+            symbols,
+            modules: if !matches!(base, Base::Literal(_)) {
+                let discovered = super::modules::discover_modules(&self.memory, &maps);
+                Arc::new(super::modules::to_base_map(&discovered))
+            } else {
+                Arc::default()
+            },
+            width: self.pointer_width_in(&maps),
+        };
+        let at = location(
+            base,
+            steps,
+            reader.symbols,
+            Some(&reader.modules),
+            reader.width,
+            |at, buf| reader.read(at, buf),
+        )?;
+        self.process.check()?;
+        Ok(at)
+    }
+
     /// Resolve a watch against fresh `/proc/<pid>/maps`, bypassing the 3-second
     /// `WatchMaps` cache used by read-only `observe()`.
     pub(super) fn resolve_watch_fresh(
@@ -332,6 +368,77 @@ impl Session {
         watch: &Watch,
         symbols: &BTreeMap<String, u64>,
     ) -> Result<u64> {
+        self.resolve_compiled(&watch.base, &watch.steps, symbols)
+    }
+
+    /// Resolve a standalone address expression against fresh live process maps.
+    pub fn resolve_expression(
+        &self,
+        expr: &str,
+        symbols: &BTreeMap<String, u64>,
+        aliases: &BTreeMap<String, String>,
+    ) -> Result<u64> {
+        let mut offline = Offline::default();
+        offline.symbols.clone_from(symbols);
+        offline.aliases.clone_from(aliases);
+        crate::Table::empty().live_address(OfflineTarget::Expression(expr), &offline, self)
+    }
+
+    /// Format a live address as an exact symbol, `module+offset`, or padded hex.
+    pub fn describe_address(
+        &self,
+        address: u64,
+        include_modules: bool,
+        include_symbols: bool,
+        symbols: &BTreeMap<String, u64>,
+        display_names: &BTreeMap<String, String>,
+    ) -> Result<String> {
+        self.process.check()?;
+        let maps = self.process.maps()?;
+        if self.pointer_width_in(&maps) == Some(4) && address > u32::MAX as u64 {
+            anyhow::bail!("Address exceeds target pointer width");
+        }
+        if include_symbols
+            && address != 0
+            && let Some((key, _)) = symbols.iter().find(|&(_, &value)| value == address)
+        {
+            self.process.check()?;
+            return Ok(display_names.get(key).unwrap_or(key).clone());
+        }
+        if include_modules {
+            let modules = super::modules::discover_modules(&self.memory, &maps);
+            let end = modules.partition_point(|m| m.base <= address);
+            if let Some(m) = modules[..end]
+                .iter()
+                .rev()
+                .find(|m| address == m.base || (address >= m.base && address - m.base < m.size))
+            {
+                let key = m.name.to_ascii_lowercase();
+                let mut name = if !crate::compat::identifier(&key)
+                    || key.bytes().all(|b| b.is_ascii_hexdigit())
+                    || symbols.contains_key(&key)
+                {
+                    format!("\"{}\"", m.name)
+                } else {
+                    m.name.clone()
+                };
+                if address != m.base {
+                    name.push_str(&format!("+{:X}", address - m.base));
+                }
+                self.process.check()?;
+                return Ok(name);
+            }
+        }
+        self.process.check()?;
+        Ok(format!("{address:08X}"))
+    }
+
+    /// Read a live record value formatted identically to `MemoryImage::value`.
+    pub(crate) fn live_value(
+        &self,
+        watch: &Watch,
+        symbols: &BTreeMap<String, u64>,
+    ) -> Result<(String, Option<String>)> {
         self.process.check()?;
         let maps = self.process.maps()?;
         let ranges = super::mappings(&maps, true);
@@ -346,11 +453,7 @@ impl Session {
             } else {
                 Arc::default()
             },
-            width: if watch.steps.contains(&Step::Pointer) {
-                self.pointer_width_in(&maps)
-            } else {
-                None
-            },
+            width: self.pointer_width_in(&maps),
         };
         let at = location(
             &watch.base,
@@ -360,8 +463,33 @@ impl Session {
             reader.width,
             |at, buf| reader.read(at, buf),
         )?;
+        let mut buffer = [0u8; 4096];
+        let size = watch.bytes;
+        ensure!(
+            (1..=buffer.len()).contains(&size)
+                && (watch.kind.text() || size == watch.kind.width())
+                && (watch.kind != Kind::Utf16 || size.is_multiple_of(2)),
+            "Invalid data size"
+        );
+        reader.read(at, &mut buffer[..size])?;
         self.process.check()?;
-        Ok(at)
+        let data = &buffer[..size];
+        let kind = watch.kind;
+        let mode = watch.display;
+        let mut value = kind.format_as(data, mode);
+        if kind.text()
+            && let Some(end) = value.find('\0')
+        {
+            value.truncate(end);
+        }
+        let numeric = if kind == Kind::U64 {
+            Some(Kind::I64.format(data))
+        } else if mode == DisplayMode::Hex {
+            Some(kind.format(data))
+        } else {
+            None
+        };
+        Ok((value, numeric))
     }
 }
 

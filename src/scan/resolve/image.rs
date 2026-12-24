@@ -245,17 +245,12 @@ impl MemoryImage {
         if !span.contains(&at) {
             return None;
         }
-        let mut protect = if flags & 4 != 0 {
-            0x08
-        } else if flags & 2 != 0 {
-            0x04
-        } else {
-            0x02
-        };
-        if flags & 1 != 0 {
-            protect <<= 4;
-        }
-        Some((span.start, span.end - span.start, protect, *kind))
+        Some((
+            span.start,
+            span.end - span.start,
+            crate::scan::protect_from_flags(*flags),
+            *kind,
+        ))
     }
 
     pub(crate) fn available(&self, at: u64) -> Option<&[u8]> {

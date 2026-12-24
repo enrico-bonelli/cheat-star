@@ -165,6 +165,55 @@ fn replay(mut cmd: Command) {
         .remove(0)
         .unwrap();
     assert_eq!((reading.location, reading.value), (score, "1236".into()));
+
+    // Verify live Lua bridge against the Windows PE process under Wine/Proton.
+    let is64 = width == 8;
+    let lua_ro = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+assert(getOpenedProcessID() > 0)
+assert(targetIs64Bit() == {is64})
+local found = false
+for _, m in ipairs(enumModules()) do
+  if m.Name:lower() == '{exe_basename_lower}' then found = true end
+end
+assert(found, 'PE module missing in enumModules()')
+assert(readInteger(0x{score:X}) == 1236)
+assert(writeInteger == nil)
+print('wine-ro-ok')
+]]></LuaScript></CheatTable>"#,
+        exe_basename_lower = exe_basename.to_ascii_lowercase(),
+    ))
+    .unwrap();
+    let ro_run = lua_ro
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&session),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ro_run.output, ["wine-ro-ok"]);
+
+    let lua_rw = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+assert(getOpenedProcessID() > 0)
+assert(readInteger(0x{score:X}) == 1236)
+assert(writeInteger(0x{score:X}, 4321))
+assert(readInteger(0x{score:X}) == 4321)
+print('wine-rw-ok')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let rw_run = lua_rw
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&writable),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rw_run.output, ["wine-rw-ok"]);
+    assert_eq!(rw_run.writes.unwrap().bytes, 4);
+    child.stdin.as_mut().unwrap().write_all(b"i").unwrap();
+    assert_eq!(read(), 4322);
+    eprintln!("Verified live Lua read/write bridge on {exe_basename}");
+
     child.stdin.take().unwrap().write_all(b"q").unwrap();
     assert!(child.wait().unwrap().success());
     assert!(session.observe(&[&watch], &Default::default()).is_err());

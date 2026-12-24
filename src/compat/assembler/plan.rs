@@ -8,7 +8,9 @@ pub(super) use local::literal;
 pub use local::{LocalLayout, LocalMemory, LocalModel};
 mod symbols;
 pub use super::defines::Definition;
-pub(crate) use super::defines::{ConditionError, Conditions, ImageAction, ImagePlan, ImageStep};
+pub(crate) use super::defines::{
+    ConditionError, Conditions, ImageAction, ImagePlan, ImageStep, PlanSource,
+};
 use super::defines::{Scope, is_define};
 use super::{Event, Phase, Registration, Script, identifier, names_valid};
 use crate::{

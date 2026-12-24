@@ -1,10 +1,12 @@
 //! A bounded read-only view over readable mappings.
-use super::{Kind, MemoryImage, Session};
-use anyhow::{Context, Result};
+use super::{AccessError, Kind, MemoryImage, Session, Source};
+use anyhow::{Context, Result, ensure};
 use std::{fs::File, ops::Range, os::unix::fs::FileExt};
 
 pub const ROW_BYTES: usize = 16;
 pub const VIEW_BYTES: usize = 12 * ROW_BYTES;
+pub const MAX_READ: usize = 1024 * 1024;
+const MAX_AVAILABLE_READ: usize = 65536;
 
 /// A snapshot from one refresh. Keep the readable intervals distinct, even
 /// when two mappings are adjacent. A value must fit in one mapping.
@@ -14,6 +16,26 @@ pub struct MemoryPage {
     readable: Vec<Range<usize>>,
 }
 
+/// Check whether `[start, end)` is contiguously covered by one or more adjacent
+/// sorted readable mappings (`prev.end == next.start`, with no gaps or excluded
+/// mappings in between).
+fn contiguously_covered(spans: impl IntoIterator<Item = Range<u64>>, start: u64, end: u64) -> bool {
+    let mut cursor = start;
+    for span in spans {
+        if span.end <= cursor {
+            continue;
+        }
+        if span.start > cursor {
+            return false;
+        }
+        cursor = span.end.min(end);
+        if cursor == end {
+            return true;
+        }
+    }
+    false
+}
+
 impl Session {
     pub fn memory_page(&self, start: u64) -> Result<MemoryPage> {
         self.process.check()?;
@@ -21,6 +43,61 @@ impl Session {
         let page = MemoryPage::read(&self.memory, &ranges, start)?;
         self.process.check()?;
         Ok(page)
+    }
+
+    /// Read an exact bounded byte span contiguously covered by one or more
+    /// adjacent readable mappings.
+    pub fn read_bytes(&self, address: u64, count: usize) -> Result<Vec<u8>> {
+        ensure!(
+            (1..=MAX_READ).contains(&count),
+            "Read size must be 1–{MAX_READ} bytes"
+        );
+        let end = address
+            .checked_add(count as u64)
+            .context("Address overflow")?;
+        ensure!(address != 0, AccessError::Missing(address));
+        self.process.check()?;
+        let maps = self.process.maps()?;
+        let mapped = contiguously_covered(super::readable(&maps).map(|r| r.span), address, end);
+        ensure!(mapped, AccessError::Missing(address));
+        let mut buffer = vec![0u8; count];
+        Source::fill(&self.memory, &mut buffer, address)
+            .map_err(|e| super::access::classify_at(e.into(), address))?;
+        self.process.check()?;
+        Ok(buffer)
+    }
+
+    /// Read up to `limit` (capped at 65,536) bytes from the readable mapping
+    /// containing `address`, returning `Ok(None)` when `address` is unmapped.
+    pub fn read_available(&self, address: u64, limit: usize) -> Result<Option<Vec<u8>>> {
+        let cap = limit.min(MAX_AVAILABLE_READ);
+        ensure!(cap > 0, "Expected 1..{MAX_AVAILABLE_READ} bytes");
+        if address == 0 {
+            return Ok(None);
+        }
+        self.process.check()?;
+        let maps = self.process.maps()?;
+        let Some(region) = super::readable(&maps).find(|r| r.span.contains(&address)) else {
+            self.process.check()?;
+            return Ok(None);
+        };
+        let len = (region.span.end - address).min(cap as u64) as usize;
+        let mut buffer = vec![0u8; len];
+        Source::fill(&self.memory, &mut buffer, address)
+            .map_err(|e| super::access::classify_at(e.into(), address))?;
+        self.process.check()?;
+        Ok(Some(buffer))
+    }
+
+    /// Return `(base, size, flags, kind)` for the readable region containing `address`.
+    pub fn region_at(&self, address: u64) -> Result<Option<(u64, u64, u8, u32)>> {
+        self.process.check()?;
+        let maps = self.process.maps()?;
+        let found = super::readable(&maps)
+            .find(|r| r.span.contains(&address))
+            .map(|r| (r.span.start, r.span.end - r.span.start, r.flags, r.kind));
+        self.process.check()?;
+        Ok(found)
     }
 }
 
@@ -173,5 +250,31 @@ mod tests {
         assert!(page.preview(last, Kind::U16).is_none());
         assert!(page.preview(last, Kind::Utf16).is_none());
         assert_eq!(page.byte(last + 1), None);
+    }
+
+    #[test]
+    fn contiguously_covered_accepts_adjacent_readable_mappings_and_rejects_gaps_or_devices() {
+        let maps = "\
+1000-2000 rw-p 0 00:00 0
+2000-3000 r--p 0 00:00 0
+3000-4000 r-xp 0 00:00 0
+4000-5000 ---p 0 00:00 0
+5000-6000 rw-p 0 00:00 0
+6000-7000 rw-p 0 00:00 1 /dev/example
+7000-8000 rw-p 0 00:00 0
+9000-a000 rw-p 0 00:00 0";
+        let spans = || crate::scan::readable(maps).map(|r| r.span);
+        // Single mapping and multi-mapping contiguous readable spans succeed.
+        assert!(contiguously_covered(spans(), 0x1000, 0x1008));
+        assert!(contiguously_covered(spans(), 0x1ffc, 0x2004));
+        assert!(contiguously_covered(spans(), 0x1ffc, 0x3004));
+        assert!(contiguously_covered(spans(), 0x1000, 0x4000));
+        // Crossing into ---p, /dev/*, or a gap is rejected.
+        assert!(!contiguously_covered(spans(), 0x3ffc, 0x4004));
+        assert!(!contiguously_covered(spans(), 0x3ffc, 0x5004));
+        assert!(!contiguously_covered(spans(), 0x5ffc, 0x6004));
+        assert!(!contiguously_covered(spans(), 0x5ffc, 0x7004));
+        assert!(!contiguously_covered(spans(), 0x7ffc, 0x9004));
+        assert!(!contiguously_covered(spans(), 0x0ffc, 0x1004));
     }
 }

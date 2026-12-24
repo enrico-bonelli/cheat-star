@@ -20,8 +20,8 @@ fn write_json(value: &impl serde::Serialize) {
     }
 }
 
-fn deadline() -> std::sync::mpsc::Sender<()> {
-    let seconds = match std::env::var_os("CHEAT_STAR_LUA_TIMEOUT") {
+fn lua_timeout_seconds() -> u64 {
+    match std::env::var_os("CHEAT_STAR_LUA_TIMEOUT") {
         None => 5,
         Some(v) => v
             .to_str()
@@ -31,13 +31,26 @@ fn deadline() -> std::sync::mpsc::Sender<()> {
                 eprintln!("CHEAT_STAR_LUA_TIMEOUT must be 1..3600 seconds");
                 std::process::exit(2)
             }),
-    };
+    }
+}
+
+fn deadline(
+    seconds: u64,
+    launched: std::sync::Arc<std::sync::Mutex<Option<cheat_star::scan::Launched>>>,
+) -> std::sync::mpsc::Sender<()> {
     let (done, wait) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
+        // Give cooperative cancellation a brief grace window to return cleanly
+        // and reap the child before the hard watchdog forces process exit.
+        let hard_limit =
+            std::time::Duration::from_secs(seconds) + std::time::Duration::from_millis(500);
         if matches!(
-            wait.recv_timeout(std::time::Duration::from_secs(seconds)),
+            wait.recv_timeout(hard_limit),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ) {
+            if let Some(mut child) = launched.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = child.stop();
+            }
             eprintln!("Lua wall time limit exceeded");
             std::process::exit(1);
         }
@@ -54,7 +67,7 @@ pub fn dispatch() -> Action {
         ""
     };
     let usage = format!(
-        "Usage: cheat-star {desktop}--session (--pid PID [--allow-write] | --image IMAGE.json | --launch [--allow-write] -- PROGRAM [ARGS...]) | --capabilities TABLE.CT [--memory IMAGE.json] | --check-table TABLE.CT | --check-aa TABLE.CT [--memory IMAGE.json] | --check-mixed TABLE.CT [--local-data] | --check-hotkeys TABLE.CT | --check-lua TABLE.CT | --audit-lua TABLE.CT... | --run-lua TABLE.CT [ID[@ENTRY]] [--memory IMAGE.json [--simulate-writes]] [--allow-record ID[@ENTRY]]... [--local-data ID[@ENTRY]]... [--allow-hotkey ID[@ENTRY]]... [--advance-ms N] [--responses INPUT.json] | --compare-tables BEFORE.CT AFTER.CT | --version | --help\nCHEAT_STAR_LUA_TIMEOUT sets the watchdog in seconds (1..3600, default 5)"
+        "Usage: cheat-star {desktop}--session (--pid PID [--allow-write] | --image IMAGE.json | --launch [--allow-write] -- PROGRAM [ARGS...]) | --capabilities TABLE.CT [--memory IMAGE.json] | --check-table TABLE.CT | --check-aa TABLE.CT [--memory IMAGE.json] | --check-mixed TABLE.CT [--local-data] | --check-hotkeys TABLE.CT | --check-lua TABLE.CT | --audit-lua TABLE.CT... | --run-lua TABLE.CT [ID[@ENTRY]] [--memory IMAGE.json [--simulate-writes] | --pid PID [--allow-write] | --launch [--allow-write] -- PROGRAM [ARGS...]] [--allow-record ID[@ENTRY]]... [--local-data ID[@ENTRY]]... [--allow-hotkey ID[@ENTRY]]... [--advance-ms N] [--responses INPUT.json] | --compare-tables BEFORE.CT AFTER.CT | --version | --help\nCHEAT_STAR_LUA_TIMEOUT sets the watchdog in seconds (1..3600, default 5)"
     );
     let path = match first.as_deref().and_then(|arg| arg.to_str()) {
         Some("--session") => {
@@ -279,18 +292,26 @@ pub fn dispatch() -> Action {
             let id = args
                 .next_if(|v| {
                     v != "--memory"
+                        && v != "--pid"
+                        && v != "--launch"
+                        && v != "--allow-write"
                         && v != "--allow-record"
                         && v != "--local-data"
                         && v != "--allow-hotkey"
                         && v != "--advance-ms"
                         && v != "--simulate-writes"
                         && v != "--responses"
+                        && v != "--"
                 })
                 .map(parse_id);
             let mut allowed = Vec::new();
             let mut hotkeys = Vec::new();
             let mut advance = None;
             let mut memory = None;
+            let mut pid: Option<u32> = None;
+            let mut launch = false;
+            let mut launch_cmd: Option<(std::ffi::OsString, Vec<std::ffi::OsString>)> = None;
+            let mut allow_write = false;
             let mut simulate = false;
             let mut local_data = Vec::new();
             let mut responses = None;
@@ -299,7 +320,34 @@ pub fn dispatch() -> Action {
                     simulate = true;
                     continue;
                 }
+                if flag == "--allow-write" && !allow_write {
+                    allow_write = true;
+                    continue;
+                }
+                if flag == "--launch" && !launch {
+                    launch = true;
+                    continue;
+                }
+                if flag == "--" && launch && launch_cmd.is_none() {
+                    let Some(program) = args.next() else {
+                        eprintln!("{usage}");
+                        std::process::exit(2);
+                    };
+                    launch_cmd = Some((program, args.collect()));
+                    break;
+                }
                 match args.next() {
+                    Some(value) if flag == "--pid" && pid.is_none() => {
+                        pid = Some(
+                            value
+                                .to_str()
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .unwrap_or_else(|| {
+                                    eprintln!("Expected PID");
+                                    std::process::exit(2);
+                                }),
+                        );
+                    }
                     Some(value) if flag == "--advance-ms" && advance.is_none() => {
                         advance = Some(
                             value
@@ -332,18 +380,46 @@ pub fn dispatch() -> Action {
                     }
                 }
             }
+            if launch && launch_cmd.is_none() {
+                eprintln!("{usage}");
+                std::process::exit(2);
+            }
+            if memory.is_some() && (pid.is_some() || launch) {
+                eprintln!("--memory cannot be combined with --pid or --launch");
+                std::process::exit(2);
+            }
+            if pid.is_some() && launch {
+                eprintln!("--pid cannot be combined with --launch");
+                std::process::exit(2);
+            }
+            if simulate && (pid.is_some() || launch) {
+                eprintln!("--simulate-writes cannot be combined with --pid or --launch");
+                std::process::exit(2);
+            }
+            if allow_write && memory.is_some() {
+                eprintln!("--allow-write cannot be used with --memory");
+                std::process::exit(2);
+            }
+            if allow_write && pid.is_none() && !launch {
+                eprintln!("--allow-write requires --pid or --launch");
+                std::process::exit(2);
+            }
             if !allowed.is_empty() && id.is_none() && hotkeys.is_empty() {
                 eprintln!("--allow-record requires a root or --allow-hotkey");
                 std::process::exit(2);
             }
-            if !local_data.is_empty() && (memory.is_some() || simulate) {
-                eprintln!("--local-data cannot be combined with --memory or --simulate-writes");
+            if !local_data.is_empty() && (memory.is_some() || simulate || pid.is_some() || launch) {
+                eprintln!(
+                    "--local-data cannot be combined with --memory, --simulate-writes, --pid, or --launch"
+                );
                 std::process::exit(2);
             }
             if simulate && memory.is_none() {
                 eprintln!("--simulate-writes requires --memory IMAGE.json");
                 std::process::exit(2);
             }
+            // Validate timeout before spawning any child process.
+            let timeout_seconds = lua_timeout_seconds();
             let responses = responses.map(|file| {
                 cheat_star::lua::Responses::open(&file).unwrap_or_else(|e| {
                     eprintln!("{}: {e:#}", file.display());
@@ -360,22 +436,62 @@ pub fn dispatch() -> Action {
                 eprintln!("{}: {e:#}", path.display());
                 std::process::exit(1);
             });
-            // The instruction hook cannot interrupt a long native library call.
-            // Keep a wall-clock deadline in this standalone command only.
-            let done = deadline();
+            let mode = if allow_write {
+                cheat_star::scan::AccessMode::ReadWrite
+            } else {
+                cheat_star::scan::AccessMode::ReadOnly
+            };
+            let launched = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let live = if let Some(pid) = pid {
+                let session = cheat_star::scan::Process::by_pid(pid)
+                    .and_then(|p| p.attach_mode(mode))
+                    .unwrap_or_else(|e| {
+                        eprintln!("{e:#}");
+                        std::process::exit(1);
+                    });
+                Some(session)
+            } else if let Some((program, program_args)) = launch_cmd {
+                let mut child = cheat_star::scan::Launched::command(&program, &program_args)
+                    .unwrap_or_else(|e| {
+                        eprintln!("{e:#}");
+                        std::process::exit(1);
+                    });
+                let session = match child.attach_mode(mode) {
+                    Ok(session) => session,
+                    Err(e) => {
+                        let _ = child.stop();
+                        eprintln!("{e:#}");
+                        std::process::exit(1);
+                    }
+                };
+                *launched.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+                Some(session)
+            } else {
+                None
+            };
+            // Cooperative cancellation runs at `timeout_seconds`, with a detached
+            // hard watchdog slightly after in case an OS call blocks.
+            let done = deadline(timeout_seconds, launched.clone());
             let result = table.run_lua_with_local_data(
                 cheat_star::lua::Session {
                     id,
                     image: image.as_ref(),
+                    live: live.as_ref(),
                     allowed: &allowed,
                     hotkeys: &hotkeys,
                     advance_ms: advance.unwrap_or(0),
                     simulate,
+                    extended_stdlib: live.is_some(),
                     responses: responses.as_ref(),
+                    timeout: Some(std::time::Duration::from_secs(timeout_seconds)),
                 },
                 &local_data,
             );
             drop(done);
+            drop(live);
+            if let Some(mut child) = launched.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = child.stop();
+            }
             match result {
                 Ok(run) => write_json(&run),
                 Err(e) => {

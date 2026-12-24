@@ -1,5 +1,5 @@
 //! XML actions are selected by stable record slot, never by display order.
-use super::{DisplayMode, Kind, MemoryImage};
+use super::{DisplayMode, Kind, backend::Backend};
 use crate::record::{Hotkey, Layout};
 use anyhow::{Context, Result, ensure};
 
@@ -74,7 +74,7 @@ fn operand(binding: &Hotkey, layout: Layout) -> Result<String> {
 pub(super) fn encode(
     binding: &Hotkey,
     layout: Layout,
-    memory: &MemoryImage,
+    backend: &Backend<'_>,
     at: u64,
 ) -> Result<Vec<u8>> {
     numeric(layout)?;
@@ -83,10 +83,10 @@ pub(super) fn encode(
     if binding.action == Some(5) {
         return kind.encode(&value);
     }
-    let bytes = memory
-        .bytes(at, kind.width())
+    let bytes = backend
+        .read_bytes_required(at, kind.width())
         .context("Missing hotkey value")?;
-    let old = kind.format(bytes);
+    let old = kind.format(&bytes);
     let add = binding.action == Some(6);
     let next = if matches!(kind, Kind::F32 | Kind::F64) {
         let x = old.parse::<f64>()?;

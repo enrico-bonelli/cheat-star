@@ -15,7 +15,20 @@ use std::{
     io::{self, BufRead, Read, Write},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
+
+fn lua_timeout() -> Result<Duration> {
+    let secs = match std::env::var_os("CHEAT_STAR_LUA_TIMEOUT") {
+        None => 5,
+        Some(v) => v
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| (1..=3600).contains(n))
+            .context("CHEAT_STAR_LUA_TIMEOUT must be 1..3600 seconds")?,
+    };
+    Ok(Duration::from_secs(secs))
+}
 
 pub enum Start {
     Image(PathBuf),
@@ -122,6 +135,13 @@ enum Command {
     },
     Unfreeze {
         entry: Option<usize>,
+    },
+    RunLua {
+        record: Option<String>,
+        #[serde(default)]
+        allow_records: Vec<String>,
+        #[serde(default)]
+        advance_ms: Option<u32>,
     },
     Save {
         path: PathBuf,
@@ -462,6 +482,44 @@ impl State {
                 };
                 return Ok(json!({"frozen": frozen}));
             }
+            RunLua {
+                record,
+                allow_records,
+                advance_ms,
+            } => {
+                let timeout = Some(lua_timeout()?);
+                let doc = document()?;
+                let id = record
+                    .as_deref()
+                    .map(str::parse::<cheat_star::lua::RecordSelector>)
+                    .transpose()?;
+                let allowed: Vec<cheat_star::lua::RecordSelector> = allow_records
+                    .iter()
+                    .map(|s| s.parse())
+                    .collect::<Result<_, _>>()?;
+                let run = match target()? {
+                    Target::Linux { session, .. } => {
+                        doc.run_lua_selected(cheat_star::lua::Session {
+                            id,
+                            live: Some(session.as_ref()),
+                            allowed: &allowed,
+                            advance_ms: advance_ms.unwrap_or(0),
+                            extended_stdlib: true,
+                            timeout,
+                            ..Default::default()
+                        })?
+                    }
+                    Target::Image(image) => doc.run_lua_selected(cheat_star::lua::Session {
+                        id,
+                        image: Some(image),
+                        allowed: &allowed,
+                        advance_ms: advance_ms.unwrap_or(0),
+                        timeout,
+                        ..Default::default()
+                    })?,
+                };
+                return Ok(serde_json::to_value(&run)?);
+            }
             Save { path } => {
                 self.table = Some(document()?.save_copy(&path)?);
                 return Ok(json!({"saved":true}));
@@ -552,6 +610,7 @@ pub fn session(start: Start) -> Result<()> {
         let reply = result.unwrap_or_else(|e| {
             let code = e
                 .downcast_ref::<AccessError>()
+                .or_else(|| e.chain().find_map(|c| c.downcast_ref::<AccessError>()))
                 .map(AccessError::code)
                 .unwrap_or("request");
             if let Some(Target::Linux { session, .. }) = &state.target

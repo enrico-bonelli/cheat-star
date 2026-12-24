@@ -1,6 +1,6 @@
-//! Reverse lookups are scoped to one offline run. Reuse resolved definitions
+//! Reverse lookups are scoped to one Lua run. Reuse resolved definitions
 //! until a write, registration change or different set of AA aliases.
-use super::{MemoryImage, Offline, OfflineTarget, Table, identifier};
+use super::{MemoryImage, Offline, OfflineTarget, Table, backend::Backend, identifier};
 use mlua::{Error, Lua};
 use std::collections::BTreeMap;
 
@@ -30,7 +30,7 @@ impl Names {
         &mut self,
         table: &Table,
         state: &Offline,
-        image: Option<&MemoryImage>,
+        backend: Option<&Backend<'_>>,
         at: u64,
     ) -> mlua::Result<Option<String>> {
         if self.reverse.is_none() || self.aliases != state.aliases {
@@ -51,9 +51,11 @@ impl Names {
                 if !identifier(key) || key.bytes().all(|b| b.is_ascii_hexdigit()) {
                     continue;
                 }
-                if let Ok(value) =
-                    table.offline_address(OfflineTarget::Expression(key), state, image)
-                {
+                let resolved = match backend {
+                    Some(b) => b.resolve(table, OfflineTarget::Expression(key), state),
+                    None => table.offline_address(OfflineTarget::Expression(key), state, None),
+                };
+                if let Ok(value) = resolved {
                     reverse
                         .entry(value)
                         .or_insert_with(|| table.symbol_spellings.get(key).unwrap_or(key).clone());
@@ -69,22 +71,35 @@ impl Names {
         &mut self,
         table: &Table,
         state: &Offline,
-        image: Option<&MemoryImage>,
+        backend: Option<&Backend<'_>>,
         at: u64,
         modules: bool,
         symbols: bool,
     ) -> mlua::Result<String> {
-        if image.is_some_and(|m| m.width == 4 && at > u32::MAX as u64) {
-            return Err(Error::runtime("Address exceeds image pointer width"));
+        if let Some(b) = backend {
+            let width = b.width().map_err(Error::external)?;
+            if width == 4 && at > u32::MAX as u64 {
+                return Err(Error::runtime(if b.is_live() {
+                    "Address exceeds target pointer width"
+                } else {
+                    "Address exceeds image pointer width"
+                }));
+            }
         }
         if symbols
             && at != 0
-            && let Some(name) = self.exact(table, state, image, at)?
+            && let Some(name) = self.exact(table, state, backend, at)?
         {
             return Ok(name);
         }
-        if modules && let Some(m) = image.and_then(|m| m.module_at(at)) {
-            let key = m.name.to_ascii_lowercase();
+        if modules
+            && let Some((mod_name, base)) = backend
+                .map(|b| b.module_at(at))
+                .transpose()
+                .map_err(Error::external)?
+                .flatten()
+        {
+            let key = mod_name.to_ascii_lowercase();
             // Quoting forces module resolution when a name could also be
             // hexadecimal, an expression or a symbol in the current scope.
             let mut name = if !identifier(&key)
@@ -93,12 +108,12 @@ impl Names {
                 || state.aliases.contains_key(&key)
                 || state.symbols.contains_key(&key)
             {
-                format!("\"{}\"", m.name)
+                format!("\"{mod_name}\"")
             } else {
-                m.name.clone()
+                mod_name
             };
-            if at != m.base {
-                name.push_str(&format!("+{:X}", at - m.base));
+            if at != base {
+                name.push_str(&format!("+{:X}", at - base));
             }
             return Ok(name);
         }

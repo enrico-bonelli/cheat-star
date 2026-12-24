@@ -11,6 +11,109 @@ local env = {
   vtAutoAssembler = 11, vtPointer = 12, vtCustom = 13, vtCodePageString = 16,
 }
 string.dump = nil
+if host.extendedStdlib then
+  env.setmetatable = setmetatable
+  env.getmetatable = getmetatable
+  env.rawset = rawset
+  env.rawlen = rawlen
+  local osClock = host.clockSeconds
+  env.os = setmetatable({}, {
+    __index = { clock = osClock },
+    __newindex = function() error('Read-only os table', 2) end,
+    __metatable = false,
+  })
+  local toInt = math.tointeger
+  local function u32(v)
+    local n = toInt(v)
+    if not n then error('Expected integer bit32 operand', 3) end
+    return n & 0xFFFFFFFF
+  end
+  local function shiftAmt(d)
+    local n = toInt(d)
+    if not n then error('Expected integer shift amount', 3) end
+    return n
+  end
+  local b32 = {}
+  function b32.bnot(x) return (~u32(x)) & 0xFFFFFFFF end
+  function b32.band(...)
+    local acc = 0xFFFFFFFF
+    for i = 1, select('#', ...) do acc = acc & u32(select(i, ...)) end
+    return acc
+  end
+  function b32.bor(...)
+    local acc = 0
+    for i = 1, select('#', ...) do acc = acc | u32(select(i, ...)) end
+    return acc
+  end
+  function b32.bxor(...)
+    local acc = 0
+    for i = 1, select('#', ...) do acc = acc ~ u32(select(i, ...)) end
+    return acc
+  end
+  function b32.btest(...) return b32.band(...) ~= 0 end
+  function b32.lshift(x, disp)
+    x = u32(x)
+    disp = shiftAmt(disp)
+    if disp >= 32 or disp <= -32 then return 0 end
+    if disp < 0 then return x >> (-disp) end
+    return (x << disp) & 0xFFFFFFFF
+  end
+  function b32.rshift(x, disp)
+    x = u32(x)
+    disp = shiftAmt(disp)
+    if disp >= 32 or disp <= -32 then return 0 end
+    if disp < 0 then return (x << (-disp)) & 0xFFFFFFFF end
+    return x >> disp
+  end
+  function b32.arshift(x, disp)
+    x = u32(x)
+    disp = shiftAmt(disp)
+    if disp < 0 then return b32.lshift(x, -disp) end
+    if disp >= 32 then return (x >= 0x80000000) and 0xFFFFFFFF or 0 end
+    if x >= 0x80000000 then
+      return ((x >> disp) | (~(0xFFFFFFFF >> disp))) & 0xFFFFFFFF
+    end
+    return x >> disp
+  end
+  function b32.lrotate(x, disp)
+    x = u32(x)
+    disp = shiftAmt(disp) & 31
+    if disp == 0 then return x end
+    return ((x << disp) | (x >> (32 - disp))) & 0xFFFFFFFF
+  end
+  function b32.rrotate(x, disp)
+    x = u32(x)
+    disp = shiftAmt(disp) & 31
+    if disp == 0 then return x end
+    return ((x >> disp) | (x << (32 - disp))) & 0xFFFFFFFF
+  end
+  function b32.extract(n, field, width)
+    n = u32(n)
+    field = shiftAmt(field)
+    width = width == nil and 1 or shiftAmt(width)
+    if field < 0 or field > 31 or width < 1 or width > 32 or field + width > 32 then
+      error('bit32.extract field out of range', 2)
+    end
+    if width == 32 then return n end
+    return (n >> field) & ((1 << width) - 1)
+  end
+  function b32.replace(n, v, field, width)
+    n, v = u32(n), u32(v)
+    field = shiftAmt(field)
+    width = width == nil and 1 or shiftAmt(width)
+    if field < 0 or field > 31 or width < 1 or width > 32 or field + width > 32 then
+      error('bit32.replace field out of range', 2)
+    end
+    if width == 32 then return v end
+    local m = (1 << width) - 1
+    return ((n & ~(m << field)) | ((v & m) << field)) & 0xFFFFFFFF
+  end
+  env.bit32 = setmetatable({}, {
+    __index = b32,
+    __newindex = function() error('Read-only bit32 table', 2) end,
+    __metatable = false,
+  })
+end
 env._G = env
 local function checked(...)
   host.check()
@@ -22,7 +125,7 @@ env.xpcall = function(...) return checked(xpcall(...)) end
 -- functions under both first-letter spellings, including legacy names.
 local standard = {}
 for k in pairs(env) do standard[k] = true end
-env.getOpenedProcessID = function() return 0 end
+env.getOpenedProcessID = function() return host.pid or 0 end
 env.showMessage = function(...)
   local n = select('#', ...)
   if n > 0 then host.print('[showMessage] '..tostring(select(n, ...))) end
@@ -78,7 +181,12 @@ end
 
 if host.width then
   env.enumModules = function(pid)
-    if pid~=nil and pid~=0 then error('Process IDs unavailable offline', 2) end
+    if pid ~= nil and pid ~= 0 and pid ~= host.pid then
+      if host.pid and host.pid ~= 0 then
+        error('Unknown process ID', 2)
+      end
+      error('Process IDs unavailable offline', 2)
+    end
     return host.modules()
   end
   env.getMemoryRegion = function(value)
@@ -137,10 +245,9 @@ if host.width or host.localBytes then
   end
 end
 
--- Only explicit simulations have a patch function. It accepts bytes for
--- existing spans of the per-run image and cannot open a process or file.
+-- Only explicit simulations or writable live sessions have a patch function.
 if host.patch then
-  env.cheatStarSimulation = true
+  if host.simulation then env.cheatStarSimulation = true end
   local pack, char, unpack = string.pack, string.char, table.unpack
   local integer = math.tointeger
   local function patch(address, data)
@@ -679,4 +786,8 @@ for name, fn in pairs(env) do
   end
 end
 for name, fn in pairs(aliases) do env[name] = fn end
+for _, suffix in ipairs({'', 'Module', 'Unique', 'ModuleUnique'}) do
+  local fn = env['AOBScan'..suffix]
+  if fn then env['aobScan'..suffix] = fn end
+end
 return env, run

@@ -34,10 +34,17 @@ impl std::fmt::Display for AaBlocker {
         if self.lua_blocks == 0 {
             write!(f, "This record has no Lua block. ")?;
         }
-        write!(
-            f,
-            "Inspect with --check-aa. Image patterns need --memory and byte rows require --simulate-writes"
-        )
+        if *code == "read_only" {
+            write!(
+                f,
+                "Live session is read-only. Enable writes explicitly with --allow-write"
+            )
+        } else {
+            write!(
+                f,
+                "Inspect with --check-aa. Image patterns need --memory and byte rows require --simulate-writes"
+            )
+        }
     }
 }
 impl std::error::Error for AaBlocker {}
@@ -134,13 +141,48 @@ impl<'a> Plan<'a> {
         local_data: &[RecordSelector],
         inventory: Option<&mut crate::compat::plan::Report>,
     ) -> Result<Self> {
+        let progress = std::rc::Rc::new(crate::scan::Progress::default());
+        let offline_budget = std::rc::Rc::new(std::cell::RefCell::new(
+            crate::scan::offline::Budget::cancellable(&progress),
+        ));
+        let live_budget =
+            std::rc::Rc::new(std::cell::RefCell::new(crate::scan::LiveBudget::default()));
+        Self::prepare_with_context(
+            table,
+            options,
+            local_data,
+            inventory,
+            progress,
+            offline_budget,
+            live_budget,
+        )
+    }
+
+    pub(super) fn prepare_with_context<T: Copy + Into<RecordSelector>>(
+        table: &'a Table,
+        options: &Session<'_, T>,
+        local_data: &[RecordSelector],
+        inventory: Option<&mut crate::compat::plan::Report>,
+        progress: std::rc::Rc<crate::scan::Progress>,
+        offline_budget: std::rc::Rc<std::cell::RefCell<crate::scan::offline::Budget>>,
+        live_budget: std::rc::Rc<std::cell::RefCell<crate::scan::LiveBudget>>,
+    ) -> Result<Self> {
+        ensure!(
+            options.image.is_none() || options.live.is_none(),
+            "Cannot combine --memory with a live process"
+        );
+        ensure!(
+            !(options.live.is_some() && options.simulate),
+            "Cannot combine --simulate-writes with a live process"
+        );
         ensure!(
             local_data.len() <= 32,
             "At most 32 local data records are allowed"
         );
         ensure!(
-            local_data.is_empty() || (options.image.is_none() && !options.simulate),
-            "Local data cannot be combined with --memory or --simulate-writes"
+            local_data.is_empty()
+                || (options.image.is_none() && options.live.is_none() && !options.simulate),
+            "Local data cannot be combined with --memory, --simulate-writes, or a live process"
         );
         let (root, allowed, hotkeys) = (options.id, options.allowed, options.hotkeys);
         ensure!(hotkeys.len() <= 32, "At most 32 hotkey IDs are allowed");
@@ -197,11 +239,26 @@ impl<'a> Plan<'a> {
             .transpose()?;
         let mut inventory = inventory.or(fresh.as_mut());
         let mut local_bytes = 0u64;
-        let mut image = options.image.map(|memory| crate::compat::plan::ImagePlan {
-            memory,
-            simulate: options.simulate,
-            budget: Default::default(),
-        });
+        let writable = options.simulate || options.live.is_some_and(|s| s.is_writable());
+        let mut image = if let Some(memory) = options.image {
+            Some(crate::compat::plan::ImagePlan {
+                source: crate::compat::plan::PlanSource::Image(memory),
+                writable: options.simulate,
+                offline_budget,
+                live_budget,
+                progress,
+                abort: None,
+            })
+        } else {
+            options.live.map(|live| crate::compat::plan::ImagePlan {
+                source: crate::compat::plan::PlanSource::Live(live),
+                writable: live.is_writable(),
+                offline_budget,
+                live_budget,
+                progress,
+                abort: None,
+            })
+        };
         let mut plan = Self {
             locals: BTreeMap::new(),
             root: root.map(|(i, _)| i),
@@ -218,7 +275,7 @@ impl<'a> Plan<'a> {
                 let list = entry.hotkeys.as_deref().unwrap_or_default();
                 binding_count += list.len();
                 ensure!(binding_count <= 256, "Too many XML hotkeys");
-                bindings::validate(list, entry.script.is_some(), options.simulate, entry.layout)
+                bindings::validate(list, entry.script.is_some(), writable, entry.layout)
                     .map_err(|e| anyhow::anyhow!("Record #{id}: {e:#}"))?;
                 plan.hotkeys.insert(index);
                 if entry.script.is_none() && !requested.contains(&(index, id)) {
@@ -278,14 +335,27 @@ impl<'a> Plan<'a> {
                 plan.locals.insert(index, layout);
                 conditions
             } else if mixed {
-                table.image_conditions(source,image.as_mut()).map_err(|error|match error {
-                    ConditionError::Rejected(finding) => anyhow::Error::new(AaBlocker {
-                        finding, lua_blocks:blocks.len(), selector:format!("{id}@{index}"),
-                    }),
-                    ConditionError::Incomplete => anyhow::anyhow!(
-                        "Record #{id}@{index}: Incomplete Auto Assembler source. Inspect with --check-aa"
-                    ),
-                })?
+                table
+                    .image_conditions(source, image.as_mut())
+                    .map_err(|error| match error {
+                        ConditionError::Rejected(finding) => {
+                            let read_only = finding.code == "read_only";
+                            let err = anyhow::Error::new(AaBlocker {
+                                finding,
+                                lua_blocks: blocks.len(),
+                                selector: format!("{id}@{index}"),
+                            });
+                            if read_only {
+                                err.context(crate::scan::AccessError::ReadOnly)
+                            } else {
+                                err
+                            }
+                        }
+                        ConditionError::Incomplete => anyhow::anyhow!(
+                            "Record #{id}@{index}: Incomplete Auto Assembler source. Inspect with --check-aa"
+                        ),
+                        ConditionError::Aborted(err) => err,
+                    })?
             } else {
                 Conditions::default()
             };

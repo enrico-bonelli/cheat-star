@@ -3,22 +3,23 @@ use crate::{
     Table,
     compat::identifier,
     record::{self, Packed, StringOptions},
-    scan::{DisplayMode, Kind, MemoryImage, Offline, OfflineTarget},
+    scan::{DisplayMode, Kind, MemoryImage, Offline, OfflineTarget, Progress},
 };
 use anyhow::Result;
 use mlua::{Error, HookTriggers, Lua, VmState};
 use serde::Serialize;
 use std::{
-    borrow::Cow,
     cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::Rc,
     time::{Duration, Instant},
 };
 
+mod backend;
 mod bindings;
 mod capability;
 mod encoding;
+use backend::Backend;
 pub use capability::Capability;
 
 mod clock;
@@ -32,7 +33,7 @@ mod responses;
 pub use responses::Responses;
 mod search;
 mod streams;
-use crate::scan::offline::{Budget, Results};
+use crate::scan::offline::Budget;
 pub use clock::TimerReport;
 
 const MAX_LOG: usize = 32 * 1024;
@@ -71,11 +72,14 @@ fn is_zero(value: &usize) -> bool {
 pub struct Session<'a, T = u32> {
     pub id: Option<T>,
     pub image: Option<&'a MemoryImage>,
+    pub live: Option<&'a crate::scan::Session>,
     pub allowed: &'a [T],
     pub hotkeys: &'a [T],
     pub advance_ms: u32,
     pub simulate: bool,
+    pub extended_stdlib: bool,
     pub responses: Option<&'a Responses>,
+    pub timeout: Option<Duration>,
 }
 
 #[derive(Debug, Serialize)]
@@ -127,7 +131,11 @@ pub(super) fn globals(mode: super::Availability) -> mlua::Result<Vec<(String, bo
         Memory | Simulation => {
             host.set("width", 8)?;
             host.set("value", stub.clone())?;
+            host.set("aobModule", stub.clone())?;
+            host.set("aobUnique", stub.clone())?;
+            host.set("aobModuleUnique", stub.clone())?;
             if mode == Simulation {
+                host.set("simulation", true)?;
                 host.set("patch", stub.clone())?;
                 host.set("writeRecord", stub)?;
             }
@@ -152,12 +160,56 @@ pub(super) fn globals(mode: super::Availability) -> mlua::Result<Vec<(String, bo
     Ok(names)
 }
 
-fn check_limit(expired: bool) -> mlua::Result<()> {
-    if expired {
-        Err(Error::runtime("Lua instruction or time limit exceeded"))
-    } else {
-        Ok(())
+#[derive(Clone)]
+enum Fatal {
+    InstructionLimit,
+    WallTime,
+    PartialWrite {
+        address: u64,
+        written: usize,
+        total: usize,
+        detail: String,
+    },
+}
+
+impl Fatal {
+    fn to_lua_error(&self) -> Error {
+        match self {
+            Self::InstructionLimit => Error::runtime("Lua instruction or time limit exceeded"),
+            Self::WallTime => Error::runtime("Lua wall time limit exceeded"),
+            Self::PartialWrite { detail, .. } => Error::runtime(detail.clone()),
+        }
     }
+
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::InstructionLimit => anyhow::anyhow!("Lua instruction or time limit exceeded"),
+            Self::WallTime => anyhow::anyhow!("Lua wall time limit exceeded"),
+            Self::PartialWrite {
+                address,
+                written,
+                total,
+                detail,
+            } => anyhow::anyhow!("{detail}").context(crate::scan::AccessError::PartialWrite {
+                address,
+                written,
+                total,
+            }),
+        }
+    }
+}
+
+fn check_fatal(fatal: &RefCell<Option<Fatal>>, progress: &Progress) -> mlua::Result<()> {
+    if let Some(f) = fatal.borrow().as_ref() {
+        return Err(f.to_lua_error());
+    }
+    if progress.cancelled() {
+        let f = Fatal::WallTime;
+        let err = f.to_lua_error();
+        *fatal.borrow_mut() = Some(f);
+        return Err(err);
+    }
+    Ok(())
 }
 
 // These names deliberately bypass numeric, module and pointer resolution.
@@ -301,23 +353,101 @@ impl Table {
     ) -> Result<Run> {
         let Session {
             image,
+            live,
             advance_ms,
             simulate,
+            extended_stdlib,
             responses,
+            timeout,
             ..
         } = options;
+        anyhow::ensure!(
+            image.is_none() || live.is_none(),
+            "Cannot combine --memory with a live process"
+        );
+        anyhow::ensure!(
+            !(live.is_some() && simulate),
+            "Cannot combine --simulate-writes with a live process"
+        );
         anyhow::ensure!(
             !simulate || image.is_some(),
             "Simulated writes require an image"
         );
+        let timeout = timeout.unwrap_or_else(|| {
+            if live.is_some() {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(2)
+            }
+        });
+        let run_start = Instant::now();
+        let deadline = run_start
+            .checked_add(timeout)
+            .ok_or_else(|| anyhow::anyhow!("Lua timeout exceeds supported range"))?;
+        let progress = Rc::new(Progress::with_deadline(deadline));
+        let offline_budget = Rc::new(RefCell::new(Budget::cancellable(&progress)));
+        let live_budget = Rc::new(RefCell::new(crate::scan::LiveBudget::default()));
         let keys = responses.map_or(&[][..], |r| r.keys.as_slice());
         let clock = clock::Clock::new(advance_ms, keys)?;
-        let mut keyboard = None;
-        let plan = program::Plan::prepare_with_local_data(self, &options, local_data)?;
-        let local_banks = RefCell::new(BTreeMap::new());
-        if let Some(id) = plan.image_required_by() {
-            anyhow::ensure!(image.is_some(), "Record #{id}: AA assert requires --memory");
+        let plan = match program::Plan::prepare_with_context(
+            self,
+            &options,
+            local_data,
+            None,
+            progress.clone(),
+            offline_budget.clone(),
+            live_budget.clone(),
+        ) {
+            Ok(plan) => plan,
+            Err(err) => {
+                if progress.cancelled() {
+                    anyhow::bail!("Lua wall time limit exceeded");
+                }
+                return Err(err);
+            }
+        };
+        if progress.cancelled() {
+            anyhow::bail!("Lua wall time limit exceeded");
         }
+        if let Some(id) = plan.image_required_by() {
+            anyhow::ensure!(
+                image.is_some() || live.is_some(),
+                "Record #{id}: AA assert requires --memory"
+            );
+        }
+        let backend = match (image, live) {
+            (Some(m), None) => Some(Backend::image_with(m, progress.clone(), offline_budget)),
+            (None, Some(s)) => Some(Backend::live_with(s, progress.clone(), live_budget)),
+            (None, None) => None,
+            (Some(_), Some(_)) => unreachable!(),
+        };
+        self.execute_with_backend(
+            plan,
+            backend,
+            clock,
+            simulate,
+            extended_stdlib || live.is_some(),
+            responses,
+            run_start,
+            progress,
+            result,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_with_backend(
+        &self,
+        plan: program::Plan<'_>,
+        backend: Option<Backend<'_>>,
+        clock: clock::Clock,
+        simulate: bool,
+        extended: bool,
+        responses: Option<&Responses>,
+        run_start: Instant,
+        progress: Rc<Progress>,
+        result: Option<&mut Option<MemoryImage>>,
+    ) -> Result<Run> {
+        let local_banks = RefCell::new(BTreeMap::new());
         let lua = vm()?;
         let clock = lua.create_userdata(clock)?;
         let mut chunks = 0;
@@ -326,41 +456,81 @@ impl Table {
         let stack = RefCell::new(Vec::new());
         let offline = RefCell::new(Offline::default());
         let names = RefCell::new(lookup::Names::default());
-        let image = image.map(|m| RefCell::new(Cow::Borrowed(m)));
+        let writable = backend.as_ref().is_some_and(|b| b.is_writable(simulate));
         let writes = Cell::new(WriteReport::default());
+        let fatal = Rc::new(RefCell::new(None::<Fatal>));
         let patch = |at: u64, data: &[u8]| -> mlua::Result<()> {
+            if !writable {
+                return Err(Error::external(crate::scan::AccessError::ReadOnly));
+            }
+            check_fatal(&fatal, &progress)?;
             let mut report = writes.get();
             if report.operations >= 4096 || report.bytes + data.len() > 1024 * 1024 {
-                return Err(Error::runtime("Simulated write limit exceeded"));
+                return Err(Error::runtime(if simulate {
+                    "Simulated write limit exceeded"
+                } else {
+                    "Live write limit exceeded"
+                }));
             }
-            let memory = image
+            let memory = backend
                 .as_ref()
-                .ok_or_else(|| Error::runtime("Missing memory image"))?;
-            memory
-                .borrow_mut()
-                .to_mut()
-                .replace(at, data)
-                .map_err(Error::external)?;
-            report.operations += 1;
-            report.bytes += data.len();
-            names.borrow_mut().invalidate();
-            writes.set(report);
-            Ok(())
+                .ok_or_else(|| Error::runtime("Missing memory backend"))?;
+            match memory.write_bytes(at, data) {
+                Ok(()) => {
+                    report.operations += 1;
+                    report.bytes += data.len();
+                    names.borrow_mut().invalidate();
+                    writes.set(report);
+                    Ok(())
+                }
+                Err(err) => {
+                    if let Some(&crate::scan::AccessError::PartialWrite {
+                        address,
+                        written,
+                        total,
+                    }) = err.downcast_ref::<crate::scan::AccessError>()
+                    {
+                        report.operations += 1;
+                        report.bytes += written;
+                        names.borrow_mut().invalidate();
+                        writes.set(report);
+                        let detail = format!(
+                            "{err:#} (total writes recorded: {} ops, {} bytes)",
+                            report.operations, report.bytes
+                        );
+                        *fatal.borrow_mut() = Some(Fatal::PartialWrite {
+                            address,
+                            written,
+                            total,
+                            detail: detail.clone(),
+                        });
+                        return Err(Error::runtime(detail));
+                    }
+                    Err(Error::external(err))
+                }
+            }
         };
-        let resolve = |target: OfflineTarget<'_>| {
-            let memory = image.as_ref().map(RefCell::borrow);
-            self.offline_address(
-                target,
-                &offline.borrow(),
-                memory.as_deref().map(AsRef::as_ref),
-            )
-            .map_err(Error::external)
+        let resolve = |target: OfflineTarget<'_>| match &backend {
+            Some(memory) => memory
+                .resolve(self, target, &offline.borrow())
+                .map_err(Error::external),
+            None => self
+                .offline_address(target, &offline.borrow(), None)
+                .map_err(Error::external),
         };
         let mut output = Vec::new();
         let mut bytes = 0;
-        let expired = Rc::new(Cell::new(false));
-        lua.scope(|scope| {
+        let mut keyboard = None;
+        let scope_result = lua.scope(|scope| {
             let host = lua.create_table()?;
+            host.set("pid", backend.as_ref().map_or(0, Backend::pid))?;
+            if extended {
+                host.set("extendedStdlib", true)?;
+                host.set(
+                    "clockSeconds",
+                    scope.create_function(move |_, ()| Ok(run_start.elapsed().as_secs_f64()))?,
+                )?;
+            }
             if !plan.locals.is_empty() {
                 host.set(
                     "localState",
@@ -429,9 +599,12 @@ impl Table {
                     },
                 )?,
             )?;
+            let check_fatal_ref = fatal.clone();
+            let check_progress = progress.clone();
             host.set(
                 "check",
-                scope.create_function(|_, ()| check_limit(expired.get()))?,
+                scope
+                    .create_function(move |_, ()| check_fatal(&check_fatal_ref, &check_progress))?,
             )?;
             host.set(
                 "print",
@@ -452,11 +625,10 @@ impl Table {
             host.set(
                 "describe",
                 scope.create_function(|_, (at, modules, symbols): (u64, bool, bool)| {
-                    let memory = image.as_ref().map(RefCell::borrow);
                     names.borrow_mut().describe(
                         self,
                         &offline.borrow(),
-                        memory.as_deref().map(AsRef::as_ref),
+                        backend.as_ref(),
                         at,
                         modules,
                         symbols,
@@ -536,19 +708,46 @@ impl Table {
                     Ok(())
                 })?,
             )?;
-            if let Some(memory) = &image {
-                host.set("width", memory.borrow().width)?;
-                let mut budget = Budget::default();
+            if let Some(memory) = &backend {
+                host.set("width", memory.width().map_err(Error::external)?)?;
                 host.set(
                     "scan",
-                    scope.create_function_mut(
-                        move |_, (params, old): (mlua::Table, Option<mlua::AnyUserData>)| {
+                    scope.create_function(
+                        |_, (params, old): (mlua::Table, Option<mlua::AnyUserData>)| {
                             let request = search::request(params)?;
-                            let previous =
-                                old.as_ref().map(|u| u.borrow::<Results>()).transpose()?;
+                            let previous = old
+                                .as_ref()
+                                .map(|u| u.borrow::<search::ScanHits>())
+                                .transpose()?;
                             memory
-                                .borrow()
-                                .search(request, previous.as_deref(), &mut budget)
+                                .scan(request, previous.as_deref())
+                                .map_err(Error::external)
+                        },
+                    )?,
+                )?;
+                host.set(
+                    "aobUnique",
+                    scope.create_function(|_, params: mlua::Table| {
+                        let request = search::request(params)?;
+                        memory.aob_unique(request).map_err(Error::external)
+                    })?,
+                )?;
+                host.set(
+                    "aobModule",
+                    scope.create_function(
+                        |_, (module, pattern, protection): (String, String, String)| {
+                            memory
+                                .aob_module(&module, &pattern, &protection)
+                                .map_err(Error::external)
+                        },
+                    )?,
+                )?;
+                host.set(
+                    "aobModuleUnique",
+                    scope.create_function(
+                        |_, (module, pattern, protection): (String, String, String)| {
+                            memory
+                                .aob_module_unique(&module, &pattern, &protection)
                                 .map_err(Error::external)
                         },
                     )?,
@@ -556,34 +755,34 @@ impl Table {
                 host.set(
                     "hitValue",
                     scope.create_function(|_, (hits, i): (mlua::AnyUserData, usize)| {
-                        hits.borrow::<Results>()?
-                            .value(&memory.borrow(), i)
-                            .map_err(Error::external)
+                        let hits = hits.borrow::<search::ScanHits>()?;
+                        memory.hit_value(&hits, i).map_err(Error::external)
                     })?,
                 )?;
                 host.set(
                     "modules",
-                    scope.create_function(|lua, (): ()| lookup::modules(lua, &memory.borrow()))?,
+                    scope.create_function(|lua, (): ()| memory.modules(lua))?,
                 )?;
                 host.set(
                     "region",
-                    scope.create_function(|lua, at: u64| {
-                        lookup::region(lua, &memory.borrow(), at)
-                    })?,
+                    scope.create_function(|lua, at: u64| memory.region(lua, at))?,
                 )?;
                 host.set(
                     "inModule",
                     scope.create_function(|_, at: u64| {
-                        Ok(memory.borrow().module_at(at).is_some())
+                        memory.in_module(at).map_err(Error::external)
                     })?,
                 )?;
                 host.set(
                     "moduleSize",
                     scope.create_function(|_, name: String| {
-                        Ok(memory.borrow().module_size(&name))
+                        memory.module_size(&name).map_err(Error::external)
                     })?,
                 )?;
-                if simulate {
+                if writable {
+                    if simulate {
+                        host.set("simulation", true)?;
+                    }
                     host.set(
                         "encodeString",
                         lua.create_function(|lua, (text, wide): (mlua::String, bool)| {
@@ -618,13 +817,9 @@ impl Table {
                             |_, (slot, index, row): (usize, usize, mlua::Table)| {
                                 let binding = plan.binding(self, slot, index)?;
                                 let at = resolve(OfflineTarget::Record(slot))?;
-                                let data = bindings::encode(
-                                    binding,
-                                    read_layout(&row)?,
-                                    &memory.borrow(),
-                                    at,
-                                )
-                                .map_err(Error::external)?;
+                                let data =
+                                    bindings::encode(binding, read_layout(&row)?, memory, at)
+                                        .map_err(Error::external)?;
                                 patch(at, &data)
                             },
                         )?,
@@ -659,13 +854,8 @@ impl Table {
                                         }
                                         bytes.as_bytes().to_vec()
                                     } else {
-                                        match encoding::encode(
-                                            &row,
-                                            &memory.borrow(),
-                                            at,
-                                            &input,
-                                            numerical,
-                                        ) {
+                                        match encoding::encode(&row, memory, at, &input, numerical)
+                                        {
                                             Ok(bytes) => bytes,
                                             Err(_) if recursive => continue,
                                             Err(error) => return Err(error),
@@ -678,7 +868,9 @@ impl Table {
                                         .range(..end)
                                         .next_back()
                                         .is_some_and(|(_, last)| *last > at)
-                                        || memory.borrow().bytes(at, data.len()).is_none()
+                                        || !memory
+                                            .can_write_span(at, data.len())
+                                            .map_err(Error::external)?
                                     {
                                         return Err(Error::runtime(
                                             "Missing or overlapping record data",
@@ -690,9 +882,11 @@ impl Table {
                                     if batch.len() + writes.get().operations > 4096
                                         || total + writes.get().bytes > 1024 * 1024
                                     {
-                                        return Err(Error::runtime(
-                                            "Simulated write limit exceeded",
-                                        ));
+                                        return Err(Error::runtime(if simulate {
+                                            "Simulated write limit exceeded"
+                                        } else {
+                                            "Live write limit exceeded"
+                                        }));
                                     }
                                 }
                                 for (at, data) in batch {
@@ -713,8 +907,8 @@ impl Table {
                         }
                         copied += count;
                         memory
-                            .borrow()
-                            .bytes(at, count)
+                            .read_bytes(at, count)
+                            .map_err(Error::external)?
                             .map(|data| lua.create_string(data))
                             .transpose()
                     })?,
@@ -726,8 +920,8 @@ impl Table {
                             return Err(Error::runtime("Expected 1..4096 bytes"));
                         }
                         memory
-                            .borrow()
-                            .bytes(at, count)
+                            .read_bytes(at, count)
+                            .map_err(Error::external)?
                             .map(|data| lua.create_string(data))
                             .transpose()
                     })?,
@@ -738,8 +932,9 @@ impl Table {
                         if !(1..=65536).contains(&limit) {
                             return Err(Error::runtime("Expected 1..65536 string bytes"));
                         }
-                        let memory = memory.borrow();
-                        let Some(data) = memory.available(at) else {
+                        let Some(data) =
+                            memory.read_available(at, limit).map_err(Error::external)?
+                        else {
                             return Ok(None);
                         };
                         let data = &data[..limit.min(data.len())];
@@ -766,7 +961,7 @@ impl Table {
                     scope.create_function(|_, (index, row): (usize, mlua::Table)| {
                         if let Some(packed) = Packed::from_row(&row)? {
                             let at = resolve(OfflineTarget::Record(index))?;
-                            return packed.value(&memory.borrow(), at).map_err(Error::external);
+                            return packed.value(memory, at).map_err(Error::external);
                         }
                         let layout = read_layout(&row)?;
                         let state = offline.borrow();
@@ -774,7 +969,6 @@ impl Table {
                             .compile_watch(index, Some(&state), layout)
                             .map_err(Error::external)?;
                         memory
-                            .borrow()
                             .value(&watch, &state.symbols)
                             .map_err(Error::external)
                     })?,
@@ -809,7 +1003,7 @@ impl Table {
                     plan.bind(index, part, state)
                 })?,
             )?;
-            if let Some(memory) = &image {
+            if let Some(memory) = &backend {
                 host.set(
                     "assertAA",
                     scope.create_function(|_, (index, check): (usize, usize)| {
@@ -862,14 +1056,14 @@ impl Table {
                             ImageAction::Symbol(..) => unreachable!(),
                             ImageAction::Store(_, data) => return patch(at, data),
                         };
-                        let snapshot = memory.borrow();
-                        let bytes = snapshot
-                            .bytes(at, expected.len())
+                        let bytes = memory
+                            .read_bytes(at, expected.len())
+                            .map_err(Error::external)?
                             .ok_or_else(|| Error::runtime(format!("Missing bytes at {at:X}")))?;
                         if let Some(offset) = expected
                             .iter()
-                            .zip(bytes)
-                            .position(|(&(value, mask), byte)| byte & mask != value)
+                            .zip(&bytes)
+                            .position(|(&(value, mask), &byte)| byte & mask != value)
                         {
                             return Err(Error::runtime(format!(
                                 "Pattern mismatch at {at:X} + {offset}"
@@ -890,17 +1084,21 @@ impl Table {
                 clock.clone(),
             )?;
             plan.install(&lua, &host, &env).map_err(Error::external)?;
-            let flag = expired.clone();
-            let start = Instant::now();
+            let hook_fatal = fatal.clone();
+            let hook_progress = progress.clone();
             let budget = Cell::new(2000_u32);
             lua.set_hook(
                 HookTriggers::new().every_nth_instruction(1000),
                 move |_, _| {
                     budget.set(budget.get().saturating_sub(1));
-                    if budget.get() == 0 || start.elapsed() > Duration::from_secs(2) {
-                        flag.set(true);
+                    if hook_fatal.borrow().is_none() {
+                        if hook_progress.cancelled() {
+                            *hook_fatal.borrow_mut() = Some(Fatal::WallTime);
+                        } else if budget.get() == 0 {
+                            *hook_fatal.borrow_mut() = Some(Fatal::InstructionLimit);
+                        }
                     }
-                    check_limit(flag.get())?;
+                    check_fatal(&hook_fatal, &hook_progress)?;
                     Ok(VmState::Continue)
                 },
             )?;
@@ -924,12 +1122,19 @@ impl Table {
                     events: stats.get("events")?,
                 });
             }
-            check_limit(expired.get())?;
+            check_fatal(&fatal, &progress)?;
             Ok(())
-        })?;
+        });
+        if let Some(terminal) = fatal.borrow().clone() {
+            return Err(terminal.into_anyhow());
+        }
+        if progress.cancelled() {
+            anyhow::bail!("Lua wall time limit exceeded");
+        }
+        scope_result?;
         let report = clock.take::<clock::Clock>()?.report;
         if let Some(result) = result {
-            *result = image.map(|m| m.into_inner().into_owned());
+            *result = backend.and_then(Backend::into_image);
         }
         Ok(Run {
             dependencies,
@@ -938,8 +1143,83 @@ impl Table {
             chunks,
             timers: (report.elapsed_ms > 0).then_some(report),
             output,
-            writes: simulate.then(|| writes.get()),
+            writes: writable.then(|| writes.get()),
             symbols: offline.into_inner().symbols,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_write_is_terminal_uncatchable_by_pcall_and_accounts_for_written_bytes() {
+        let img = MemoryImage::parse(
+            br#"{"pointer_size":8,"segments":[{"address":"1000","bytes":"00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00","protection":"W"}]}"#,
+        )
+        .unwrap();
+        let table = Table::parse(
+            r#"<CheatTable><LuaScript><![CDATA[
+assert(writeInteger(0x1000, 42))
+local ok, err = xpcall(function()
+  return pcall(writeBytes, 0x1004, 1, 2, 3, 4, 5, 6, 7, 8)
+end, function(e) return 'handled:' .. tostring(e) end)
+print('swallowed', tostring(ok), tostring(err))
+writeInteger(0x100C, 99)
+]]></LuaScript></CheatTable>"#
+                .into(),
+        )
+        .unwrap();
+        let options: Session<'_> = Session {
+            image: Some(&img),
+            simulate: true,
+            ..Default::default()
+        };
+        let progress = Rc::new(Progress::with_deadline(
+            Instant::now() + Duration::from_secs(2),
+        ));
+        let offline_budget = Rc::new(RefCell::new(Budget::cancellable(&progress)));
+        let live_budget = Rc::new(RefCell::new(crate::scan::LiveBudget::default()));
+        let plan = program::Plan::prepare_with_context(
+            &table,
+            &options,
+            &[],
+            None,
+            progress.clone(),
+            offline_budget.clone(),
+            live_budget,
+        )
+        .unwrap();
+        let backend = Backend::image_with(&img, progress.clone(), offline_budget);
+        backend.inject_partial_write(0x1004, 3);
+        let clock = clock::Clock::new(0, &[]).unwrap();
+        let err = table
+            .execute_with_backend(
+                plan,
+                Some(backend),
+                clock,
+                true,
+                false,
+                None,
+                Instant::now(),
+                progress,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::scan::AccessError>(),
+            Some(&crate::scan::AccessError::PartialWrite {
+                address: 0x1004,
+                written: 3,
+                total: 8,
+            })
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Partial write at 1004: 3 of 8 bytes written"),
+            "{msg}"
+        );
+        assert!(msg.contains("2 ops, 7 bytes"), "{msg}");
     }
 }

@@ -358,7 +358,7 @@ impl Criteria {
 
 pub(super) struct QueryPlan {
     pub(super) criteria: Criteria,
-    pub(super) first_only: bool,
+    pub(super) limit: Option<usize>,
     pub(super) matcher: CompiledQuery,
 }
 
@@ -386,7 +386,7 @@ impl QueryPlan {
                 stride,
                 suffix,
             },
-            first_only: request.first_only,
+            limit: request.first_only.then_some(1),
             matcher,
         })
     }
@@ -413,14 +413,17 @@ pub(super) fn format_bytes(kind: Option<Kind>, data: &[u8]) -> String {
 #[derive(Default)]
 pub(crate) struct Budget {
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    deadline: Option<std::time::Instant>,
+    checks: usize,
     work: usize,
     stored: usize,
     runs: usize,
 }
 impl Budget {
-    pub(super) fn cancellable(progress: &super::Progress) -> Self {
+    pub(crate) fn cancellable(progress: &super::Progress) -> Self {
         Self {
             cancel: Some(progress.cancelled.clone()),
+            deadline: progress.deadline,
             ..Default::default()
         }
     }
@@ -430,6 +433,14 @@ impl Budget {
                 !cancel.load(std::sync::atomic::Ordering::Relaxed),
                 super::AccessError::Cancelled
             );
+            self.checks += 1;
+            if self.checks & 1023 == 0
+                && let Some(deadline) = self.deadline
+                && std::time::Instant::now() >= deadline
+            {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                anyhow::bail!(super::AccessError::Cancelled);
+            }
         }
         self.work += cost;
         ensure!(
@@ -517,6 +528,22 @@ impl Results {
         let data = image.bytes(at, self.width).context("Missing scan value")?;
         Ok(format_bytes(self.kind, data))
     }
+
+    pub(crate) fn value_with(
+        &self,
+        index: usize,
+        read: impl FnOnce(u64, usize) -> Result<Vec<u8>>,
+    ) -> Result<String> {
+        let &at = self
+            .addresses
+            .get(index)
+            .context("FoundList index out of range")?;
+        if let Some(f) = &self.fields {
+            return f.value_with(at, index, read);
+        }
+        let data = read(at, self.width)?;
+        Ok(format_bytes(self.kind, &data))
+    }
 }
 
 impl MemoryImage {
@@ -526,10 +553,23 @@ impl MemoryImage {
         previous: Option<&Results>,
         budget: &mut Budget,
     ) -> Result<Results> {
+        self.search_limited(request, previous, None, budget)
+    }
+
+    pub(crate) fn search_limited(
+        &self,
+        request: Request,
+        previous: Option<&Results>,
+        limit: Option<usize>,
+        budget: &mut Budget,
+    ) -> Result<Results> {
         // Count rejected attempts too, including invalid Lua requests.
         budget.runs += 1;
         ensure!(budget.runs <= 256, "Offline scan count limit exceeded");
-        let plan = QueryPlan::compile(&request, previous)?;
+        let mut plan = QueryPlan::compile(&request, previous)?;
+        if let Some(cap) = limit {
+            plan.limit = Some(plan.limit.map_or(cap, |existing| existing.min(cap)));
+        }
         self.search_plan(&request.range, &plan, previous, budget, None)
     }
 
@@ -554,7 +594,7 @@ impl MemoryImage {
                         budget.charge(cost)?;
                         if found {
                             result.push(at, data, None, budget)?;
-                            return Ok(plan.first_only);
+                            return Ok(plan.limit.is_some_and(|n| result.addresses.len() >= n));
                         }
                     }
                     CompiledQuery::Bits(m) => {
@@ -572,7 +612,7 @@ impl MemoryImage {
                             let now = m.extract(data, bit);
                             if m.accepts(now, before) {
                                 result.push(at, &now.to_le_bytes(), Some(bit), budget)?;
-                                if plan.first_only {
+                                if plan.limit.is_some_and(|n| result.addresses.len() >= n) {
                                     return Ok(true);
                                 }
                             }

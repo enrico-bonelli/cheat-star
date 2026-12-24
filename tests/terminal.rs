@@ -940,3 +940,438 @@ fn cli_modules_and_aob_module_work_on_linux_and_image_sessions() {
     assert_eq!(r[1]["matches"][0]["address"], 0x1000);
     assert_eq!(r[2], json!({"quit":true}));
 }
+
+#[test]
+fn cli_run_lua_live_launch_writes_and_reaps_child_and_rejects_bad_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let rw_ct = dir.path().join("live_rw.CT");
+    std::fs::write(
+        &rw_ct,
+        r#"<CheatTable><LuaScript><![CDATA[
+local pid = getOpenedProcessID()
+assert(pid > 0)
+local marker = AOBScanModuleUnique('cheat-star-fixture', 'DE AD 42 19 7E C3 55 A8 11 9F 6B 04 E2 3C 8D 77')
+assert(marker and marker > 0)
+local ms = createMemScan()
+local fl = createFoundList(ms)
+ms.firstScan(soExactValue, vtDword, rtRounded, '713942875', nil, 0, -1, '+W', fsmAligned, '4')
+fl.initialize()
+assert(fl.Count >= 1)
+local score = tonumber(fl[0], 16)
+assert(writeInteger(score, 54321))
+assert(readInteger(score) == 54321)
+fl.destroy()
+ms.destroy()
+print(pid)
+print(readInteger(score))
+]]></LuaScript></CheatTable>"#,
+    )
+    .unwrap();
+
+    // 1. --run-lua --launch --allow-write mutates live memory and reaps child.
+    let out = Command::new(env!("CARGO_BIN_EXE_cheat-star"))
+        .args([
+            "--run-lua",
+            rw_ct.to_str().unwrap(),
+            "--launch",
+            "--allow-write",
+            "--",
+            env!("CARGO_BIN_EXE_cheat-star-fixture"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let child_pid: u32 = report["output"][0].as_str().unwrap().parse().unwrap();
+    assert_eq!(report["output"][1], "54321");
+    assert_eq!(report["writes"]["operations"], 1);
+    assert_eq!(report["writes"]["bytes"], 4);
+    assert!(
+        cheat_star::scan::Process::by_pid(child_pid).is_err(),
+        "launched child {child_pid} must be reaped after --run-lua"
+    );
+
+    // 2. --run-lua --launch (read-only) fails when script tries to write and still reaps child.
+    let ro_out = Command::new(env!("CARGO_BIN_EXE_cheat-star"))
+        .args([
+            "--run-lua",
+            rw_ct.to_str().unwrap(),
+            "--launch",
+            "--",
+            env!("CARGO_BIN_EXE_cheat-star-fixture"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!ro_out.status.success());
+
+    // 3. Reject conflicting --run-lua flag combinations with exit status 2.
+    let ct_s = rw_ct.to_str().unwrap();
+    let fixture = env!("CARGO_BIN_EXE_cheat-star-fixture");
+    for bad in [
+        &[
+            "--run-lua",
+            ct_s,
+            "--memory",
+            "tests/fixtures/bytes.json",
+            "--pid",
+            "1",
+        ][..],
+        &[
+            "--run-lua",
+            ct_s,
+            "--memory",
+            "tests/fixtures/bytes.json",
+            "--allow-write",
+        ][..],
+        &["--run-lua", ct_s, "--allow-write"][..],
+        &[
+            "--run-lua",
+            ct_s,
+            "--launch",
+            "--simulate-writes",
+            "--",
+            fixture,
+        ][..],
+        &["--run-lua", ct_s, "--launch"][..],
+    ] {
+        let res = Command::new(env!("CARGO_BIN_EXE_cheat-star"))
+            .args(bad)
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(2), "{bad:?}");
+    }
+
+    // 4. Invalid CHEAT_STAR_LUA_TIMEOUT exits with status 2 before launching any child.
+    for bad_timeout in ["0", "abc", "3601"] {
+        let res = Command::new(env!("CARGO_BIN_EXE_cheat-star"))
+            .env("CHEAT_STAR_LUA_TIMEOUT", bad_timeout)
+            .args(["--run-lua", ct_s, "--launch", "--", fixture])
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(2), "timeout={bad_timeout}");
+        assert!(
+            String::from_utf8_lossy(&res.stderr).contains("CHEAT_STAR_LUA_TIMEOUT"),
+            "{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+}
+
+#[test]
+fn cli_session_run_lua_mutates_watched_entry_and_reaps_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let ct_path = dir.path().join("session_lua.CT");
+
+    // Start writable session against cheat-star-fixture.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    cmd.args([
+        "--session",
+        "--launch",
+        "--allow-write",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut session = Interactive::start(cmd);
+    let st = session.call(json!({"op":"status"}));
+    assert_eq!(st["writable"], true);
+    let child_pid = st["pid"].as_u64().unwrap() as u32;
+
+    let first = session.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let score_addr = first["rows"][0]["address"].as_u64().unwrap();
+
+    std::fs::write(
+        &ct_path,
+        format!(
+            r#"<CheatTable>
+            <CheatEntries>
+              <CheatEntry>
+                <ID>1</ID>
+                <Description>"Score"</Description>
+                <VariableType>4 Bytes</VariableType>
+                <Address>{score_addr:X}</Address>
+              </CheatEntry>
+              <CheatEntry>
+                <ID>10</ID>
+                <Description>"SetScore"</Description>
+                <VariableType>Auto Assembler Script</VariableType>
+                <AssemblerScript>[ENABLE]
+{{$lua}}
+local rec = getAddressList().getMemoryRecordByDescription('Score')
+assert(rec.NumericalValue == 713942875)
+rec.Value = '987654'
+print('updated', rec.Value)
+{{$asm}}
+[DISABLE]
+</AssemblerScript>
+              </CheatEntry>
+            </CheatEntries>
+            <LuaScript><![CDATA[
+assert(getOpenedProcessID() == {child_pid})
+print('init-ok')
+]]></LuaScript>
+            </CheatTable>"#
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(
+        session.call(json!({"op":"open","path":ct_path}))["entries"],
+        2
+    );
+    let run = session.call(json!({"op":"run_lua","record":"10"}));
+    assert_eq!(
+        run["output"],
+        json!(["init-ok", "updated\t987654"]),
+        "{run}"
+    );
+    assert_eq!(run["writes"]["operations"], 1);
+    assert_eq!(run["writes"]["bytes"], 4);
+
+    // Watch confirms the live child process holds the Lua-written value.
+    assert_eq!(
+        session.call(json!({"op":"watch","entry":0})),
+        json!({"context":"linux","address":score_addr,"value":"987654","editable":"987654"})
+    );
+
+    assert_eq!(session.call(json!({"op":"quit"})), json!({"quit":true}));
+    session.finish();
+    assert!(
+        cheat_star::scan::Process::by_pid(child_pid).is_err(),
+        "launched child {child_pid} must be reaped after session quit"
+    );
+
+    // Read-only live --session --launch supports read-only run_lua, rejects writes cleanly,
+    // preserves session state/transactional invariants, and reaps child on quit.
+    let mut ro_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    ro_cmd.args([
+        "--session",
+        "--launch",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut ro = Interactive::start(ro_cmd);
+    let ro_st = ro.call(json!({"op":"status"}));
+    assert_eq!(ro_st["context"], "linux");
+    assert_eq!(ro_st["writable"], false);
+    let ro_pid = ro_st["pid"].as_u64().unwrap() as u32;
+    let ro_first = ro.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let ro_score = ro_first["rows"][0]["address"].as_u64().unwrap();
+    let ro_ct = dir.path().join("session_ro_lua.CT");
+    std::fs::write(
+        &ro_ct,
+        format!(
+            r#"<CheatTable>
+            <CheatEntries>
+              <CheatEntry>
+                <ID>1</ID>
+                <Description>"Score"</Description>
+                <VariableType>4 Bytes</VariableType>
+                <Address>{ro_score:X}</Address>
+              </CheatEntry>
+              <CheatEntry>
+                <ID>20</ID>
+                <Description>"TryWrite"</Description>
+                <VariableType>Auto Assembler Script</VariableType>
+                <AssemblerScript>[ENABLE]
+{{$lua}}
+getAddressList().getMemoryRecordByDescription('Score').Value = '111'
+{{$asm}}
+[DISABLE]
+</AssemblerScript>
+              </CheatEntry>
+            </CheatEntries>
+            <LuaScript><![CDATA[
+assert(getOpenedProcessID() == {ro_pid})
+assert(writeInteger == nil and writeBytes == nil)
+print('ro-read', readInteger(0x{ro_score:X}))
+]]></LuaScript>
+            </CheatTable>"#
+        ),
+    )
+    .unwrap();
+    assert_eq!(ro.call(json!({"op":"open","path":ro_ct}))["entries"], 2);
+    let ro_run = ro.call(json!({"op":"run_lua"}));
+    assert_eq!(ro_run["output"], json!(["ro-read\t713942875"]), "{ro_run}");
+    assert!(ro_run.get("writes").is_none(), "{ro_run}");
+
+    let ro_err = ro.call(json!({"op":"run_lua","record":"20"}));
+    assert!(ro_err["error"].is_string(), "{ro_err}");
+    // Session remains healthy and live memory is untouched.
+    assert_eq!(ro.call(json!({"op":"status"}))["pid"], ro_pid);
+    assert_eq!(
+        ro.call(json!({"op":"watch","entry":0})),
+        json!({"context":"linux","address":ro_score,"value":"713942875","editable":"713942875"})
+    );
+    assert_eq!(ro.call(json!({"op":"quit"})), json!({"quit":true}));
+    ro.finish();
+    assert!(
+        cheat_star::scan::Process::by_pid(ro_pid).is_err(),
+        "read-only launched child {ro_pid} must be reaped after session quit"
+    );
+
+    // Offline image session supports read-only run_lua too.
+    let img_ct = dir.path().join("img_lua.CT");
+    std::fs::write(
+        &img_ct,
+        r#"<CheatTable><LuaScript>print(readInteger(0x1004))</LuaScript></CheatTable>"#,
+    )
+    .unwrap();
+    let mut img_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    img_cmd.args(["--session", "--image", "tests/fixtures/bytes.json"]);
+    let replies = replay(
+        img_cmd,
+        vec![
+            json!({"op":"open","path":img_ct}),
+            json!({"op":"run_lua"}),
+            json!({"op":"quit"}),
+        ],
+    );
+    assert_eq!(replies[1]["output"], json!(["40"]), "{replies:?}");
+}
+
+#[test]
+fn cli_session_run_lua_read_only_aa_write_returns_read_only_code_without_simulate_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ro_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    ro_cmd.args([
+        "--session",
+        "--launch",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut ro = Interactive::start(ro_cmd);
+    let st = ro.call(json!({"op":"status"}));
+    assert_eq!(st["writable"], false);
+    let pid = st["pid"].as_u64().unwrap() as u32;
+    let first = ro.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let score = first["rows"][0]["address"].as_u64().unwrap();
+
+    let ct_path = dir.path().join("aa_ro.CT");
+    std::fs::write(
+        &ct_path,
+        format!(
+            r#"<CheatTable><CheatEntries>
+              <CheatEntry>
+                <ID>1</ID>
+                <Description>"Score"</Description>
+                <VariableType>4 Bytes</VariableType>
+                <Address>{score:X}</Address>
+              </CheatEntry>
+              <CheatEntry>
+                <ID>2</ID>
+                <Description>"WriteAA"</Description>
+                <VariableType>Auto Assembler Script</VariableType>
+                <AssemblerScript>[ENABLE]
+{score:X}:
+dd #999
+[DISABLE]
+</AssemblerScript>
+              </CheatEntry>
+            </CheatEntries></CheatTable>"#
+        ),
+    )
+    .unwrap();
+    assert_eq!(ro.call(json!({"op":"open","path":ct_path}))["entries"], 2);
+    let err = ro.call(json!({"op":"run_lua","record":"2"}));
+    assert_eq!(err["code"], "read_only", "{err}");
+    let msg = err["error"].as_str().unwrap();
+    assert!(msg.contains("--allow-write"), "{msg}");
+    assert!(!msg.contains("--simulate-writes"), "{msg}");
+
+    // Session remains healthy and live memory is untouched.
+    assert_eq!(ro.call(json!({"op":"status"}))["pid"], pid);
+    assert_eq!(
+        ro.call(json!({"op":"watch","entry":0}))["value"],
+        "713942875"
+    );
+    assert_eq!(ro.call(json!({"op":"quit"})), json!({"quit":true}));
+    ro.finish();
+    assert!(cheat_star::scan::Process::by_pid(pid).is_err());
+}
+
+#[test]
+fn cli_session_run_lua_respects_timeout_cooperatively_and_keeps_session_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow_ct = dir.path().join("slow_scan.CT");
+    // Repeated non-anchored nibble AOB scans over a 32 MiB zero mapping spend
+    // wall time inside native scanning with minimal Lua instruction count.
+    std::fs::write(
+        &slow_ct,
+        r#"<CheatTable><LuaScript><![CDATA[
+for i = 1, 200 do
+  AOBScan('F? E? D? C? B? A? 9? 8?')
+end
+print('finished')
+]]></LuaScript></CheatTable>"#,
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    cmd.env("CHEAT_STAR_LUA_TIMEOUT", "1").args([
+        "--session",
+        "--launch",
+        "--",
+        "python3",
+        "-I",
+        "-S",
+        "-c",
+        r#"import mmap, sys; m = mmap.mmap(-1, 32 << 20); print("OK", flush=True); sys.stdin.readline()"#,
+    ]);
+    let mut session = Interactive::start(cmd);
+    let st = session.call(json!({"op":"status"}));
+    assert_eq!(st["context"], "linux");
+    let pid = st["pid"].as_u64().unwrap() as u32;
+    assert_eq!(
+        session.call(json!({"op":"open","path":slow_ct}))["entries"],
+        0
+    );
+
+    let start = std::time::Instant::now();
+    let reply = session.call(json!({"op":"run_lua"}));
+    let elapsed = start.elapsed();
+
+    let msg = reply["error"].as_str().expect("expected timeout error");
+    assert!(msg.contains("Lua wall time limit exceeded"), "{reply}");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(900)
+            && elapsed < std::time::Duration::from_millis(1300),
+        "expected timeout near 1s, took {elapsed:?}"
+    );
+
+    // Subsequent status on the exact same session must still succeed.
+    let after = session.call(json!({"op":"status"}));
+    assert_eq!(after["context"], "linux", "{after}");
+    assert_eq!(after["pid"], pid, "{after}");
+    assert_eq!(session.call(json!({"op":"quit"})), json!({"quit":true}));
+    session.finish();
+    assert!(cheat_star::scan::Process::by_pid(pid).is_err());
+
+    // Invalid CHEAT_STAR_LUA_TIMEOUT returns an error without killing the session.
+    let mut bad_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    bad_cmd.env("CHEAT_STAR_LUA_TIMEOUT", "0").args([
+        "--session",
+        "--image",
+        "tests/fixtures/bytes.json",
+    ]);
+    let replies = replay(
+        bad_cmd,
+        vec![
+            json!({"op":"open","path":slow_ct}),
+            json!({"op":"run_lua"}),
+            json!({"op":"status"}),
+            json!({"op":"quit"}),
+        ],
+    );
+    assert!(
+        replies[1]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("CHEAT_STAR_LUA_TIMEOUT")),
+        "{replies:?}"
+    );
+    assert_eq!(replies[2]["context"], "image", "{replies:?}");
+    assert_eq!(replies[3], json!({"quit":true}));
+}

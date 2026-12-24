@@ -175,6 +175,26 @@ impl Table {
         )
     }
 
+    /// Resolve a record, pointer base, or expression against a live process.
+    pub(crate) fn live_address(
+        &self,
+        target: OfflineTarget<'_>,
+        offline: &Offline,
+        live: &super::Session,
+    ) -> Result<u64> {
+        let mut compiler = Compiler::new(self, Some(offline));
+        let base = match target {
+            OfflineTarget::Record(i) => compiler.entry(i, 0)?,
+            OfflineTarget::PointerBase(i) => compiler.entry_base(i, 0)?,
+            OfflineTarget::Expression(source) => {
+                let (base, tail) = compiler.expression(source, 0)?;
+                ensure!(tail.is_empty(), "Unexpected address suffix");
+                base
+            }
+        };
+        live.resolve_compiled(&base, &compiler.steps, &offline.symbols)
+    }
+
     pub(crate) fn aa_expression(
         &self,
         input: &str,

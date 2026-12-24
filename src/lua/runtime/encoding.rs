@@ -1,5 +1,5 @@
-//! Record conversions run before committing a batch to the private image.
-use super::{DisplayMode, Kind, MemoryImage, Packed, read_layout};
+//! Record conversions run before committing a batch to the backend.
+use super::{DisplayMode, Kind, Packed, backend::Backend, read_layout};
 use mlua::{Error, Result, Value};
 
 pub(super) fn input(value: Value) -> Result<String> {
@@ -13,14 +13,14 @@ pub(super) fn input(value: Value) -> Result<String> {
 
 pub(super) fn encode(
     row: &mlua::Table,
-    memory: &MemoryImage,
+    backend: &Backend<'_>,
     at: u64,
     input: &str,
     numerical: bool,
 ) -> Result<Vec<u8>> {
     if let Some(packed) = Packed::from_row(row)? {
         return packed
-            .encode(memory, at, input, numerical)
+            .encode(backend, at, input, numerical)
             .map_err(Error::external);
     }
     let layout = read_layout(row)?;

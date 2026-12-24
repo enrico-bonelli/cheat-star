@@ -28,13 +28,13 @@ local function input(s)
   return s
 end
 
-env.AOBScan = function(pattern, ...)
+local function aobPattern(pattern, ...)
   local flags, mode, param
   if type(pattern)=='string' then
     flags, mode, param = ...
   else
     local n = select('#', ...)+1
-    if n > 4096 or (n==1 and pattern==nil) then error('Expected 1..4096 bytes', 2) end
+    if n > 4096 or (n==1 and pattern==nil) then error('Expected 1..4096 bytes', 3) end
     local items = {pattern, ...}
     for i=1,n do
       local v=items[i]
@@ -42,10 +42,35 @@ env.AOBScan = function(pattern, ...)
     end
     pattern=concat(items,' ')
   end
-  local hits=host.scan({option=1,kind=8,low=pattern,high='',start=0,stop=-1,
+  return pattern, flags, mode, param
+end
+
+env.AOBScan = function(pattern, ...)
+  local pat, flags, mode, param = aobPattern(pattern, ...)
+  local hits=host.scan({option=1,kind=8,low=pat,high='',start=0,stop=-1,
     flags=input(flags),mode=number(mode or 0),param=input(param),hex=true})
   if hits:count()==0 then return nil end
   return stringList(hits:text())
+end
+
+env.AOBScanUnique = function(pattern, ...)
+  local pat, flags, mode, param = aobPattern(pattern, ...)
+  return host.aobUnique({option=1,kind=8,low=pat,high='',start=0,stop=-1,
+    flags=input(flags),mode=number(mode or 0),param=input(param),hex=true})
+end
+
+env.AOBScanModule = function(module, pattern, protection)
+  if type(module)~='string' or #module==0 then error('Expected module name', 2) end
+  if type(pattern)~='string' then error('Expected AOB pattern string', 2) end
+  local hits=host.aobModule(module, pattern, input(protection))
+  if hits:count()==0 then return nil end
+  return stringList(hits:text())
+end
+
+env.AOBScanModuleUnique = function(module, pattern, protection)
+  if type(module)~='string' or #module==0 then error('Expected module name', 2) end
+  if type(pattern)~='string' then error('Expected AOB pattern string', 2) end
+  return host.aobModuleUnique(module, pattern, input(protection))
 end
 
 local function scanner(ms)
@@ -98,6 +123,9 @@ env.createMemScan = function(owner)
     params.only=s.only
     local hits=host.scan(params,previous)
     s.hits,s.kind,s.single,s.wide=hits,params.kind,s.only,params.wide
+    if not previous then
+      s.start,s.stop,s.flags,s.mode,s.param=params.start,params.stop,params.flags,params.mode,params.param
+    end
   end
   api.firstScan=method(ms,function(option,kind,rounding,lo,hi,start,stop,flags,mode,param,hex,binary,wide,sensitive)
     check()
@@ -111,7 +139,7 @@ env.createMemScan = function(owner)
     if percent or (saved~=nil and saved~='') then error('Percentage and saved scans unavailable', 2) end
     if wide==nil then wide=s.wide end
     run({option=number(option),rounding=number(rounding or 0),decimal=binary,kind=s.kind,low=input(lo),high=input(hi),
-      start=0,stop=-1,flags='',mode=0,param='',hex=hex,wide=wide,sensitive=sensitive},s.hits)
+      start=s.start,stop=s.stop,flags=s.flags,mode=s.mode,param=s.param,hex=hex,wide=wide,sensitive=sensitive},s.hits)
   end)
   api.waitTillDone=check
   return ms

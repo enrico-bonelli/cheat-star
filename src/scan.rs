@@ -150,6 +150,7 @@ pub use modules::{Module, ModuleFormat};
 mod pagemap;
 mod query;
 pub use offline::Request;
+pub(crate) use query::LiveBudget;
 pub use query::{Match, Matches};
 mod source;
 use source::Source;
@@ -284,9 +285,16 @@ pub struct Progress {
     done: AtomicU64,
     total: AtomicU64,
     cancelled: std::sync::Arc<AtomicBool>,
+    deadline: Option<std::time::Instant>,
 }
 
 impl Progress {
+    pub(crate) fn with_deadline(deadline: std::time::Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+            ..Self::default()
+        }
+    }
     pub fn fraction(&self) -> f32 {
         self.done.load(Relaxed) as f32 / self.total.load(Relaxed).max(1) as f32
     }
@@ -294,9 +302,18 @@ impl Progress {
         self.cancelled.store(true, Relaxed);
     }
     pub fn cancelled(&self) -> bool {
-        self.cancelled.load(Relaxed)
+        if self.cancelled.load(Relaxed) {
+            return true;
+        }
+        if let Some(deadline) = self.deadline
+            && std::time::Instant::now() >= deadline
+        {
+            self.cancelled.store(true, Relaxed);
+            return true;
+        }
+        false
     }
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         ensure!(!self.cancelled(), AccessError::Cancelled);
         Ok(())
     }
@@ -321,6 +338,28 @@ pub(super) fn writable_ranges(maps: &str, policy: WritePolicy) -> Vec<Range<u64>
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionInfo {
+    pub base: u64,
+    pub size: u64,
+    pub flags: u8,
+    pub kind: u32,
+}
+
+pub(crate) fn protect_from_flags(flags: u8) -> u32 {
+    let mut protect = if flags & 4 != 0 {
+        0x08
+    } else if flags & 2 != 0 {
+        0x04
+    } else {
+        0x02
+    };
+    if flags & 1 != 0 {
+        protect <<= 4;
+    }
+    protect
+}
+
 #[derive(Clone, Debug)]
 pub struct Region {
     pub span: Range<u64>,
@@ -328,6 +367,17 @@ pub struct Region {
     pub name: String,
     flags: u8,
     kind: u32,
+}
+
+impl Region {
+    pub fn info(&self) -> RegionInfo {
+        RegionInfo {
+            base: self.span.start,
+            size: self.span.end - self.span.start,
+            flags: self.flags,
+            kind: self.kind,
+        }
+    }
 }
 
 fn readable(maps: &str) -> impl Iterator<Item = Region> + '_ {

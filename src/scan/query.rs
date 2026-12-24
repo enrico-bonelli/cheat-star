@@ -9,6 +9,38 @@ use std::{io::ErrorKind, ops::Range, sync::atomic::Ordering::Relaxed};
 
 const WINDOW: u64 = 4 * 1024 * 1024;
 const MAX_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_LIVE_SCANS: usize = 256;
+pub(crate) const MAX_LIVE_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Shared per-run scan count and cumulative retained hit-memory budget across
+/// AA preparation and live Lua execution.
+#[derive(Debug, Default)]
+pub(crate) struct LiveBudget {
+    pub runs: usize,
+    pub retained_bytes: usize,
+}
+
+impl LiveBudget {
+    pub(crate) fn charge_run(&mut self) -> Result<()> {
+        self.runs += 1;
+        ensure!(self.runs <= MAX_LIVE_SCANS, "Scan count limit exceeded");
+        Ok(())
+    }
+
+    pub(crate) fn remaining_bytes(&self) -> usize {
+        MAX_LIVE_RETAINED_BYTES.saturating_sub(self.retained_bytes)
+    }
+
+    pub(crate) fn charge_retained(&mut self, bytes: usize) -> Result<()> {
+        let next = self.retained_bytes.saturating_add(bytes);
+        ensure!(
+            next <= MAX_LIVE_RETAINED_BYTES,
+            "Live scan memory limit exceeded"
+        );
+        self.retained_bytes = next;
+        Ok(())
+    }
+}
 
 pub struct Matches {
     prior: Results,
@@ -125,9 +157,61 @@ impl MemoryImage {
         };
         self.query(request, None, progress)
     }
+
+    pub fn aob_scan_unique(
+        &self,
+        pattern: &str,
+        range: Range<u64>,
+        protection: &str,
+        progress: &Progress,
+    ) -> Result<Option<u64>> {
+        progress.check()?;
+        let request = Request {
+            option: 1,
+            vartype: 8,
+            low: pattern.to_owned(),
+            range,
+            flags: protection.to_owned(),
+            ..Default::default()
+        };
+        let mut plan = prepare(&request, None, None)?;
+        plan.limit = Some(2);
+        let prior = self.search_plan(
+            &request.range,
+            &plan,
+            None,
+            &mut Budget::cancellable(progress),
+            Some(progress),
+        )?;
+        progress.finish_query()?;
+        Ok((prior.addresses.len() == 1).then(|| prior.addresses[0]))
+    }
+
+    pub fn aob_scan_module_unique(
+        &self,
+        module: &str,
+        pattern: &str,
+        protection: &str,
+        progress: &Progress,
+    ) -> Result<Option<u64>> {
+        let info = self.module(module)?;
+        ensure!(info.size > 0, "Module ‘{}’ has no declared size", info.name);
+        let end = info
+            .base
+            .checked_add(info.size)
+            .context("Module address range overflow")?;
+        self.aob_scan_unique(pattern, info.base..end, protection, progress)
+    }
 }
 
-fn check_hit_cap(count: usize, width: usize) -> Result<()> {
+fn check_hit_cap(
+    count: usize,
+    width: usize,
+    retained: &mut usize,
+    value_len: usize,
+    has_bit: bool,
+    max_retained: Option<usize>,
+) -> Result<()> {
     ensure!(
         count < MAX_HITS,
         "More than one million matches. Choose a less common value."
@@ -136,6 +220,15 @@ fn check_hit_cap(count: usize, width: usize) -> Result<()> {
         (count + 1).saturating_mul(width) <= MAX_SAMPLE_BYTES,
         "Too many long text matches to keep. Choose a more specific string."
     );
+    let entry_bytes = std::mem::size_of::<Match>()
+        + std::mem::size_of::<u64>()
+        + width
+        + value_len
+        + usize::from(has_bit);
+    *retained = retained.saturating_add(entry_bytes);
+    if let Some(limit) = max_retained {
+        ensure!(*retained <= limit, "Live scan memory limit exceeded");
+    }
     Ok(())
 }
 
@@ -174,6 +267,7 @@ fn read_chunk_skipping_eio(
     Ok(ranges)
 }
 
+#[cfg(test)]
 fn query_live(
     source: &impl Source,
     regions: &[Region],
@@ -182,14 +276,42 @@ fn query_live(
     previous: Option<&Matches>,
     progress: &Progress,
 ) -> Result<Matches> {
+    query_live_with_limits(
+        source, regions, process, request, previous, progress, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_live_with_limits(
+    source: &impl Source,
+    regions: &[Region],
+    process: Option<Process>,
+    request: Request,
+    previous: Option<&Matches>,
+    progress: &Progress,
+    limit: Option<usize>,
+    max_retained: Option<usize>,
+) -> Result<Matches> {
     progress.check()?;
-    let plan = prepare(&request, previous, process.as_ref())?;
+    let mut plan = prepare(&request, previous, process.as_ref())?;
+    if let Some(cap) = limit {
+        plan.limit = Some(plan.limit.map_or(cap, |existing| existing.min(cap)));
+    }
     let range = request.range;
     let (spans, mapped) = plan
         .criteria
         .spans(&range, regions.iter().map(|r| (&r.span, r.flags)));
     if let Some(old) = previous {
-        let matches = refine_live(source, &spans, process, range, &plan, &old.prior, progress)?;
+        let matches = refine_live(
+            source,
+            &spans,
+            process,
+            range,
+            &plan,
+            &old.prior,
+            progress,
+            max_retained,
+        )?;
         progress.finish_query()?;
         return Ok(matches);
     }
@@ -197,6 +319,7 @@ fn query_live(
     progress.begin_query(spans.iter().map(|s| s.end - s.start).sum());
     let mut prior = Results::for_plan(&plan);
     let mut rows = Vec::new();
+    let mut retained = 0usize;
     let overlap_bytes = plan.matcher.max_read_width().saturating_sub(1) as u64;
     let mut buf = vec![0u8; (WINDOW as usize) + (overlap_bytes as usize)];
 
@@ -242,15 +365,23 @@ fn query_live(
                                 let cand = off + rel;
                                 let slice = &sub_data[cand..cand + width];
                                 if matcher.accepts(slice, &[]) {
-                                    check_hit_cap(prior.addresses.len(), width)?;
+                                    let value = format_bytes(matcher.kind, slice);
+                                    check_hit_cap(
+                                        prior.addresses.len(),
+                                        width,
+                                        &mut retained,
+                                        value.len(),
+                                        false,
+                                        max_retained,
+                                    )?;
                                     let at = sub_base + cand as u64;
                                     prior.record(at, slice, None);
                                     rows.push(Match {
                                         address: at,
                                         bit: None,
-                                        value: format_bytes(matcher.kind, slice),
+                                        value,
                                     });
-                                    if plan.first_only {
+                                    if plan.limit.is_some_and(|n| rows.len() >= n) {
                                         break 'scan;
                                     }
                                 }
@@ -269,14 +400,22 @@ fn query_live(
                                 let pos = (at - sub_base) as usize;
                                 let slice = &sub_data[pos..pos + width];
                                 if matcher.accepts(slice, &[]) {
-                                    check_hit_cap(prior.addresses.len(), width)?;
+                                    let value = format_bytes(matcher.kind, slice);
+                                    check_hit_cap(
+                                        prior.addresses.len(),
+                                        width,
+                                        &mut retained,
+                                        value.len(),
+                                        false,
+                                        max_retained,
+                                    )?;
                                     prior.record(at, slice, None);
                                     rows.push(Match {
                                         address: at,
                                         bit: None,
-                                        value: format_bytes(matcher.kind, slice),
+                                        value,
                                     });
-                                    if plan.first_only {
+                                    if plan.limit.is_some_and(|n| rows.len() >= n) {
                                         break 'scan;
                                     }
                                 }
@@ -305,14 +444,22 @@ fn query_live(
                                 };
                                 let value = matcher.extract(slice, bit);
                                 if matcher.accepts(value, 0) {
-                                    check_hit_cap(prior.addresses.len(), 8)?;
+                                    let formatted = matcher.format(value);
+                                    check_hit_cap(
+                                        prior.addresses.len(),
+                                        8,
+                                        &mut retained,
+                                        formatted.len(),
+                                        true,
+                                        max_retained,
+                                    )?;
                                     prior.record(at, &value.to_le_bytes(), Some(bit));
                                     rows.push(Match {
                                         address: at,
                                         bit: Some(bit),
-                                        value: matcher.format(value),
+                                        value: formatted,
                                     });
-                                    if plan.first_only {
+                                    if plan.limit.is_some_and(|n| rows.len() >= n) {
                                         break 'scan;
                                     }
                                 }
@@ -340,6 +487,7 @@ fn query_live(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refine_live(
     source: &impl Source,
     readable_spans: &[Range<u64>],
@@ -348,10 +496,12 @@ fn refine_live(
     plan: &QueryPlan,
     old: &Results,
     progress: &Progress,
+    max_retained: Option<usize>,
 ) -> Result<Matches> {
     progress.begin_query(old.addresses.len() as u64);
     let mut prior = Results::for_plan(plan);
     let mut rows = Vec::new();
+    let mut retained = 0usize;
     let mut buf = vec![0u8; 8192];
     let mut region = 0usize;
     let mut i = 0usize;
@@ -393,14 +543,22 @@ fn refine_live(
                             let data = &buf[pos..pos + width];
                             let prev = &old_samples[k * width..(k + 1) * width];
                             if matcher.accepts(data, prev) {
-                                check_hit_cap(prior.addresses.len(), width)?;
+                                let value = format_bytes(matcher.kind, data);
+                                check_hit_cap(
+                                    prior.addresses.len(),
+                                    width,
+                                    &mut retained,
+                                    value.len(),
+                                    false,
+                                    max_retained,
+                                )?;
                                 prior.record(at, data, None);
                                 rows.push(Match {
                                     address: at,
                                     bit: None,
-                                    value: format_bytes(matcher.kind, data),
+                                    value,
                                 });
-                                if plan.first_only {
+                                if plan.limit.is_some_and(|n| rows.len() >= n) {
                                     break 'candidates;
                                 }
                             }
@@ -459,14 +617,22 @@ fn refine_live(
                                 old_samples[k * 8..(k + 1) * 8].try_into().unwrap(),
                             );
                             if matcher.accepts(now, prev) {
-                                check_hit_cap(prior.addresses.len(), 8)?;
+                                let formatted = matcher.format(now);
+                                check_hit_cap(
+                                    prior.addresses.len(),
+                                    8,
+                                    &mut retained,
+                                    formatted.len(),
+                                    true,
+                                    max_retained,
+                                )?;
                                 prior.record(at, &now.to_le_bytes(), Some(bit));
                                 rows.push(Match {
                                     address: at,
                                     bit: Some(bit),
-                                    value: matcher.format(now),
+                                    value: formatted,
                                 });
-                                if plan.first_only {
+                                if plan.limit.is_some_and(|n| rows.len() >= n) {
                                     break 'candidates;
                                 }
                             }
@@ -491,26 +657,49 @@ fn refine_live(
 }
 
 impl Session {
-    pub fn query(
+    fn query_with_limits(
         &self,
         request: Request,
         previous: Option<&Matches>,
         progress: &Progress,
+        limit: Option<usize>,
+        max_retained: Option<usize>,
     ) -> Result<Matches> {
         progress.check()?;
         self.process.check()?;
         let maps = self.process.maps()?;
         let regions: Vec<Region> = super::readable(&maps).collect();
-        let matches = query_live(
+        let matches = query_live_with_limits(
             &self.memory,
             &regions,
             Some(self.process.clone()),
             request,
             previous,
             progress,
+            limit,
+            max_retained,
         )?;
         self.process.check()?;
         Ok(matches)
+    }
+
+    pub fn query(
+        &self,
+        request: Request,
+        previous: Option<&Matches>,
+        progress: &Progress,
+    ) -> Result<Matches> {
+        self.query_with_limits(request, previous, progress, None, None)
+    }
+
+    pub(crate) fn query_capped(
+        &self,
+        request: Request,
+        previous: Option<&Matches>,
+        progress: &Progress,
+        max_retained: usize,
+    ) -> Result<Matches> {
+        self.query_with_limits(request, previous, progress, None, Some(max_retained))
     }
 
     pub fn aob_scan(
@@ -531,6 +720,45 @@ impl Session {
         self.query(request, None, progress)
     }
 
+    pub(crate) fn aob_scan_limited(
+        &self,
+        pattern: &str,
+        range: Range<u64>,
+        protection: &str,
+        limit: Option<usize>,
+        progress: &Progress,
+    ) -> Result<Matches> {
+        let request = Request {
+            option: 1,
+            vartype: 8,
+            low: pattern.to_owned(),
+            range,
+            flags: protection.to_owned(),
+            ..Default::default()
+        };
+        self.query_with_limits(request, None, progress, limit, None)
+    }
+
+    pub fn aob_scan_unique(
+        &self,
+        pattern: &str,
+        range: Range<u64>,
+        protection: &str,
+        progress: &Progress,
+    ) -> Result<Option<u64>> {
+        let hits = self.aob_scan_limited(pattern, range, protection, Some(2), progress)?;
+        Ok((hits.rows.len() == 1).then(|| hits.rows[0].address))
+    }
+
+    pub(crate) fn aob_scan_unique_request(
+        &self,
+        request: Request,
+        progress: &Progress,
+    ) -> Result<Option<u64>> {
+        let hits = self.query_with_limits(request, None, progress, Some(2), None)?;
+        Ok((hits.rows.len() == 1).then(|| hits.rows[0].address))
+    }
+
     pub fn aob_scan_module(
         &self,
         module: &str,
@@ -544,6 +772,45 @@ impl Session {
             .checked_add(info.size)
             .context("Module address range overflow")?;
         self.aob_scan(pattern, info.base..end, protection, progress)
+    }
+
+    pub(crate) fn aob_scan_module_capped(
+        &self,
+        module: &str,
+        pattern: &str,
+        protection: &str,
+        progress: &Progress,
+        max_retained: usize,
+    ) -> Result<Matches> {
+        let info = self.module(module)?;
+        let end = info
+            .base
+            .checked_add(info.size)
+            .context("Module address range overflow")?;
+        let request = Request {
+            option: 1,
+            vartype: 8,
+            low: pattern.to_owned(),
+            range: info.base..end,
+            flags: protection.to_owned(),
+            ..Default::default()
+        };
+        self.query_capped(request, None, progress, max_retained)
+    }
+
+    pub fn aob_scan_module_unique(
+        &self,
+        module: &str,
+        pattern: &str,
+        protection: &str,
+        progress: &Progress,
+    ) -> Result<Option<u64>> {
+        let info = self.module(module)?;
+        let end = info
+            .base
+            .checked_add(info.size)
+            .context("Module address range overflow")?;
+        self.aob_scan_unique(pattern, info.base..end, protection, progress)
     }
 }
 
@@ -564,6 +831,50 @@ impl Matches {
             kind,
             bytes,
         })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.prior.addresses.len()
+    }
+
+    pub(crate) fn first(&self) -> Option<u64> {
+        self.prior.addresses.first().copied()
+    }
+
+    pub(crate) fn address_hex(&self, index: usize) -> Result<String> {
+        let at = self
+            .prior
+            .addresses
+            .get(index)
+            .context("FoundList index out of range")?;
+        Ok(format!("{at:08X}"))
+    }
+
+    pub(crate) fn bit(&self, index: usize) -> Result<Option<u8>> {
+        self.prior.bit(index)
+    }
+
+    pub(crate) fn text(&self) -> String {
+        use std::fmt::Write;
+        let mut s = String::new();
+        for at in &self.prior.addresses {
+            writeln!(s, "{at:08X}").unwrap();
+        }
+        s
+    }
+
+    pub(crate) fn value_live(&self, session: &Session, index: usize) -> Result<String> {
+        self.prior
+            .value_with(index, |at, count| session.read_bytes(at, count))
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let prior_bytes = self.prior.addresses.capacity() * std::mem::size_of::<u64>()
+            + self.prior.samples().len()
+            + self.prior.fields().map_or(0, |f| f.starts.capacity());
+        let rows_bytes = self.rows.capacity() * std::mem::size_of::<Match>()
+            + self.rows.iter().map(|r| r.value.capacity()).sum::<usize>();
+        prior_bytes + rows_bytes
     }
 }
 
@@ -925,5 +1236,43 @@ mod tests {
         .unwrap();
         assert_eq!(same.rows.len(), 1);
         assert_eq!(same.rows[0].address, 0x1008);
+    }
+
+    #[test]
+    fn unique_limit_stops_after_two_matches_and_live_budget_caps_retained_memory() {
+        let img = MemoryImage::captured(0x1000..0x6000, vec![0xAA; 0x5000], 2, 0x20000);
+        let regs = [region(0x1000..0x6000, 2)];
+        let p = Progress::default();
+        // >16,384 identical matches return None cleanly via aob_scan_unique.
+        assert_eq!(
+            img.aob_scan_unique("AA", 0x1000..0x6000, "", &p).unwrap(),
+            None
+        );
+        let req = Request {
+            option: 1,
+            vartype: 8,
+            low: "AA".into(),
+            range: 0x1000..0x6000,
+            ..Default::default()
+        };
+        let limited =
+            query_live_with_limits(&img, &regs, None, req.clone(), None, &p, Some(2), None)
+                .unwrap();
+        assert_eq!(limited.rows.len(), 2);
+
+        // max_retained aborts cleanly when hit storage would exceed the cap.
+        let capped = query_live_with_limits(&img, &regs, None, req, None, &p, None, Some(1024));
+        assert!(
+            format!("{:#}", capped.err().expect("expected cap")).contains("Live scan memory limit"),
+        );
+
+        let mut budget = LiveBudget::default();
+        for _ in 0..MAX_LIVE_SCANS {
+            budget.charge_run().unwrap();
+        }
+        assert!(budget.charge_run().is_err());
+        budget.charge_retained(MAX_LIVE_RETAINED_BYTES).unwrap();
+        assert_eq!(budget.remaining_bytes(), 0);
+        assert!(budget.charge_retained(1).is_err());
     }
 }

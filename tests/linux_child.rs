@@ -1970,3 +1970,585 @@ fn streaming_query_crosses_4mib_boundary_disjoint_regions_and_refines() {
 
     t.quit();
 }
+
+#[test]
+fn live_lua_read_only_bridge_helpers_and_stdlib() {
+    let mut t = Target::start();
+    let s = t.session();
+    let pid = t.child.id();
+    let score = t.fields["score"];
+    let root = t.fields["root"];
+    let f32_addr = t.fields["f32"];
+    let f64_addr = t.fields["f64"];
+    let utf8_addr = t.fields["utf8"];
+    let utf16_addr = t.fields["utf16"];
+    let marker = t.fields["marker"];
+
+    // Verify scan::Session live read & resolution helpers directly.
+    assert_eq!(
+        s.read_bytes(score, 4).unwrap(),
+        713_942_875_i32.to_le_bytes()
+    );
+    assert!(s.read_bytes(0, 4).is_err());
+    assert!(s.read_bytes(score, 0).is_err());
+    let avail = s.read_available(utf8_addr, 64).unwrap().unwrap();
+    assert!(avail.starts_with("Caffè-星\0".as_bytes()));
+    assert_eq!(s.read_available(0x10, 16).unwrap(), None);
+    let (reg_base, reg_size, reg_flags, reg_kind) = s.region_at(score).unwrap().unwrap();
+    assert!(reg_base <= score && score < reg_base + reg_size);
+    assert_ne!(reg_flags & 2, 0);
+    assert!(reg_kind == 0x20000 || reg_kind == 0x40000 || reg_kind == 0x1000000);
+    let mut syms = BTreeMap::from([("myscore".to_owned(), score)]);
+    let aliases = BTreeMap::from([("step".to_owned(), "#4".to_owned())]);
+    assert_eq!(
+        s.resolve_expression("myscore+step", &syms, &aliases)
+            .unwrap(),
+        score + 4
+    );
+    let display = BTreeMap::from([("myscore".to_owned(), "MyScore".to_owned())]);
+    assert_eq!(
+        s.describe_address(score, true, true, &syms, &display)
+            .unwrap(),
+        "MyScore"
+    );
+    syms.clear();
+    let mod_desc = s
+        .describe_address(marker, true, true, &syms, &display)
+        .unwrap();
+    assert!(mod_desc.contains("cheat-star-fixture"), "{mod_desc}");
+
+    let is64 = size_of::<usize>() == 8;
+    let ct = Table::parse(format!(
+        r#"<CheatTable>
+        <CheatEntries>
+          <CheatEntry>
+            <ID>1</ID>
+            <Description>"Score"</Description>
+            <VariableType>4 Bytes</VariableType>
+            <Address>[[{root:X}]]</Address>
+          </CheatEntry>
+          <CheatEntry>
+            <ID>2</ID>
+            <Description>"WriteAA"</Description>
+            <VariableType>Auto Assembler Script</VariableType>
+            <AssemblerScript>[ENABLE]
+{score:X}:
+dd #999
+[DISABLE]
+</AssemblerScript>
+          </CheatEntry>
+        </CheatEntries>
+        <LuaScript><![CDATA[
+if getOpenedProcessID() == 0 then error('no pid') end
+assert(getOpenedProcessID() == {pid})
+assert(targetIs64Bit() == {is64})
+
+local mods = enumModules()
+local foundMod = false
+for _, m in ipairs(mods) do
+  if m.Name == 'cheat-star-fixture' then
+    foundMod = true
+    assert(m.Address > 0 and m.Size > 0 and m.Is64Bit == {is64})
+  end
+end
+assert(foundMod, 'fixture module missing')
+assert(#enumModules(0) == #mods and #enumModules({pid}) == #mods)
+assert(not pcall(enumModules, {pid} + 1))
+
+local modSize = getModuleSize('cheat-star-fixture')
+assert(modSize and modSize >= 0x1000)
+assert(inModule(0x{marker:X}))
+local reg = getMemoryRegion(0x{score:X})
+assert(reg and reg.BaseAddress <= 0x{score:X} and reg.RegionSize >= 4 and reg.Protect ~= 0)
+
+local modName = getNameFromAddress(0x{marker:X})
+assert(modName:find('cheat-star-fixture', 1, true), modName)
+registerSymbol('LiveScore', 0x{score:X})
+assert(getNameFromAddress(0x{score:X}) == 'LiveScore')
+
+local pat = 'DE AD 42 19 7E C3 55 A8 11 9F 6B 04 E2 3C 8D 77'
+local found = AOBScanModuleUnique('cheat-star-fixture', pat)
+assert(found == 0x{marker:X}, tostring(found))
+assert(aOBScanModuleUnique('cheat-star-fixture', pat) == found)
+local list = AOBScanModule('cheat-star-fixture', pat)
+assert(list and list.Count == 1 and tonumber(list[0], 16) == 0x{marker:X})
+list.destroy()
+
+assert(readInteger(0x{score:X}) == 713942875)
+assert(math.abs(readFloat(0x{f32_addr:X}) - 12.3) < 0.001)
+assert(math.abs(readDouble(0x{f64_addr:X}) - (-12.3)) < 0.0001)
+assert(readString(0x{utf8_addr:X}, 32, false) == 'Caffè-星')
+assert(readString(0x{utf16_addr:X}, 32, true) == 'Neve-☃')
+assert(readInteger(0x10) == nil)
+
+local rec = getAddressList().getMemoryRecordByDescription('Score')
+assert(rec.CurrentAddress == 0x{score:X})
+assert(rec.Value == '713942875' and rec.NumericalValue == 713942875)
+
+-- Extended Lua 5.3 stdlib: metatables, rawset/rawlen, bit32, monotonic os.clock
+local mt = {{ __index = {{ boost = 7 }} }}
+local box = setmetatable({{ 10, 20 }}, mt)
+assert(getmetatable(box) == mt and box.boost == 7 and rawlen(box) == 2)
+rawset(box, 3, 30)
+assert(rawlen(box) == 3)
+assert(getmetatable(getAddressList()) == false)
+assert(not pcall(setmetatable, getAddressList(), {{}}))
+
+assert(bit32.band(0xFF0F, 0x0FFF) == 0x0F0F)
+assert(bit32.bor(0x10, 0x05) == 0x15)
+assert(bit32.bxor(0xAA, 0xFF) == 0x55)
+assert(bit32.bnot(0) == 0xFFFFFFFF)
+assert(bit32.lshift(1, 8) == 256 and bit32.rshift(256, 8) == 1)
+assert(bit32.arshift(0x80000000, 4) == 0xF8000000)
+assert(bit32.btest(0x10, 0x10) and not bit32.btest(0x10, 0x01))
+assert(bit32.extract(0xABCD, 4, 8) == 0xBC)
+assert(bit32.replace(0xABCD, 0x55, 4, 8) == 0xA55D)
+local t0 = os.clock()
+local t1 = os.clock()
+assert(type(t0) == 'number' and t0 >= 0 and t1 >= t0)
+assert(os.execute == nil and os.remove == nil and os.getenv == nil)
+assert(io == nil and load == nil and require == nil)
+
+-- Read-only session must never expose or permit writes
+assert(writeInteger == nil and writeBytes == nil and writeString == nil and memoryrecord_setValue == nil)
+assert(not pcall(function() rec.Value = '999' end))
+print('ro-ok')
+]]></LuaScript>
+        </CheatTable>"#
+    ))
+    .unwrap();
+
+    let run = ct
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&s),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, ["ro-ok"]);
+    assert!(run.writes.is_none());
+    assert_eq!(t.send("READ score"), "713942875");
+
+    // AA byte store on read-only live session must fail.
+    assert!(
+        ct.run_lua_with_options(cheat_star::lua::Session {
+            id: Some(2),
+            live: Some(&s),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert_eq!(t.send("READ score"), "713942875");
+
+    // Invalid Session combinations are rejected.
+    let img = image(&[(score, 713_942_875_i32.to_le_bytes().to_vec())]);
+    assert!(
+        ct.run_lua_with_options(cheat_star::lua::Session {
+            image: Some(&img),
+            live: Some(&s),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(
+        ct.run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&s),
+            simulate: true,
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    t.quit();
+}
+
+#[test]
+fn live_lua_read_write_mutates_score_pointer_chain_and_aa_record() {
+    let mut t = Target::start();
+    let pid = t.child.id();
+    let s = Process::by_pid(pid).unwrap().attach_writable().unwrap();
+    let score = t.fields["score"];
+    let reserve = t.fields["reserve"];
+    let root = t.fields["root"];
+    let marker = t.fields["marker"];
+
+    let ct = Table::parse(format!(
+        r#"<CheatTable>
+        <CheatEntries>
+          <CheatEntry>
+            <ID>1</ID>
+            <Description>"ScorePtr"</Description>
+            <VariableType>4 Bytes</VariableType>
+            <Address>[[{root:X}]]</Address>
+          </CheatEntry>
+          <CheatEntry>
+            <ID>10</ID>
+            <Description>"LiveAA"</Description>
+            <VariableType>Auto Assembler Script</VariableType>
+            <AssemblerScript>[ENABLE]
+aobscanmodule(MarkerSym, cheat-star-fixture, DE AD 42 19 7E C3 55 A8 11 9F 6B 04 E2 3C 8D 77)
+registersymbol(MarkerSym)
+{reserve:X}:
+dd #445566
+{{$lua}}
+assert(getAddress('MarkerSym') == 0x{marker:X})
+local Helper = {{}}
+Helper.__index = Helper
+function Helper.new(delta) return setmetatable({{ delta = delta }}, Helper) end
+function Helper:compute(x) return bit32.bxor(bit32.band(x, 0xFFFF), self.delta) end
+
+local h = Helper.new(0x1234)
+local before = readInteger(0x{score:X})
+assert(before == 713942875)
+local computed = h:compute(before)
+assert(writeInteger(0x{score:X}, computed))
+assert(readInteger(0x{score:X}) == computed)
+
+local rec = getAddressList().getMemoryRecordByDescription('ScorePtr')
+assert(rec.NumericalValue == computed)
+rec.Value = tostring(computed + 1000)
+assert(readInteger(0x{score:X}) == computed + 1000)
+assert(readInteger(0x{reserve:X}) == 445566)
+assert(cheatStarSimulation == nil)
+print('rw-ok', computed + 1000)
+{{$asm}}
+[DISABLE]
+unregistersymbol(MarkerSym)
+</AssemblerScript>
+          </CheatEntry>
+        </CheatEntries>
+        </CheatTable>"#
+    ))
+    .unwrap();
+
+    let expected_score = ((713_942_875_u32 & 0xFFFF) ^ 0x1234) + 1000;
+    let run = ct
+        .run_lua_with_options(cheat_star::lua::Session {
+            id: Some(10),
+            live: Some(&s),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, [format!("rw-ok\t{expected_score}")]);
+    let writes = run.writes.expect("writable live run reports writes");
+    assert_eq!(writes.operations, 3);
+    assert_eq!(writes.bytes, 12);
+
+    // Child itself observes the exact Lua- and AA-written values.
+    assert_eq!(t.send("READ score"), expected_score.to_string());
+    assert_eq!(t.send("READ reserve"), "445566");
+
+    t.quit();
+}
+
+#[test]
+fn live_lua_aobscan_memscan_and_foundlist_track_live_writes() {
+    let mut t = Target::start();
+    let pid = t.child.id();
+    let s = Process::by_pid(pid).unwrap().attach_writable().unwrap();
+    let score = t.fields["score"];
+    let pattern = t.fields["pattern"];
+    let marker = t.fields["marker"];
+
+    let ct = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+local aob = AOBScan('A3 71 ?? C4 F9 1B 38 DA')
+assert(aob and aob.Count >= 1)
+local sawPattern = false
+for i = 0, aob.Count - 1 do
+  if tonumber(aob[i], 16) == 0x{pattern:X} then sawPattern = true end
+end
+assert(sawPattern, 'pattern address missing from AOBScan')
+aob.destroy()
+
+local unique = AOBScanUnique('DE AD 42 19 7E C3 55 A8 11 9F 6B 04 E2 3C 8D 77')
+assert(unique == 0x{marker:X}, tostring(unique))
+
+local ms = createMemScan()
+local fl = createFoundList(ms)
+ms.firstScan(soExactValue, vtDword, rtRounded, '713942875', nil,
+  0x{score:X}, 0x{score:X} + 4, '+W', fsmAligned, '4', false, false, false, false)
+ms.waitTillDone()
+fl.initialize()
+assert(fl.Count == 1)
+assert(tonumber(fl.Address[0], 16) == 0x{score:X})
+assert(fl.Value[0] == '713942875')
+
+writeInteger(0x{score:X}, 713942900)
+assert(fl.Value[0] == '713942900')
+
+ms.nextScan(soIncreasedValue, rtRounded)
+fl.initialize()
+assert(fl.Count == 1 and tonumber(fl[0], 16) == 0x{score:X} and fl.Value[0] == '713942900')
+fl.destroy()
+ms.destroy()
+print('scan-ok')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+
+    let run = ct
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&s),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, ["scan-ok"]);
+    assert_eq!(t.send("READ score"), "713942900");
+
+    t.quit();
+}
+
+#[test]
+fn foundlist_value_reads_aob_and_bitfield_matches_straddling_adjacent_readable_mappings() {
+    // Allocate 3 contiguous pages: page0 (rw-p), page1 (r--p), page2 (---p).
+    // Place an 8-byte AOB pattern and a 15-bit bitfield straddling page0 -> page1.
+    let mut cmd = Command::new("python3");
+    cmd.args([
+        "-I",
+        "-S",
+        "-c",
+        r#"
+import ctypes, mmap, sys
+libc = ctypes.CDLL(None)
+libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+libc.mprotect.restype = ctypes.c_int
+ps = mmap.PAGESIZE
+buf = mmap.mmap(-1, 3 * ps, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+base = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+# AOB straddling page0 -> page1 at boundary - 4 .. boundary + 4
+aob = bytes([0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x17, 0x28])
+buf[ps - 4 : ps + 4] = aob
+# 15-bit bitfield value 0b101_1010_0110_1101 starting at bit 3 of (ps - 1):
+# low byte at ps - 1 has bits 3..7 = lower 5 bits (01101) -> (0b01101 << 3) | 0b000 = 0x68
+# Wait: make sure the AOB doesn't collide; place bitfield at the same boundary!
+# Actually, let's place AOB at ps - 4 .. ps + 4 and use a distinct bitfield pattern
+# inside the exact boundary bytes ps - 1 .. ps + 1:
+# byte[ps - 1] = 0xD4 (bits: 1101_0100), byte[ps] = 0xE5 (bits: 1110_0101), byte[ps + 1] = 0xF6 (bits: 1111_0110)
+# 15-bit value at (ps - 1, bit 3):
+# ((0xF6E5D4 >> 3) & 0x7FFF) = 0x4CBA = 0b100110010111010
+rc1 = libc.mprotect(base + ps, ps, mmap.PROT_READ)
+rc2 = libc.mprotect(base + 2 * ps, ps, 0)
+assert rc1 == 0 and rc2 == 0
+print(f"{base:#x} {ps:#x}", flush=True)
+if sys.stdin.readline().strip() == "QUIT":
+    print("OK", flush=True)
+"#,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped());
+    let mut launched = Launched::spawn(&mut cmd).unwrap();
+    let mut output = BufReader::new(launched.child_mut().stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let mut parts = line.split_whitespace();
+    let base = u64::from_str_radix(parts.next().unwrap().strip_prefix("0x").unwrap(), 16).unwrap();
+    let ps = u64::from_str_radix(parts.next().unwrap().strip_prefix("0x").unwrap(), 16).unwrap();
+    let boundary = base + ps;
+    let aob_addr = boundary - 4;
+    let bit_addr = boundary - 1;
+
+    let session = launched.attach_writable().unwrap();
+    // Confirm the kernel kept page0 (rw-p) and page1 (r--p) as two distinct adjacent mappings.
+    let regions = session.readable_regions().unwrap();
+    let r0 = regions.iter().find(|r| r.span.contains(&aob_addr)).unwrap();
+    let r1 = regions.iter().find(|r| r.span.contains(&boundary)).unwrap();
+    assert_eq!(r0.span.end, boundary);
+    assert_eq!(r1.span.start, boundary);
+    assert_ne!(r0.permissions, r1.permissions);
+
+    // Direct read_bytes succeeds across page0 -> page1, fails across page1 -> page2 (---p).
+    assert_eq!(
+        session.read_bytes(aob_addr, 8).unwrap(),
+        [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x17, 0x28]
+    );
+    assert_eq!(
+        session
+            .read_bytes(base + 2 * ps - 4, 8)
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::Missing(base + 2 * ps - 4))
+    );
+    // Conservative write_bytes still rejects writes crossing mapping boundaries.
+    assert_eq!(
+        session
+            .write_bytes(aob_addr, &[0u8; 8])
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::Missing(aob_addr))
+    );
+
+    // 15-bit value starting at bit 3 of boundary - 1 from bytes [0xD4, 0xE5, 0xF6]:
+    let expected_bits = format!("{:015b}", (0xF6E5D4_u32 >> 3) & 0x7FFF);
+
+    // Lua FirstScan -> FoundList.Value -> NextScan Unchanged for BOTH AOB and Bitfield straddling page0 -> page1.
+    let ct = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+-- 1. AOB match straddling rw-p -> r--p boundary
+local ms = createMemScan()
+local fl = createFoundList(ms)
+ms.firstScan(soExactValue, vtByteArray, rtRounded, 'A1 B2 C3 D4 E5 F6 17 28', nil,
+  0x{base:X}, 0x{end:X}, '', fsmNotAligned, '', true, false, false, false)
+ms.waitTillDone()
+fl.initialize()
+assert(fl.Count == 1, 'expected 1 AOB hit, got ' .. tostring(fl.Count))
+assert(tonumber(fl.Address[0], 16) == 0x{aob_addr:X})
+assert(fl.Value[0] == 'A1 B2 C3 D4 E5 F6 17 28', 'got ' .. tostring(fl.Value[0]))
+ms.nextScan(soUnchanged, rtRounded)
+fl.initialize()
+assert(fl.Count == 1, 'expected 1 unchanged AOB hit, got ' .. tostring(fl.Count))
+assert(fl.Value[0] == 'A1 B2 C3 D4 E5 F6 17 28')
+fl.destroy()
+ms.destroy()
+
+-- 2. Bitfield match straddling rw-p -> r--p boundary (15 bits starting at bit 3 of boundary - 1)
+local ms2 = createMemScan()
+local fl2 = createFoundList(ms2)
+ms2.firstScan(soExactValue, vtBinary, rtRounded, '{expected_bits}', nil,
+  0x{bit_lo:X}, 0x{bit_hi:X}, '', fsmNotAligned, '', false, false, false, false)
+ms2.waitTillDone()
+fl2.initialize()
+assert(fl2.Count == 1, 'expected 1 bitfield hit, got ' .. tostring(fl2.Count))
+assert(tonumber(fl2.Address[0], 16) == 0x{bit_addr:X})
+assert(fl2.BitStart[0] == 3, 'got bit ' .. tostring(fl2.BitStart[0]))
+assert(fl2.Value[0] == '{expected_bits}', 'got ' .. tostring(fl2.Value[0]))
+ms2.nextScan(soUnchanged, rtRounded)
+fl2.initialize()
+assert(fl2.Count == 1, 'expected 1 unchanged bitfield hit, got ' .. tostring(fl2.Count))
+assert(fl2.Value[0] == '{expected_bits}')
+fl2.destroy()
+ms2.destroy()
+print('straddle-ok')
+]]></LuaScript></CheatTable>"#,
+        base = base,
+        end = base + 2 * ps,
+        aob_addr = aob_addr,
+        bit_lo = boundary - 2,
+        bit_hi = boundary + 3,
+        bit_addr = bit_addr,
+        expected_bits = expected_bits,
+    ))
+    .unwrap();
+
+    let run = ct
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&session),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, ["straddle-ok"]);
+
+    let mut stdin = launched.child_mut().stdin.take().unwrap();
+    writeln!(stdin, "QUIT").unwrap();
+    let mut ok = String::new();
+    output.read_line(&mut ok).unwrap();
+    assert_eq!(ok.trim(), "OK");
+    assert!(launched.child_mut().wait().unwrap().success());
+}
+
+#[test]
+fn live_lua_aob_unique_stops_early_and_shares_scan_and_memory_budget_with_aa() {
+    let mut t = Target::start();
+    let info: Value = serde_json::from_str(&t.send("BIGBUF")).unwrap();
+    let base = u64::from_str_radix(
+        info["base"].as_str().unwrap().strip_prefix("0x").unwrap(),
+        16,
+    )
+    .unwrap();
+    let s = t.session();
+    let marker = t.fields["marker"];
+
+    // 1. Live AOBScanUnique / AOBScanModuleUnique return nil cleanly on >16,384 (and >1,000,000) matches.
+    let unique_ct = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+assert(AOBScanUnique('00') == nil)
+assert(aobScanUnique('00') == nil)
+assert(AOBScanModuleUnique('cheat-star-fixture', '00') == nil)
+assert(aobScanModuleUnique('cheat-star-fixture', '00') == nil)
+assert(aobScanModuleUnique('cheat-star-fixture', 'DE AD 42 19 7E C3 55 A8 11 9F 6B 04 E2 3C 8D 77') == 0x{marker:X})
+print('unique-ok')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let run = unique_ct
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&s),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, ["unique-ok"]);
+
+    // 2. AA aobscanmodule scans share the 256-scan LiveBudget with Lua scans.
+    let make_budget_ct = |lua_scans: usize| {
+        Table::parse(format!(
+            r#"<CheatTable><CheatEntries><CheatEntry>
+            <ID>1</ID>
+            <Description>"SharedBudget"</Description>
+            <VariableType>Auto Assembler Script</VariableType>
+            <AssemblerScript>[ENABLE]
+aobscanmodule(M1, cheat-star-fixture, DE AD 42 19 7E C3 55 A8 11 9F 6B 04 E2 3C 8D 77)
+aobscanmodule(M2, cheat-star-fixture, DE AD 42 19 7E C3 55 A8 11 9F 6B 04 E2 3C 8D 77)
+{{$lua}}
+for i = 1, {lua_scans} do
+  assert(AOBScanModuleUnique('cheat-star-fixture', 'DE AD 42 19 7E C3 55 A8 11 9F 6B 04 E2 3C 8D 77') == 0x{marker:X})
+end
+print('budget-ok')
+{{$asm}}
+[DISABLE]
+</AssemblerScript>
+            </CheatEntry></CheatEntries></CheatTable>"#
+        ))
+        .unwrap()
+    };
+    // 2 AA scans + 254 Lua scans = 256 -> succeeds.
+    let ok_run = make_budget_ct(254)
+        .run_lua_with_options(cheat_star::lua::Session {
+            id: Some(1),
+            live: Some(&s),
+            timeout: Some(std::time::Duration::from_secs(30)),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ok_run.output, ["budget-ok"]);
+    // 2 AA scans + 255 Lua scans = 257 -> exceeds shared 256-scan limit.
+    let err = make_budget_ct(255)
+        .run_lua_with_options(cheat_star::lua::Session {
+            id: Some(1),
+            live: Some(&s),
+            timeout: Some(std::time::Duration::from_secs(30)),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("Scan count limit exceeded"),
+        "{err:#}"
+    );
+
+    // 3. Cumulative Rust-side retained hit memory across live scans is capped at 64 MiB.
+    let mem_cap_ct = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+local scans = {{}}
+for i = 1, 20 do
+  local ms = createMemScan()
+  ms.firstScan(soExactValue, vtByte, rtRounded, '0', nil,
+    0x{start:X}, 0x{end:X}, '+W', fsmNotAligned, '', false, false, false, false)
+  scans[i] = ms
+end
+]]></LuaScript></CheatTable>"#,
+        start = base + 0x2000,
+        end = base + 0x2000 + 300_000,
+    ))
+    .unwrap();
+    let mem_err = mem_cap_ct
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&s),
+            timeout: Some(std::time::Duration::from_secs(15)),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        format!("{mem_err:#}").contains("Live scan memory limit exceeded"),
+        "{mem_err:#}"
+    );
+
+    t.quit();
+}

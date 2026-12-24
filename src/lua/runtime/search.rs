@@ -1,8 +1,16 @@
 //! Only the built-in adapter handles the private result userdata. Its samples
-//! remain immutable while FoundList.Value reads the current simulated bytes.
-use crate::scan::offline::{Request, Results};
+//! remain immutable while FoundList.Value reads the current bytes.
+use crate::scan::{
+    Matches,
+    offline::{Request, Results},
+};
 use mlua::{Error, Table, UserData, UserDataMethods};
 use std::fmt::Write;
+
+pub(super) enum ScanHits {
+    Offline(Results),
+    Live(Matches),
+}
 
 pub(super) fn request(params: Table) -> mlua::Result<Request> {
     let field = |key: &str| -> mlua::Result<String> {
@@ -38,24 +46,45 @@ pub(super) fn request(params: Table) -> mlua::Result<Request> {
     })
 }
 
-impl UserData for Results {
+impl UserData for ScanHits {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("count", |_, r, ()| Ok(r.addresses.len()));
-        methods.add_method("first", |_, r, ()| Ok(r.addresses.first().copied()));
-        methods.add_method("address", |_, r, i: usize| {
-            let at = r
-                .addresses
-                .get(i)
-                .ok_or_else(|| Error::runtime("FoundList index out of range"))?;
-            Ok(format!("{at:08X}"))
+        methods.add_method("count", |_, r, ()| {
+            Ok(match r {
+                Self::Offline(hits) => hits.addresses.len(),
+                Self::Live(hits) => hits.len(),
+            })
         });
-        methods.add_method("bit", |_, r, i: usize| r.bit(i).map_err(Error::external));
-        methods.add_method("text", |_, r, ()| {
-            let mut s = String::new();
-            for at in &r.addresses {
-                writeln!(s, "{at:08X}").unwrap()
+        methods.add_method("first", |_, r, ()| {
+            Ok(match r {
+                Self::Offline(hits) => hits.addresses.first().copied(),
+                Self::Live(hits) => hits.first(),
+            })
+        });
+        methods.add_method("address", |_, r, i: usize| match r {
+            Self::Offline(hits) => {
+                let at = hits
+                    .addresses
+                    .get(i)
+                    .ok_or_else(|| Error::runtime("FoundList index out of range"))?;
+                Ok(format!("{at:08X}"))
             }
-            Ok(s)
+            Self::Live(hits) => hits.address_hex(i).map_err(Error::external),
+        });
+        methods.add_method("bit", |_, r, i: usize| match r {
+            Self::Offline(hits) => hits.bit(i).map_err(Error::external),
+            Self::Live(hits) => hits.bit(i).map_err(Error::external),
+        });
+        methods.add_method("text", |_, r, ()| {
+            Ok(match r {
+                Self::Offline(hits) => {
+                    let mut s = String::new();
+                    for at in &hits.addresses {
+                        writeln!(s, "{at:08X}").unwrap()
+                    }
+                    s
+                }
+                Self::Live(hits) => hits.text(),
+            })
         });
     }
 }

@@ -37,6 +37,18 @@ impl Fields {
         let n = extract(self.size, bytes, bit);
         Ok(format_value(self.size, self.decimal, n))
     }
+
+    pub(super) fn value_with(
+        &self,
+        at: u64,
+        index: usize,
+        read: impl FnOnce(u64, usize) -> Result<Vec<u8>>,
+    ) -> Result<String> {
+        let bit = self.starts[index];
+        let bytes = read(at, self.span(bit))?;
+        let n = extract(self.size, &bytes, bit);
+        Ok(format_value(self.size, self.decimal, n))
+    }
 }
 
 pub(in crate::scan) struct BitMatcher {

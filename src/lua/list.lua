@@ -129,7 +129,7 @@ local function delete(record)
     -- Clear the method backing table too, so a saved reference to a deleted
     -- record can never refer to a successor at the same visible index.
     for key in next, row do row[key] = nil end
-    setmetatable(row, {__index=deleted, __newindex=deleted})
+    setmetatable(row, {__index=deleted, __newindex=deleted, __metatable=false})
   end
   move(view, final+1, data.Count-1, first)
   local oldCount = data.Count

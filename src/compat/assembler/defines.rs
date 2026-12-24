@@ -145,14 +145,129 @@ pub(crate) enum ImageAction {
     Symbol(bool, Option<u64>),
 }
 
-/// Resolve unique patterns in the caller's original image. The resulting
-/// alias obeys the same phase and line visibility rules as define.
+pub(crate) enum PlanSource<'a> {
+    Image(&'a crate::scan::MemoryImage),
+    Live(&'a crate::scan::Session),
+}
+
+/// Resolve unique patterns in the caller's original image or live process.
+/// The resulting alias obeys the same phase and line visibility rules as define.
 pub(crate) struct ImagePlan<'a> {
-    pub memory: &'a crate::scan::MemoryImage,
-    pub simulate: bool,
-    pub budget: crate::scan::offline::Budget,
+    pub source: PlanSource<'a>,
+    pub writable: bool,
+    pub offline_budget: std::rc::Rc<std::cell::RefCell<crate::scan::offline::Budget>>,
+    pub live_budget: std::rc::Rc<std::cell::RefCell<crate::scan::LiveBudget>>,
+    pub progress: std::rc::Rc<crate::scan::Progress>,
+    pub abort: Option<anyhow::Error>,
 }
 impl ImagePlan<'_> {
+    fn aob_unique(&mut self, module: Option<&str>, low: &str) -> Result<u64, &'static str> {
+        use crate::scan::{AccessError, Request};
+        if let Err(err) = self.progress.check() {
+            self.abort = Some(err);
+            return Err("aborted");
+        }
+        match self.source {
+            PlanSource::Image(memory) => {
+                let range = if let Some(raw) = module {
+                    let name = raw
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .unwrap_or(raw);
+                    let m = memory
+                        .module_list
+                        .iter()
+                        .find(|m| m.name.eq_ignore_ascii_case(name))
+                        .ok_or("unknown_module")?;
+                    m.base..m.base + m.size.ok_or("unknown_module_size")?
+                } else {
+                    0..u64::MAX
+                };
+                let q = Request {
+                    range,
+                    low: low.into(),
+                    option: 1,
+                    vartype: 8,
+                    ..Default::default()
+                };
+                let hits = match memory.search_limited(
+                    q,
+                    None,
+                    Some(2),
+                    &mut self.offline_budget.borrow_mut(),
+                ) {
+                    Ok(hits) => hits,
+                    Err(err) => {
+                        if err.downcast_ref::<AccessError>() == Some(&AccessError::Cancelled) {
+                            self.abort = Some(err);
+                            return Err("aborted");
+                        }
+                        return Err("invalid_or_excessive_pattern");
+                    }
+                };
+                match hits.addresses.as_slice() {
+                    [] => Err("pattern_missing"),
+                    [at] => Ok(*at),
+                    _ => Err("pattern_ambiguous"),
+                }
+            }
+            PlanSource::Live(session) => {
+                if let Err(err) = self.live_budget.borrow_mut().charge_run() {
+                    self.abort = Some(err);
+                    return Err("aborted");
+                }
+                let range = if let Some(raw) = module {
+                    let name = raw
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .unwrap_or(raw);
+                    let info = session.module(name).map_err(|_| "unknown_module")?;
+                    let end = info
+                        .base
+                        .checked_add(info.size)
+                        .ok_or("unknown_module_size")?;
+                    info.base..end
+                } else {
+                    0..u64::MAX
+                };
+                let hits = match session.aob_scan_limited(low, range, "", Some(2), &self.progress) {
+                    Ok(hits) => hits,
+                    Err(err) => {
+                        if err.downcast_ref::<AccessError>() == Some(&AccessError::Cancelled) {
+                            self.abort = Some(err);
+                            return Err("aborted");
+                        }
+                        return Err("invalid_or_excessive_pattern");
+                    }
+                };
+                match hits.rows.as_slice() {
+                    [] => Err("pattern_missing"),
+                    [hit] => Ok(hit.address),
+                    _ => Err("pattern_ambiguous"),
+                }
+            }
+        }
+    }
+
+    fn module_base(&self, name: &str) -> Option<u64> {
+        let wanted = name.trim_matches('"');
+        match self.source {
+            PlanSource::Image(memory) => memory
+                .module_list
+                .iter()
+                .find(|m| m.name.eq_ignore_ascii_case(wanted))
+                .map(|m| m.base),
+            PlanSource::Live(session) => session.module(wanted).ok().map(|m| m.base),
+        }
+    }
+
+    fn has_bytes(&self, address: u64, count: usize) -> bool {
+        match self.source {
+            PlanSource::Image(memory) => memory.bytes(address, count).is_some(),
+            PlanSource::Live(session) => session.read_bytes(address, count).is_ok(),
+        }
+    }
+
     fn prepare(
         &mut self,
         table: &Table,
@@ -162,7 +277,7 @@ impl ImagePlan<'_> {
         line: usize,
         text: &str,
     ) -> Result<(), &'static str> {
-        use crate::scan::{Request, StaticExpr};
+        use crate::scan::StaticExpr;
         let (op, rest) = operation(text);
         if op.eq_ignore_ascii_case("aobscan") || op.eq_ignore_ascii_case("aobscanmodule") {
             if phase == Phase::Disable || text.len() > 16384 {
@@ -174,42 +289,16 @@ impl ImagePlan<'_> {
                 .ok_or("bad_arguments")?;
             let mut fields = super::plan::fields(args);
             let name = fields.next().ok_or("missing_name")?;
-            let range = if op.eq_ignore_ascii_case("aobscanmodule") {
-                let raw = fields.next().ok_or("missing_module")?;
-                let name = raw
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .unwrap_or(raw);
-                let m = self
-                    .memory
-                    .module_list
-                    .iter()
-                    .find(|m| m.name.eq_ignore_ascii_case(name))
-                    .ok_or("unknown_module")?;
-                m.base..m.base + m.size.ok_or("unknown_module_size")?
+            let module = if op.eq_ignore_ascii_case("aobscanmodule") {
+                Some(fields.next().ok_or("missing_module")?)
             } else {
-                0..u64::MAX
+                None
             };
             let low = fields.next().ok_or("missing_pattern")?;
             if fields.next().is_some() {
                 return Err("bad_arguments");
             }
-            let q = Request {
-                range,
-                low: low.into(),
-                option: 1,
-                vartype: 8,
-                ..Default::default()
-            };
-            let hits = self
-                .memory
-                .search(q, None, &mut self.budget)
-                .map_err(|_| "invalid_or_excessive_pattern")?;
-            let at = match hits.addresses.as_slice() {
-                [] => return Err("pattern_missing"),
-                [at] => at,
-                _ => return Err("pattern_ambiguous"),
-            };
+            let at = self.aob_unique(module, low)?;
             scope.enter(phase);
             return scope.declare(table, phase, line, &format!("define({name},#{at})"));
         }
@@ -303,8 +392,11 @@ impl ImagePlan<'_> {
             _ if origin.is_some() => return Err("unsupported"),
             _ => return scope.check_line(table, steps, phase, line, text),
         };
-        if !self.simulate {
-            return Err("requires_simulated_writes");
+        if !self.writable {
+            return Err(match self.source {
+                PlanSource::Image(_) => "requires_simulated_writes",
+                PlanSource::Live(_) => "read_only",
+            });
         }
         if phase == Phase::Shared || steps.len() >= 256 || text.len() > 16384 {
             return Err("invalid_data_row");
@@ -326,15 +418,12 @@ impl ImagePlan<'_> {
                 let address = match table.aa_expression(origin, &scope.names) {
                     Ok(StaticExpr::Number(n)) if n > 0 => n as u64,
                     Ok(StaticExpr::Relative(name, offset)) => self
-                        .memory
-                        .module_list
-                        .iter()
-                        .find(|m| m.name.eq_ignore_ascii_case(name.trim_matches('"')))
-                        .and_then(|m| m.base.checked_add_signed(offset))
+                        .module_base(&name)
+                        .and_then(|base| base.checked_add_signed(offset))
                         .ok_or("unresolved_data_address")?,
                     _ => return Err("unresolved_data_address"),
                 };
-                if self.memory.bytes(address, 1).is_none() {
+                if !self.has_bytes(address, 1) {
                     return Err("missing_data_span");
                 }
                 scope.cursor = Some(address);
@@ -364,7 +453,7 @@ impl ImagePlan<'_> {
                 }
             }
         }
-        if self.memory.bytes(address, bytes.len()).is_none() {
+        if !self.has_bytes(address, bytes.len()) {
             return Err("missing_data_span");
         }
         scope.cursor = address.checked_add(bytes.len() as u64);
@@ -406,6 +495,7 @@ fn assertion(
 pub(crate) enum ConditionError {
     Rejected(Finding),
     Incomplete,
+    Aborted(anyhow::Error),
 }
 
 // Keep the original operation, phase and line at the point of rejection.
@@ -504,6 +594,9 @@ impl Table {
                 problem = Some(ConditionError::Rejected(rejected(phase, line, text, code)));
             }
         });
+        if let Some(err) = image.as_mut().and_then(|plan| plan.abort.take()) {
+            return Err(ConditionError::Aborted(err));
+        }
         if let Some(error) = problem {
             return Err(error);
         }

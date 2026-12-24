@@ -27,7 +27,7 @@ fn run(s: &str) {
 fn string_lists_are_standalone_owned_and_memory_functions_are_gated() {
     table(
         r#"
-assert(AOBScan==nil and createMemScan==nil and CreateFoundList==nil)
+assert(AOBScan==nil and aobScan==nil and aobScanModule==nil and aobScanUnique==nil and aobScanModuleUnique==nil and createMemScan==nil and CreateFoundList==nil)
 local sl=CreateStringList()
 assert(sl.add('Alpha',9)==0 and sl:add('Gamma')==1)
 sl.insert(1,'Beta')
@@ -335,4 +335,123 @@ fn aobscan_matches_a_reference_search_for_mixed_protections_and_absolute_alignme
         let r=table(&format!("local hits=AOBScan('AB 4?','+W',fsmAligned,'{stride:X}') if hits then for i=0,hits.Count-1 do print(hits[i]) end end")).run_lua_with_image(None,Some(&im)).unwrap();
         assert_eq!(r.output, expected)
     }
+}
+
+#[test]
+fn aobscan_module_and_unique_helpers_and_opt_in_extended_stdlib() {
+    // 1. Offline image AOBScanModule, AOBScanUnique, AOBScanModuleUnique + aliases.
+    run(r#"
+local unique = AOBScanUnique('AA BB CD', '+X-W')
+assert(unique == 0x123456789AB)
+assert(aOBScanUnique('AA BB CD', '+X-W') == unique)
+assert(aobScanUnique('AA BB CD', '+X-W') == unique)
+-- Ambiguous or missing patterns return nil for Unique variants.
+assert(AOBScanUnique('AA BB') == nil)
+assert(AOBScanUnique('DE AD BE EF') == nil)
+
+local scanHits = aobScan('AA BB CD', '+X-W')
+assert(scanHits and scanHits.Count == 1 and scanHits[0] == '123456789AB')
+scanHits.destroy()
+
+local modHits = AOBScanModule('demo.exe', 'AA BB ??')
+assert(modHits and modHits.Count == 2 and modHits[0] == '00001001' and modHits[1] == '00001004')
+modHits.destroy()
+local modAlias = aobScanModule('demo.exe', 'AA BB ??')
+assert(modAlias and modAlias.Count == 2)
+modAlias.destroy()
+assert(aOBScanModule('demo.exe', 'DE AD') == nil)
+
+local modUnique = AOBScanModuleUnique('demo.exe', 'AA BB CA')
+assert(modUnique == 0x1001 and aOBScanModuleUnique('demo.exe', 'AA BB CA') == 0x1001 and aobScanModuleUnique('demo.exe', 'AA BB CA') == 0x1001)
+assert(AOBScanModuleUnique('demo.exe', 'AA BB') == nil)
+assert(AOBScanModuleUnique('demo.exe', 'DE AD') == nil)
+
+-- Default offline mode keeps extended stdlib disabled.
+assert(bit32 == nil and os == nil and setmetatable == nil and getmetatable == nil and rawset == nil and rawlen == nil)
+"#);
+
+    // 2. Opt-in extended_stdlib enables safe metatables, bit32, and monotonic os.clock.
+    let t = table(
+        r#"
+local mt = { __index = { k = 42 } }
+local obj = setmetatable({ 1, 2 }, mt)
+assert(getmetatable(obj) == mt and obj.k == 42 and rawlen(obj) == 2)
+rawset(obj, 3, 9)
+assert(rawlen(obj) == 3)
+assert(getmetatable(getAddressList()) == false)
+assert(not pcall(setmetatable, getAddressList(), {}))
+assert(bit32.band(0xF0F0, 0x0FF0) == 0x00F0)
+assert(bit32.lshift(1, 31) == 0x80000000 and bit32.arshift(0x80000000, 31) == 0xFFFFFFFF)
+assert(bit32.lrotate(0x12345678, 4) == 0x23456781)
+assert(bit32.rrotate(0x12345678, 4) == 0x81234567)
+assert(bit32.lrotate(0x12345678, -4) == 0x81234567)
+assert(bit32.rrotate(0x12345678, -4) == 0x23456781)
+assert(bit32.lrotate(0x12345678, 0) == 0x12345678 and bit32.rrotate(0x12345678, 0) == 0x12345678)
+assert(bit32.lrotate(0x12345678, 32) == 0x12345678 and bit32.rrotate(0x12345678, 32) == 0x12345678)
+assert(bit32.lrotate(0x12345678, 36) == 0x23456781 and bit32.rrotate(0x12345678, -36) == 0x23456781)
+assert(bit32.lrotate(0x12345678, math.mininteger) == 0x12345678)
+assert(bit32.rrotate(0x12345678, math.mininteger) == 0x12345678)
+assert(bit32.lrotate(0x12345678, math.maxinteger) == bit32.rrotate(0x12345678, 1))
+assert(bit32.rrotate(0x12345678, math.maxinteger) == bit32.lrotate(0x12345678, 1))
+assert(bit32.extract(0x12345678, 8, 8) == 0x56)
+assert(bit32.replace(0x12345678, 0xAB, 8, 8) == 0x1234AB78)
+-- Guard against signed 64-bit integer wraparound in extract/replace bounds checks.
+for _, pair in ipairs({{math.maxinteger, 1}, {1, math.maxinteger}, {32, 1}, {0, 33}, {31, 2}, {-1, 1}, {0, 0}}) do
+  assert(not pcall(bit32.extract, 0xFFFFFFFF, pair[1], pair[2]))
+  assert(not pcall(bit32.replace, 0xFFFFFFFF, 1, pair[1], pair[2]))
+end
+assert(os.clock() >= 0 and os.execute == nil and os.getenv == nil)
+assert(not pcall(function() os.clock = nil end))
+assert(not pcall(function() bit32.band = nil end))
+"#,
+    );
+    t.run_lua_with_options(cheat_star::lua::Session {
+        extended_stdlib: true,
+        ..Default::default()
+    })
+    .unwrap();
+}
+
+#[test]
+fn aobscan_unique_stops_early_when_more_than_16384_matches_exist() {
+    let mut hex = "AA".repeat(0x4FFC);
+    hex.push_str("DEADBEEF");
+    let json = serde_json::json!({
+        "pointer_size": 8,
+        "modules": [{"name": "big.bin", "base": "1000", "size": "5000"}],
+        "segments": [{"address": "1000", "bytes": hex, "protection": "W"}]
+    });
+    let big = MemoryImage::parse(&serde_json::to_vec(&json).unwrap()).unwrap();
+    table(
+        r#"
+-- Regular AOBScan still fails on >16,384 results.
+assert(not pcall(AOBScan, 'AA'))
+-- Unique variants stop on the 2nd match and return nil cleanly without error.
+assert(AOBScanUnique('AA') == nil)
+assert(aobScanUnique('AA') == nil)
+assert(AOBScanModuleUnique('big.bin', 'AA') == nil)
+assert(aobScanModuleUnique('big.bin', 'AA') == nil)
+-- Unique and missing patterns still return the exact address or nil.
+assert(AOBScanUnique('DE AD BE EF') == 0x5FFC)
+assert(AOBScanModuleUnique('big.bin', 'DE AD BE EF') == 0x5FFC)
+assert(AOBScanUnique('11 22 33 44') == nil)
+assert(AOBScanModuleUnique('big.bin', '11 22 33 44') == nil)
+"#,
+    )
+    .run_lua_with_image(None, Some(&big))
+    .unwrap();
+}
+
+#[test]
+fn lua_session_rejects_unrepresentable_timeout_without_panicking() {
+    let err = table("print('unreachable')")
+        .run_lua_with_options(cheat_star::lua::Session {
+            timeout: Some(std::time::Duration::MAX),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("Lua timeout exceeds supported range"),
+        "unexpected error: {err:#}"
+    );
 }
