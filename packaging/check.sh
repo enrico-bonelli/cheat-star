@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Run from a checkout or the source archive, without a display or an external game.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo fmt --check
+# The desktop entry point is conditionally included by main.rs.
+rustfmt --edition 2024 --check src/desktop.rs
+deps=$(cargo tree --locked --no-default-features --prefix none)
+if grep -Eq '^(eframe|egui|x11|glutin|wayland|rfd)' <<< "$deps"; then
+    echo "CLI build depends on desktop libraries" >&2
+    exit 1
+fi
+for mode in --no-default-features --all-features; do
+    cargo clippy --locked "$mode" --all-targets -- -D warnings
+    cargo test --locked "$mode" --all-targets
+done

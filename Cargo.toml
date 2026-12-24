@@ -1,22 +1,26 @@
 [package]
 name = "cheat-star"
-version = "0.1.38"
+version = "0.1.39"
 edition = "2024"
 license = "MIT"
 description = "Native Linux editor for Cheat Engine XML tables"
 publish = false
 
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:rfd", "dep:sha2"]
+
 [dependencies]
 anyhow = "1"
 memchr = "2"
-eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { optional = true, version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 quick-xml = "0.42"
-rfd = "0.17"
+rfd = { version = "0.17", optional = true }
 roxmltree = "0.21"
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = { version = "0.10", optional = true }
 mlua = { version = "0.11", features = ["lua53", "vendored", "error-send"] }
 
 # Keep the integer search loop responsive in debug builds too.

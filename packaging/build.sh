@@ -56,7 +56,7 @@ ln -s usr/share/applications/cheat-star.desktop "$app/"
 ln -s usr/share/icons/hicolor/256x256/apps/cheat-star.png "$app/"
 ln -s cheat-star.png "$app/.DirIcon"
 mkdir -p "$docs"
-cp LICENSE README.md ROADMAP.md RELEASE.md "$docs/"
+cp LICENSE README.md GUIDE.md GUIDA.md ROADMAP.md RELEASE.md "$docs/"
 cargo metadata --offline --locked --filter-platform x86_64-unknown-linux-gnu --format-version 1 |
     python3 packaging/notices.py > "$docs/THIRD-PARTY.txt"
 echo 'AppImage type2-runtime (fedfad51acc2860b2916a1eef32ba4a500ff31ef)' >> "$docs/THIRD-PARTY.txt"
@@ -68,8 +68,8 @@ ARCH=x86_64 VERSION="$version" "$tools/appimagetool-x86_64.AppImage" \
     --appimage-extract-and-run -n --runtime-file "$tools/runtime-x86_64" "$app" "$work/$image"
 # Only project sources, synthetic test data, packaging inputs, documentation and the fictional demo.
 {
-    printf '%s\0' Cargo.toml Cargo.lock README.md ROADMAP.md RELEASE.md LICENSE .gitignore examples/tour.CT examples/tour.json src/lua/api.lua src/lua/lifecycle.lua src/lua/custom.lua src/lua/streams.lua src/lua/virtual.lua src/lua/timers.lua src/lua/hotkeys.lua src/lua/addresses.lua src/lua/types.lua src/lua/list.lua src/lua/dropdowns.lua src/lua/search.lua \
-        packaging/{AppRun,desktop-integration,build.sh,verify.sh,inputs.txt,notices.py,roadmap.py,cheat-star.{desktop,svg,png}}
+    printf '%s\0' Cargo.toml Cargo.lock README.md GUIDE.md GUIDA.md ROADMAP.md RELEASE.md LICENSE .gitignore examples/tour.CT examples/tour.json src/lua/api.lua src/lua/lifecycle.lua src/lua/custom.lua src/lua/streams.lua src/lua/virtual.lua src/lua/timers.lua src/lua/hotkeys.lua src/lua/addresses.lua src/lua/types.lua src/lua/list.lua src/lua/dropdowns.lua src/lua/search.lua \
+        packaging/{AppRun,desktop-integration,build.sh,verify.sh,check.sh,inputs.txt,notices.py,roadmap.py,cheat-star.{desktop,svg,png}}
     printf '%s\0' tests/fixtures/lifecycle.xml tests/fixtures/local-data.xml
     find src tests examples -type f -name '*.rs' -print0
 } | sort -z | tar --no-recursion --null -T - --owner=0 --group=0 --mtime=@0 \

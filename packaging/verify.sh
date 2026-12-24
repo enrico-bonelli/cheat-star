@@ -14,11 +14,17 @@ tar -C "$testdir" -xzf "$archive"
 src=$testdir/cheat-star-$version
 cmp LICENSE "$src/LICENSE"
 cmp ROADMAP.md "$src/ROADMAP.md"
+cmp GUIDE.md "$src/GUIDE.md"
+cmp GUIDA.md "$src/GUIDA.md"
+cmp packaging/check.sh "$src/packaging/check.sh"
 cmp packaging/roadmap.py "$src/packaging/roadmap.py"
 cmp Cargo.lock "$src/Cargo.lock"
 cmp tests/lua_matrix.rs "$src/tests/lua_matrix.rs"
 cmp tests/lua_local_memory.rs "$src/tests/lua_local_memory.rs"
 cmp examples/local_memory.rs "$src/examples/local_memory.rs"
+cmp tests/table_tabs.rs "$src/tests/table_tabs.rs"
+cmp src/cli.rs "$src/src/cli.rs"
+cmp src/desktop.rs "$src/src/desktop.rs"
 cmp tests/lua_mixed.rs "$src/tests/lua_mixed.rs"
 cmp tests/lua_local_data.rs "$src/tests/lua_local_data.rs"
 cmp tests/fixtures/local-data.xml "$src/tests/fixtures/local-data.xml"
@@ -36,9 +42,20 @@ cmp src/lua/addresses.lua "$src/src/lua/addresses.lua"
 cmp src/lua/hotkeys.lua "$src/src/lua/hotkeys.lua"
 cmp src/lua/timers.lua "$src/src/lua/timers.lua"
 [[ $(find "$src" -iname '*.ct') == "$src/examples/tour.CT" ]]
+cat > "$testdir/tabs.CT" <<'XML'
+<CheatTable><LuaScript>
+<LuaScriptEntry Name="first">local a=1
+value=42
+return</LuaScriptEntry>
+<LuaScriptEntry Name="second">assert(a==nil)
+print(value)</LuaScriptEntry>
+</LuaScript></CheatTable>
+XML
 cp "$src/examples/tour.CT" "$testdir/tour copy.CT"
 run() { "$image" --appimage-extract-and-run "$@"; }
 [[ $(run --version) == "Cheat Star $version" ]]
+run --check-lua "$testdir/tabs.CT" | python3 -c 'import json,sys; assert json.load(sys.stdin)["table_chunks"]==2'
+run --run-lua "$testdir/tabs.CT" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["chunks"]==2 and r["output"]==["42"]'
 run --check-table "$testdir/tour copy.CT" | grep -Fx 'Entries: 5'
 run --check-table "$testdir/tour copy.CT" | grep -Fx 'Lua literal calls: 2'
 run --check-table "$testdir/tour copy.CT" | grep -Fx 'Graph targets: 3'
