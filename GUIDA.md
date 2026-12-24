@@ -7,14 +7,14 @@
 Per avviare la versione portatile, apri un terminale nella cartella del pacchetto. Se hai scaricato entrambi gli archivi e `SHA256SUMS`, verifica i file con `sha256sum -c SHA256SUMS`.
 
 ```sh
-chmod +x Cheat_Star-0.1.40-x86_64.AppImage
-./Cheat_Star-0.1.40-x86_64.AppImage --appimage-extract-and-run
+chmod +x Cheat_Star-0.7.0-x86_64.AppImage
+./Cheat_Star-0.7.0-x86_64.AppImage --appimage-extract-and-run
 ```
 
 Con FUSE puoi anche eseguire il file direttamente. Per aggiungere **Cheat Star** al menu delle applicazioni usa il comando seguente. Installa una copia locale che funziona anche se sposti l’AppImage.
 
 ```sh
-./Cheat_Star-0.1.40-x86_64.AppImage --appimage-extract-and-run --install-desktop
+./Cheat_Star-0.7.0-x86_64.AppImage --appimage-extract-and-run --install-desktop
 ```
 
 Ripeti il comando per aggiornare la copia. Per rimuoverla sostituisci `--install-desktop` con `--uninstall-desktop`. Le preferenze e le tabelle restano sul disco.
@@ -56,11 +56,38 @@ Il confronto legge i due file salvati e lascia intatte le modifiche aperte nell�
 3. Spunta una casella e usa **Maiusc+clic** su un’altra per selezionare un intervallo. Con **Tutti** selezioni fino a 256 risultati se l’intero elenco rientra nel limite. Scegli **Aggiungi selezione** e poi **Ctrl+G** per raggruppare le nuove voci.
 4. Nella tabella usa **Ctrl+F**, poi **Invio** o **Maiusc+Invio** per scorrere i risultati. Con **Esc** nel campo di ricerca torni alla tabella completa mantenendo visibile la voce selezionata.
 
+### Scorciatoie e sessioni
+
+1. Apri una tabella con **Ctrl+O**. Con **Ctrl+K** apri la scelta del processo, digita il PID e premi **Invio** quando resta un solo risultato.
+2. **Ctrl+L** seleziona il valore. **F5** avvia una ricerca e **F6** affina l’ultima base valida. **Esc** annulla il lavoro in corso. Ripeti dopo un cambio di valore.
+3. **Ctrl+Invio** aggiunge alla tabella le righe spuntate o l’unica corrispondenza. Il valore alla scansione resta una fotografia. Il monitoraggio aggiorna il valore corrente una volta al secondo.
+4. Prova **Ctrl+N** e annulla con **Esc** per conservare le modifiche. **Ctrl+Maiusc+D** scollega il processo. Salva una copia con **Ctrl+S** e riaprila con **Ctrl+O**. Dopo l’uscita del processo le letture scadono. Scegli di nuovo il processo per ripartire.
+5. **Ctrl+R** apre la ricerca per intervallo su un processo collegato o su un’immagine JSON. Inserisci in esadecimale il primo indirizzo incluso e il primo escluso. Per la sessione Linux usa una sola mappatura privata `rw-p` e al massimo 4 MiB. Il visualizzatore e i valori monitorati accettano anche `r--p`. Sono escluse le aree condivise, eseguibili e i dispositivi sotto `/dev/`. I risultati per intervallo restano separati dalla tabella.
+
+Nell’ispettore, **Verifica voce** controlla un gruppo o uno script senza eseguirlo. Da terminale usa `cheat-star --capabilities tabella.CT`. I risultati distinguono una lettura, un gruppo, la compilazione offline, la necessità di un’immagine, un possibile modello locale o un blocco. Un requisito iniziale soddisfatto può far emergere un altro limite.
+
+Per una sessione da terminale avvia `cheat-star --session --image tests/fixtures/bytes.json` dalla cartella dei sorgenti. Per la sola lettura di un processo autorizzato usa `cheat-star --session --pid PID`. Ogni riga è un comando JSON e riceve una risposta. Esempio sull’immagine di prova con un nome di destinazione nuovo.
+
+```jsonl
+{"op":"first","kind":"I32","value":"40"}
+{"op":"next","filter":"unchanged"}
+{"op":"add","row":0,"name":"Punteggio"}
+{"op":"watch","entry":0}
+{"op":"disconnect"}
+{"op":"save","path":"copia.CT"}
+{"op":"open","path":"copia.CT"}
+{"op":"quit"}
+```
+
+Gli indici partono da zero. Ogni risposta elenca fino a 256 righe. Le basi dense richiedono un affinamento prima dell’aggiunta. Ometti `value` per un valore iniziale ignoto. Con `high` ottieni un intervallo inclusivo. I filtri sono `exact`, `between`, `changed`, `unchanged`, `increased` e `decreased`. Una richiesta errata conserva la base confermata. Salva prima di `quit` o della fine dell’input. Una sessione scollegata permette di salvare il documento.
+
+Per cercare la sequenza di byte iniziale sull’immagine invia `{"op":"query","request":{"range":{"start":4096,"end":4100},"vartype":8,"option":1,"low":"A? 71 ?? C4"}}`. Gli estremi JSON sono numeri decimali. L’opzione `"refine":true` accanto a `"op"` filtra i risultati sullo stesso intervallo. Una nuova ricerca riuscita sostituisce la base precedente. Solo `first` e `next` producono righe per `add`. La [guida inglese](GUIDE.md#keyboard-and-terminal-sessions) elenca i codici e la [matrice](COMPATIBILITY.md) distingue le prove automatiche e manuali.
+
 ### Motore Lua 5.3 offline
 
 Cheat Star legge le schede `LuaScriptEntry` in ordine. Il controllo compila ogni scheda non vuota separatamente. La prova esplicita con `--run-lua` parte solo dopo che tutte le schede e le voci selezionate hanno superato la compilazione. Le schede condividono le variabili globali. Le variabili locali rimangono nella scheda di origine. I numeri di riga seguono l’anteprima unita con un ritorno a capo tra le schede.
 
-Il parser espone anche i flag di `Options`. Questi metadati non autorizzano l’attivazione automatica delle voci figlie.
+Con `moActivateChildrenAsWell` indica ogni figlio diretto con `--allow-record ID@INDICE`. Un veto annulla le nuove attivazioni in ordine inverso. Con `moDeactivateChildrenAsWell` vengono fermati soltanto figli già ammessi. `moBindActivation` abilita entrambi. `moHideChildren` chiude il gruppo all’apertura. Puoi espanderlo nell’editor senza avviare script. Nel runtime `Collapsed` segue lo stato del gruppo, salvo `moAlwaysHideChildren`.
 
 - `cheat-star --check-lua tabella.CT` compila lo script della tabella e ogni blocco `{$lua}` senza eseguirli. Il rapporto JSON indica anche le voci miste con Auto Assembler. Le righe degli errori partono da 1 nel campo XML decodificato. La compilazione verifica solo la sintassi.
 - `cheat-star --audit-lua tabella.CT` conta le chiamate globali dirette senza eseguire il codice. Il JSON mostra per ogni nome fino a cinque esempi con ID, fase e riga. Con più file, ad esempio `cheat-star --audit-lua *.ct`, ordina i nomi non risolti per numero di chiamate e indica quante tabelle li usano. Ogni file viene analizzato separatamente. La presenza di una funzione non garantisce che l’intero script funzioni.
@@ -91,6 +118,12 @@ Il parser espone anche i flag di `Options`. Questi metadati non autorizzano l’
 - Per provare le ricerche Lua esegui `cheat-star --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 1500`. La demo trova `Nova` all’indirizzo `00001400` sia con `AOBScan` sia con `createMemScan` e `createFoundList`. La ricerca usa solo i segmenti dell’immagine JSON. Il campo facoltativo `protection` indica gli attributi del segmento con le lettere `W`, `X` e `C`. Se manca, nessuno dei tre attributi è attivo. `createStringList()` funziona anche senza immagine. Le scansioni supportano un sottoinsieme dei tipi e delle opzioni di Cheat Engine descritto più avanti.
 - Con `--advance-ms 1750` la demo cerca la velocità come `vtSingle`, l’ora come `vtDouble` e cinque bit dell’energia come `vtBinary`. L’ultima riga mostra `1.5`, `12`, la posizione iniziale `6` e il valore `00001`. Aggiungendo `--simulate-writes` si ottiene `01010` sulla copia temporanea. Nelle ricerche decimali passa il numero come stringa per conservare gli zeri finali. La precisione usata per `'3'` e `'3.00'` è diversa.
 - Usa l’esecuzione solo con script fidati. Ogni prova ha un ambiente nuovo e limiti di risorse, senza garanzie di isolamento per codice ostile. Puoi leggere le voci e risolvere simboli e indirizzi locali. Lo stato `Active` dura solo per la prova offline. Il motore Lua non accede al processo e non modifica il file XML. Per impostazione predefinita nelle voci miste accetta `define(nome, espressione)` e, con `--memory`, `assert(indirizzo, byte)`. I controlli rispettano l’ordine dei blocchi Lua e vedono le scritture simulate precedenti. Un valore diverso o byte mancanti interrompono la prova. Aprire la tabella nell’editor lascia gli script inattivi.
+
+### Dati AA su immagine
+
+Esegui `cheat-star --run-lua tests/fixtures/bytes.xml 41 --memory tests/fixtures/bytes.json --simulate-writes` per osservare 42 all’attivazione e 40 alla disattivazione. La voce 42 usa solo AA. La prova richiede file fidati. L’inizializzatore della tabella, se presente, parte anche per una voce solo AA.
+
+`aobscan` e `aobscanmodule` richiedono una sola corrispondenza nell’immagine iniziale e, per il modulo, una dimensione esplicita. Le dichiarazioni condivise valgono in entrambe le fasi. I nomi definiti durante Enable valgono solo in quella fase. Usa `Score: db 2A 00` su una riga, con indirizzo numerico risolto e coppie esadecimali separate da spazi. Sono ammessi da 1 a 4096 byte in Enable o Disable, soltanto nella copia simulata. I dati locali con etichette richiedono la modalità separata `--local-data`. Le istruzioni native e il testo AA prodotto da Lua restano esclusi.
 
 ### Controllo statico Auto Assembler
 
@@ -156,7 +189,7 @@ Scegli **Esplora l’esempio**, premi **Ctrl+I** e apri **Grafo**. Il percorso *
 
 ## Provare lo scanner senza un gioco
 
-Dalla cartella dei sorgenti puoi eseguire gli [otto test](tests/linux_child.rs) sia durante lo sviluppo sia con le ottimizzazioni attive.
+Dalla cartella dei sorgenti puoi eseguire i [test Linux](tests/linux_child.rs) sia durante lo sviluppo sia con le ottimizzazioni attive.
 
 ```sh
 cargo test --locked --no-default-features --test linux_child

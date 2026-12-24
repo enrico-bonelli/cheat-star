@@ -183,12 +183,12 @@ Run `cheat-star --run-lua tests/fixtures/local-data.xml 41 --local-data 41@0` fr
 
 A multi-tab `LuaScript` contains a sequence of `LuaScriptEntry` elements. Each nonempty tab compiles as a separate chunk. The explicit offline runner compiles all tabs and selected records before evaluating any of them. Tabs run in document order, share globals and keep locals separate. Diagnostic lines refer to the full preview with a newline between tabs. The library exposes tab names and byte ranges through `Table::lua_tabs()`.
 
-`Entry::options()` exposes child activation, display and recursive value flags, including the legacy `moBindActivation` spelling. The runner does not apply those flags automatically.
+`Entry::options()` exposes child activation, display and recursive value flags, including the legacy `moBindActivation` spelling. For `moActivateChildrenAsWell`, explicitly allow every direct child using `--allow-record ID@ENTRY`. A veto rolls back newly activated children in reverse order. `moDeactivateChildrenAsWell` stops previously admitted children in reverse order. `moBindActivation` sets both flags. The original XML order determines child slots. `moHideChildren` initially folds the editor group. Runtime `Collapsed` follows activation unless `moAlwaysHideChildren` is set. Manual editor expansion never starts scripts. Recursive value flags remain metadata.
 
 Lua is built into the executable. Opening, comparing and inspecting tables never runs a script.
 
 - `cheat-star --check-lua TABLE.CT` compiles the table script and each nonempty `{$lua}` block separately without execution. JSON includes mixed record counts and compiler diagnostics. The entry index starts at zero. Lines start at one within the decoded LuaScript or AssemblerScript element. Exit status 1 indicates an error. Successful compilation checks syntax only.
-- `cheat-star --run-lua TABLE.CT` runs only the table initializer. Append a unique decimal ID or an `ID@ENTRY` selector to run the initializer if present and then the selected Lua record’s shared, enable and disable sections in order. Blocks share globals within one run. Each block has its own locals. Embedded blocks receive `memrec` and `syntaxcheck = false`. Without `--local-data`, the accepted AA directives are expression definitions and byte assertions against a supplied image. The engine checks the entire record before the initializer runs. Generated assembly remains unsupported. JSON contains the chunk count, captured print output and remaining temporary symbols.
+- `cheat-star --run-lua TABLE.CT` runs only the table initializer. Append a unique decimal ID or an `ID@ENTRY` selector to run the initializer if present and then the selected Lua record’s shared, enable and disable sections in order. Blocks share globals within one run. Each block has its own locals. Embedded blocks receive `memrec` and `syntaxcheck = false`. The image adapter supports expression definitions, byte assertions, unique pattern aliases and explicit simulated byte rows. The engine checks the entire record before the initializer runs. Generated assembly remains unsupported. JSON contains the chunk count, captured print output and remaining temporary symbols.
 - Read metadata through `getAddressList()`, zero-based `AddressList[i]`, `getMemoryRecordByID` or `getMemoryRecordByDescription`. Ambiguous lookups return nil. Use `getAddress`, `getAddressSafe`, `registerSymbol` and `unregisterSymbol` for offline address expressions. Each invocation starts fresh. The adapter has no process access, freezing or CE windows. Image edits require explicit simulation. An explicit image enables offline reads and pointer lookups.
 - **Run only trusted code.** Lua accepts text and exposes selected libraries. Limits include 64 MiB for Lua allocations, a two-million instruction budget, a five-second CLI timeout and up to 256 printed lines or 32 KiB. These limits do not provide secure isolation for hostile scripts.
 
@@ -501,7 +501,9 @@ cheat-star --run-lua examples/tour.CT --memory examples/tour.json --advance-ms 2
 
 For a mixed record, `defines_only` in the AA report indicates that the AA part passes the definition check. Lua syntax and API availability are separate checks. The offline adapter makes preceding aliases available through `getAddress`, `getAddressSafe`, record addresses and image reads. It never substitutes text into Lua, adds Lua globals or exports aliases as registered symbols. Shared definitions apply to both phases. Phase-local names are discarded at the next phase. The table initializer sees no record definitions.
 
-A mixed Lua record can also include `assert(address, pattern)` when an image is supplied. Up to 256 assertions per record are checked for syntax before initialization. The runtime compares the bytes in source order using the aliases visible at each line. Assertions observe prior simulated writes. Missing bytes or mismatches abort the run. The separate `--check-aa` report always tests the original image, and its `defines_only` flag stays false for records containing assertions. Other assembly operations remain unavailable to the Lua runner.
+A mixed Lua record can also include `assert(address, pattern)` when an image is supplied. Up to 256 assertions per record are checked for syntax before initialization. The runtime compares the bytes in source order using the aliases visible at each line. Assertions observe prior simulated writes. Missing bytes or mismatches abort the run. The separate `--check-aa` report always tests the original image, and its `defines_only` flag stays false for records containing assertions. Assertions and simulated byte rows share the limit of 256 steps per record.
+
+Try `cheat-star --run-lua tests/fixtures/bytes.xml 41 --memory tests/fixtures/bytes.json --simulate-writes`. Record 41 prints 42 on enable and 40 on disable. Record 42 performs the same byte changes using only AA. A table initializer still runs when present. Use trusted tables only. `aobscan` and `aobscanmodule` bind a unique match in the original image before initialization. Modules require explicit sizes. Shared declarations apply to both phases. Enable declarations are phase-local. A row such as `Score: db 2A 00` needs a resolved numeric origin, 1–4096 space-separated hexadecimal byte pairs and an Enable or Disable section. It affects only a private image with simulation enabled. Local allocation labels remain a separate `--local-data` feature. Native instructions and generated assembly are unsupported.
 
 For example, the following AssemblerScript checks and reads the fictional energy value 100 with `--memory examples/tour.json`.
 
@@ -572,6 +574,37 @@ Relative addresses depend on their ancestors. Moving them to a different parent 
 
 Undo covers grouping, moving, duplicating, adding records, removing unsaved leaves, renaming, changing addresses, types and offsets, and reverting entries. Continuous typing in a field counts as one edit. The history holds up to 64 edits and is shortened for large tables. Opening a document, starting a new one or successfully saving a copy starts a fresh history. Session bindings and watch controls are outside the undo history.
 
+## Keyboard and terminal sessions
+
+**Ctrl+K** opens the process picker. Enter a PID and press **Enter** on a single match. **Ctrl+L** selects the value. **F5** starts over, **F6** refines, **Esc** cancels a running scan. **Ctrl+Enter** adds the checked results or a single match and starts monitoring. **Ctrl+Shift+D** disconnects. **Ctrl+S** saves a new copy. **Ctrl+O** opens it. On process exit the session expires and the document stays open.
+
+**Ctrl+R** opens **Range scan**. Choose an image or connect an authorized process. Enter hexadecimal start and exclusive end addresses. Live queries require one private writable data mapping and at most 4 MiB. Image results are labeled as simulated. These searches have their own results and do not add records to a live table.
+
+Select **Check entry** in the inspector or run `cheat-star --capabilities TABLE.CT` to identify a watch, group, offline compilation, image requirement, local candidate or blocker. This check runs no scripts. Later steps may still fail. See the [compatibility matrix](COMPATIBILITY.md).
+
+Use `cheat-star --session --pid PID` for a read-only Linux session or try this example from the source directory with a fresh output filename.
+
+```sh
+cheat-star --session --image tests/fixtures/bytes.json <<'JSON'
+{"op":"first","kind":"I32","value":"40"}
+{"op":"next","filter":"unchanged"}
+{"op":"add","row":0,"name":"Score"}
+{"op":"watch","entry":0}
+{"op":"disconnect"}
+{"op":"save","path":"copy.CT"}
+{"op":"open","path":"copy.CT"}
+{"op":"quit"}
+JSON
+```
+
+Commands and replies are JSON lines. Each command may use up to 64 KiB including the newline. Indices start at zero. Replies show up to 256 rows. Dense snapshots need refinement before individual entries are available. Use `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, `U64`, `F32`, `F64`, `Fixed32x1000`, `Fixed32x100000`, `Fixed64x100000`, `Utf8` or `Utf16`. Omit `value` for unknown numeric input, or add a string `high` for an inclusive interval. Filters include `exact`, `between`, `changed`, `unchanged`, `increased` and `decreased`. A failed command preserves the previous snapshot. Save before quitting or closing input. A disconnected session can still save the document.
+
+For a bounded query send `{"op":"query","request":{"range":{"start":4096,"end":4100},"vartype":8,"option":1,"low":"A? 71 ?? C4"}}`. JSON addresses are decimal, end exclusive. Add `"refine":true` at the top level and repeat the same type and range to filter the previous query. A successful search replaces the previous baseline. Only `first` and `next` supply rows to `add`.
+
+- `vartype` 0–3 selects unsigned integers in increasing widths. 4–5 select single and double precision, 6–7 UTF-8 and UTF-16LE, 8 masked bytes and 9 bit fields.
+- `option` 0–10 selects unknown, exact, between, greater, smaller, increased, increased by, decreased, decreased by, changed or unchanged. The supported combinations follow the offline scan rules below. Values `low` and `high` are strings.
+- `rounding` 0–2 selects rounded, extreme or truncated matching. The optional booleans `case_sensitive`, `first_only`, `wide`, `decimal` and `hex` default to false. Use the same alignment and protection criteria for refinements. Limits include 16,384 matches per query.
+
 ## From a scan to a table
 
 - Choose a game in **Process** and run a search. Double-click a result address or value to add it to the table. For a batch, tick a checkbox, then **Shift+click** another checkbox to check or uncheck the range. **All** selects the complete list when it has at most 256 results. Larger ranges are rejected as a whole. Choose **Add selected**. The batch arrives selected in the table so **Ctrl+G** can group it immediately. Failed additions keep your checks. The results stay visible. The editor appends top-level entries to the open table, or creates one if needed. The selection uses the completed scan's type and encoded length. Changing the controls does not reinterpret existing hits.
@@ -613,7 +646,7 @@ Select a game in **Process** and click **Use for table** or complete a scan. Cli
 - **Auto · 1 s** refreshes once per second. Turn it off to inspect a snapshot or use **Refresh** for one sample. Amber marks changes since the previous read of this page. Switching games or disconnecting clears the viewer.
 - Select an integer, floating-point, fixed-point or text type to interpret the selected bytes. Numbers use little-endian order. Text previews stop at a null terminator, at 16 bytes or at the end of readable data. Click the value to copy it. **Copy address** copies the selected location.
 - **Add to table** creates an absolute record with the selected type and preview length. A pointer entry opens at its resolved location at that moment. The viewer stays there even if the pointer later changes. Open the source entry again to follow the new location.
-- The viewer uses the scanner's read-only session and its mapping restrictions. Unreadable bytes are shown as `??`. Values spanning a mapping or page boundary are unavailable. If a number reaches beyond the page, use **Go** to reposition the view.
+- The viewer and watches also accept read-only private data mappings (`r--p`). Shared, executable and device mappings remain excluded. Unreadable bytes are shown as `??`. Values spanning a mapping or page boundary are unavailable. If a number reaches beyond the page, use **Go** to reposition the view.
 
 ## Value scanner
 
@@ -642,7 +675,7 @@ By default, numbers start at addresses aligned to their storage width. If a numb
 
 ### Value types
 
-- Signed and unsigned 1, 2, 4 and 8 byte integers use decimal input. Float and Double use a decimal point. Numeric searches use little-endian values. Exact and change detection compare bytes, so rounded on-screen floats may differ from stored values. Increased and Decreased compare numeric values.
+- Signed and unsigned 1, 2, 4 and 8 byte integers use decimal input. Float and Double use a decimal point. Numeric searches use little-endian values. Exact float comparisons accept either sign of zero. Changed and Unchanged compare the stored bytes in the standard scanner. Range queries use numeric equality for floats. Increased and Decreased compare numeric values.
 - UTF-8 and UTF-16LE searches match case-sensitive substrings, including spaces, at any byte offset. No terminator is required. Input length is 1–4096 encoded bytes. Text supports **Exact**, **Changed** and **Unchanged**. Exact refinements need the original encoded length. Use a new first scan for a different length.
 
 ### Memory and limits

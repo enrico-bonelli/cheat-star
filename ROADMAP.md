@@ -1,15 +1,13 @@
 # Cheat Star · Roadmap
 
-**Versione di riferimento — 0.1.40, 24 dicembre 2026.** Cheat Star è una preview MIT per Linux x86_64. Questa pagina riassume il percorso verso la 1.0 e conserva le misure di ogni versione. La [pianificazione operativa](pianificazione.md) contiene le attività, le dipendenze, le prove di accettazione e le decisioni aperte.
+**Versione di riferimento — 0.7.0, 24 dicembre 2026.** Cheat Star è una preview MIT per Linux x86_64. Questa pagina riassume il percorso verso la 1.0 e conserva le misure di ogni versione. La [pianificazione operativa](pianificazione.md) contiene le attività, le dipendenze, le prove di accettazione e le decisioni aperte.
 
-**Prossimo traguardo — [0.1.41](pianificazione.md#prima-iterazione).** Applicare gli stessi filtri numerici a valori noti nell’immagine e nel figlio di prova. Confrontare indirizzi, valori precedenti e correnti con risultati attesi indipendenti. Misurare il costo della scansione separatamente dall’avvio del processo.
-
-**Ordine delle priorità.** Prima rendere affidabili letture e ricerche. Poi completare il ciclo delle voci .CT, Lua e la parte supportata di Auto Assembler. Usare questi risultati per definire la compatibilità dichiarata, rifinire l’interfaccia e preparare la distribuzione. L’analisi statica resta un controllo di regressione. La classificazione degli argomenti Lua riprenderà solo se servirà a risolvere un caso di esecuzione concreto.
+**Prossimo traguardo — 0.8.x.** Ripetere i controlli in un secondo ambiente Linux pulito e provare aggiornamento e recupero della versione precedente. Il lavoro dalla 0.1.41 alla 0.7.x è confluito nella sola 0.7.0. La [matrice](COMPATIBILITY.md) distingue prove automatiche, limiti e verifiche ancora da fare.
 
 ## Stato del progetto
 
-- **Disponibile** — editor XML, organizzazione delle tabelle, scanner, visualizzatore di memoria, monitoraggio in lettura di indirizzi e puntatori, distribuzione locale AppImage e sorgenti.
-- **Disponibile offline** — esecuzione esplicita di Lua da riga di comando, immagini di memoria, scritture simulate, timer, eventi, dipendenze e hotkey virtuali. Con `--local-data` Lua può leggere i dati locali delle voci selezionate. Per le voci miste il runtime predefinito accetta `define` e, con un’immagine, `assert`.
+- **Disponibile** — editor XML, organizzazione delle tabelle, scanner, visualizzatore di memoria, monitoraggio in lettura di indirizzi e puntatori, sessioni CLI in JSON per riga, distribuzione locale AppImage e sorgenti.
+- **Disponibile offline** — esecuzione esplicita di Lua da riga di comando, immagini di memoria, scritture simulate, timer, eventi, dipendenze e hotkey virtuali. Con `--local-data` Lua può leggere i dati locali delle voci selezionate. Le voci miste e solo AA supportano un sottoinsieme con `define`, `assert`, ricerca di pattern univoci e `db` su immagine privata con simulazione esplicita.
 - **Limiti attuali** — l’editor non esegue script. Il runtime Lua non si collega ai processi. Restano fuori dalla compatibilità dichiarata le tabelle binarie o cifrate, l’esecuzione di assembler nativo e il congelamento dei valori nel gioco.
 
 ## Tappe e criteri di verifica
@@ -22,15 +20,15 @@ La 1.0 punta a un flusso completo sulle tabelle dichiarate compatibili. Il [peri
 | 0.1.33–0.1.38 · conclusa | Diagnostica degli script misti | Esiti separati per analisi, compilazione e disponibilità delle funzioni. |
 | 0.1.39 · completata | Correttezza dello scanner, XML e build CLI | Regressioni numeriche coperte, schede Lua indipendenti e test superati anche senza GUI. |
 | 0.1.40 · completata | Letture ripetibili senza gioco | Anteprime numeriche e catena di puntatori confrontate tra immagine e figlio. Test di annullamento, intervalli mancanti e uscita. |
-| 0.1.41 · prossima | Parità dei filtri numerici | Stessi indirizzi e valori attesi sui dati comuni. Differenze di tipo esplicite e prime misure del costo per scansione. |
-| 0.1.42–0.1.44 | Lettura condivisa, ricerche e prestazioni | Un contratto per immagini e sessioni. AOB, testo, intervalli e arrotondamenti verificati sul figlio. Costi e annullamento misurati. |
-| 0.2.x | Linux e separazione del motore | Politiche di lettura distinte, moduli e puntatori verificabili, errori comprensibili. Motore testabile senza GUI né profili di gioco. |
-| 0.3.x | Ciclo delle voci .CT | Modifica, salvataggio, riapertura, attivazione e disattivazione su tabelle di prova, con gestione degli errori. |
-| 0.4.x | Lua 5.3 e dati di sessione | Le funzioni dichiarate passano prove di esecuzione, limiti e rilascio delle risorse. Effetti verificati con un bersaglio cooperativo. |
-| 0.5.x | Auto Assembler e voci miste | Sottoinsieme dichiarato verificato da attivazione a disattivazione su immagini. Rifiuto preventivo delle operazioni non supportate. |
-| 0.6.x | Compatibilità sul campo | Matrice per famiglia di tabelle, piattaforma e capacità. Ogni esito rimanda a una prova o a un limite documentato. |
-| 0.7.x | Flussi desktop e CLI | Percorsi del motore utilizzabili da interfaccia e terminale, con recupero dagli errori e prove Wayland e X11. |
-| 0.8.x | Preparazione della distribuzione | Build pulita, prove automatiche senza gioco, prestazioni confrontabili, pacchetti e documentazione verificati. |
+| 0.1.41 · completata | Parità dei filtri numerici | Stessi indirizzi e valori attesi sui dati comuni. Differenze di tipo esplicite e prime misure del costo per scansione. |
+| 0.1.42–0.1.44 · completata | Lettura condivisa, ricerche e prestazioni | Un contratto per immagini e sessioni. AOB, testo, intervalli e arrotondamenti verificati sul figlio. Costi e annullamento misurati. |
+| 0.2.x · completata | Linux e separazione del motore | Politiche di lettura distinte, moduli e puntatori verificabili, errori comprensibili. Motore testabile senza GUI né profili di gioco. |
+| 0.3.x · completata | Ciclo delle voci .CT | Modifica, salvataggio, riapertura, attivazione e disattivazione su tabelle di prova, con gestione degli errori. |
+| 0.4.x · completata | Lua 5.3 e dati di sessione | Le funzioni dichiarate passano prove di esecuzione, limiti e rilascio delle risorse. Effetti verificati con un bersaglio cooperativo. |
+| 0.5.x · completata | Auto Assembler e voci miste | Sottoinsieme dichiarato verificato da attivazione a disattivazione su immagini. Rifiuto preventivo delle operazioni non supportate. |
+| 0.6.x · completata | Compatibilità sul campo | Matrice per famiglia di tabelle, piattaforma e capacità. Ogni esito rimanda a una prova o a un limite documentato. |
+| 0.7.x · completata | Flussi desktop e CLI | Percorsi del motore utilizzabili da interfaccia e terminale, con recupero dagli errori e prove Wayland e X11. |
+| 0.8.x · prossima | Preparazione della distribuzione | Build pulita, prove automatiche senza gioco, prestazioni confrontabili, pacchetti e documentazione verificati. |
 | 0.9.x | Beta e candidata al rilascio | Prove di aggiornamento e rimozione, segnalazioni classificate, difetti bloccanti risolti e candidata riprovata. |
 | 1.0 | Prima versione stabile | Matrice verificata, nessun blocco aperto, pacchetti verificati e limiti pubblicati. |
 
@@ -186,10 +184,54 @@ Le due chiamate a `CK3_NameLists` usano un nome assegnato altrove nella stessa t
 - Dieci esecuzioni locali dei soli otto test in modalità release senza GUI, con un thread di test e compilazione esclusa, hanno richiesto una mediana di 51,3 ms. Il picco RSS rilevato con `RUSAGE_CHILDREN` è stato di 15.216 KiB. La misura include l’avvio dei processi e non stima il costo di una scansione su un gioco.
 - I rapporti sulle 17 tabelle sono invariati rispetto alla 0.1.39, salvo la versione.
 
+## Verifica della 0.7.0
+
+Motore `c2673fb`, 24 dicembre 2026. La [matrice di compatibilità](COMPATIBILITY.md) e le [istruzioni per le sessioni](GUIDA.md#scorciatoie-e-sessioni) accompagnano il codice.
+
+- `bash packaging/check.sh` ha superato 439 test con GUI e 386 senza, con ampia sovrapposizione. La suite Linux in release senza GUI ha superato 14 casi. Dei 10 test esclusi nella prima configurazione e 7 nella seconda, le due misure e la prova grafica (solo GUI) sono state eseguite a parte. Restano esclusi i test live di Dominions, 7 con GUI e 5 senza.
+- `bash packaging/desktop-check.sh` ha superato 4 combinazioni su 4 di lingua e backend con eventi da tastiera simulati, KWin virtuale e figlio reale. Restano da verificare manualmente selettore del desktop e tastiera fisica.
+- Il campione della 0.1.40 mantiene gli stessi conteggi. Su 17 tabelle, 1.754 voci, 755/755 blocchi Lua compilati, 14/83 miste preparabili (una standard e 13 con dati locali), 34 simboli locali e 44/53 hotkey preparabili. La prova di modifica e riapertura ha verificato l’XML in memoria. Gli script di terzi non sono stati eseguiti.
+- Due regressioni hanno ora casi minimi. Una pagina accorciata di 1.023 parole conservava risultati fuori intervallo. Il riuso richiede ora la stessa lunghezza. Un gruppo con sola disattivazione chiedeva permessi per figli già inattivi, impedendo la preparazione di alcuni dati locali. Il controllo si applica ai figli da attivare.
+
+### Prestazioni di scansione
+
+Confronto fra `cad8467` con il solo banco di misura e `c2673fb`. Core i7-12700KF, 62 GiB RAM, Linux x86_64 7.3.9-arch1-1, Rust 1.100.1, release senza GUI, un thread di test, tmpfs. Una prova di riscaldamento e dieci misure per caso. Ogni cella indica mediana [minimo–massimo]. I tempi sono in µs salvo dove indicato. Compilazione esclusa.
+
+Prima ricerca allineata `u32` su parole di quattro byte 07, con la prima parola di quattro byte 08. Ricerca esatta di 09 ripetuto (assente), 08 (un risultato) o 07 (tutte le parole tranne una), poi `Unchanged`. La stima degli snapshot è uguale nelle due versioni. Il picco RSS del processo di test è passato da 84.880 a 85.032 KiB. Il riuso delle pagine migliora l’affinamento denso a 16 e 64 MiB oltre la dispersione delle prove. Sul caso piccolo gli intervalli si sovrappongono.
+
+| Byte della sorgente | Densità | Ricerca iniziale, base | Ricerca iniziale, 0.7.0 | Affinamento prima | Affinamento dopo | Snapshot in byte |
+|---:|---|---:|---:|---:|---:|---:|
+| 1048576 | assente | 191 [104–194] | 160 [146–335] | 0 [0–3] | 0 [0–4] | 0 |
+| 1048576 | raro | 101 [99–104] | 173 [161–189] | 0 [0–0] | 1 [1–1] | 320 |
+| 1048576 | denso | 2194 [2078–2794] | 2139 [2088–2836] | 3812 [3531–4162] | 3631 [3501–4168] | 20971520 |
+| 16777216 | assente | 1898 [1861–1947] | 1735 [1724–1781] | 1 [0–1] | 1 [0–1] | 0 |
+| 16777216 | raro | 1913 [1867–2079] | 1786 [1718–1938] | 1 [1–2] | 1 [1–1] | 320 |
+| 16777216 | denso | 15971 [15486–17300] | 15649 [15213–16936] | 34015 [33450–35185] | 22187 [21478–23920] | 38731776 |
+| 67108864 | assente | 10697 [10562–11079] | 9979 [9893–10096] | 2 [2–3] | 1 [1–2] | 0 |
+| 67108864 | raro | 10816 [10595–11082] | 10003 [9962–10220] | 3 [2–3] | 2 [2–3] | 320 |
+| 67108864 | denso | 36040 [35914–36253] | 34342 [33867–34690] | 90260 [89986–90585] | 27936 [27816–28162] | 154927104 |
+
+Nella prima serie con un solo risultato su 1 MiB la ricerca è salita da 101 a 173 µs. Ripetendo il protocollo sulla 0.7.0 si sono misurati 95 µs [95–105] nello stesso caso e 28.098 µs [27.840–28.299] nell’affinamento denso da 64 MiB. Il rallentamento sul caso piccolo non si è riprodotto.
+
+L’annullamento misura il tempo dalla richiesta al ritorno del motore al termine del primo blocco di 256 KiB. La latenza dei comandi grafici è esclusa.
+
+| Byte | Lettura prima | Lettura dopo | Annullamento prima, ns | Annullamento dopo, ns |
+|---:|---:|---:|---:|---:|
+| 1048576 | 60 [60–119] | 84 [69–122] | 64 [59–154] | 97 [85–300] |
+| 16777216 | 1159 [1000–1456] | 871 [772–1195] | 136 [60–186] | 108 [58–408] |
+| 67108864 | 6987 [6826–7380] | 6324 [6212–6485] | 443 [341–625] | 324 [214–506] |
+
+Sul figlio di prova della 0.7.0, in µs, avvio e collegamento 2617 [2124–4221], mappe 43 [31–75], prima ricerca 150 [113–241], affinamento 50 [33–77]. I risultati riguardano il carico sintetico locale.
+
+```bash
+TMPDIR=/dev/shm cargo test --locked --release --no-default-features --lib measure_snapshots -- --ignored --nocapture --test-threads=1
+cargo test --locked --release --no-default-features --test linux_child child_timing -- --ignored --nocapture --test-threads=1
+```
+
 ## Aggiornamento a ogni versione
 
 1. Eseguire i comandi seguenti dalla radice dei sorgenti. Usare lo stesso insieme di file per il confronto e tenere i rapporti locali in `target/`.
-2. Confrontare `corpus_sha256` tra i rapporti. Se cambia, misurare separatamente il nuovo campione. Per la 0.1.40 l’impronta è `62dda5e6091581f1fdbdcd4d74e478a3597dae1183897d5bf1a697488cbad98e`.
+2. Confrontare `corpus_sha256` tra i rapporti. Se cambia, misurare separatamente il nuovo campione. Per la 0.7.0 l’impronta è `62dda5e6091581f1fdbdcd4d74e478a3597dae1183897d5bf1a697488cbad98e`.
 3. Aggiornare le misure e indicare i test esclusi. Spiegare le regressioni e aggiungere un esempio sintetico per ogni correzione significativa.
 4. Aggiornare il prossimo traguardo e lo [stato delle attività](pianificazione.md#avanzamento). Seguire la [verifica dei pacchetti](RELEASE.md). Controllare il rapporto anche con il binario distribuito.
 
@@ -200,10 +242,10 @@ cargo run --locked --offline -- --check-mixed tests/fixtures/local-data.xml --lo
 python3 packaging/roadmap.py examples/tour.CT
 # Per il campione locale impostare CT_DIR sulla directory delle tabelle.
 cargo run --locked --offline --example local_memory -- "$CT_DIR"/*.ct
-python3 packaging/roadmap.py "$CT_DIR"/*.ct > target/roadmap-0.1.40.json
-python3 packaging/roadmap.py --binary dist/Cheat_Star-0.1.40-x86_64.AppImage \
-  --appimage "$CT_DIR"/*.ct > target/roadmap-appimage-0.1.40.json
-cmp target/roadmap-0.1.40.json target/roadmap-appimage-0.1.40.json
+python3 packaging/roadmap.py "$CT_DIR"/*.ct > target/roadmap-0.7.0.json
+python3 packaging/roadmap.py --binary dist/Cheat_Star-0.7.0-x86_64.AppImage \
+  --appimage "$CT_DIR"/*.ct > target/roadmap-appimage-0.7.0.json
+cmp target/roadmap-0.7.0.json target/roadmap-appimage-0.7.0.json
 ```
 
 Il rapporto usa solo `--audit-lua`, `--check-aa`, `--check-mixed` e `--check-hotkeys`. Contiene nomi di file e diagnostica. Prima di condividerlo controllare che questi dati siano pubblicabili. Per una guida alle prove offline consultare la [guida italiana](GUIDA.md#motore-lua-53-offline).

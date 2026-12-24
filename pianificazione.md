@@ -1,8 +1,8 @@
 # Cheat Star · Pianificazione fino alla 1.0
 
-**Base verificata** — 0.1.40, commit `b236a9a`, 24 dicembre 2026. **Prossima attività** — costruire la matrice dei filtri per la [0.1.41](#prima-iterazione).
+**Base verificata** — 0.7.0, motore `c2673fb`, 24 dicembre 2026. **Prossima attività** — 0.8.x, ripetere `bash packaging/check.sh` dai sorgenti estratti su un secondo sistema Linux pulito.
 
-La [roadmap](ROADMAP.md) conserva le misure e l’ordine delle versioni. Questo documento serve a riprendere il lavoro, scegliere il prossimo intervento e verificare quando una fase è conclusa. Le versioni successive alla 0.1.40 sono proposte. Il porting Linux preesistente rimane separato.
+La [roadmap](ROADMAP.md#verifica-della-070) riporta i risultati. Le tappe dalla 0.1.41 alla 0.7.x sono state integrate in un’unica versione. Le sezioni operative corrispondenti restano come criteri di verifica. Mancano tempi di lavoro separati per iterazione, quindi non è disponibile una stima per estrapolazione. Il porting Linux preesistente rimane separato.
 
 ## Perimetro della 1.0
 
@@ -16,16 +16,18 @@ Il traguardo proposto è una prima versione stabile MIT per Linux x86_64. Una pe
 | Lua 5.3 e Auto Assembler (AA) | Esecuzione esplicita sul sottoinsieme documentato, con dati e contesti dichiarati per ogni prova. Arresto comprensibile per le operazioni escluse. |
 | Distribuzione | Sorgenti e AppImage verificabili, guide italiana e inglese, matrice di compatibilità, procedura per segnalare regressioni. |
 
-**Decisione di prodotto da riesaminare alla 0.2.x.** La review indica come obiettivo più ampio la parità operativa con Cheat Engine. Questa pianificazione distingue la prima stabile da quell’obiettivo. Scrittura diretta su processi di gioco, freeze live, esecuzione AA nativa, iniezione di codice e debugger con breakpoint restano esigenze aperte. Le prove cooperative non ne dimostrano il funzionamento. Se una di queste capacità diventa indispensabile alla 1.0, aggiornare perimetro, rischi, stime e prove prima di fissare la beta. Lo stesso vale per le tabelle cifrate o binarie. Ogni capacità esclusa resta visibile nella matrice finale.
+**Decisione di prodotto confermata per il perimetro della 0.7.0.** La review indica come obiettivo più ampio la parità operativa con Cheat Engine. Questa pianificazione distingue la prima stabile da quell’obiettivo. Scrittura diretta su processi di gioco, freeze live, esecuzione AA nativa, iniezione di codice e debugger con breakpoint restano esigenze aperte. Le prove cooperative non ne dimostrano il funzionamento. Se una di queste capacità diventa indispensabile alla 1.0, aggiornare perimetro, rischi, stime e prove prima di fissare la beta. Lo stesso vale per le tabelle cifrate o binarie. Ogni capacità esclusa resta visibile nella matrice finale.
 
 ## Avanzamento
 
 | Stato | Evidenza | Conseguenza per il lavoro |
 |---|---|---|
-| Completato | [Suite Linux](tests/linux_child.rs) con sette casi sul figlio e uno su immagine sparsa. 421 test superati con GUI, 369 senza GUI. | Le due configurazioni si sovrappongono. I 7 test facoltativi per Dominions, 5 senza GUI, si registrano a parte. |
-| Parziale | [Pagine](src/scan/memory.rs) e [watch](src/scan/resolve.rs) condividono parte della logica di lettura. | Verificare ora i risultati dei filtri. La parità di anteprime e puntatori copre soltanto una parte del motore. |
-| Parziale | 17 tabelle, 755 blocchi Lua compilati, 419 voci con script di cui 310 solo Lua, 83 miste e 26 solo AA. | Solo 14 delle 83 miste superano la preparazione in almeno una modalità. Misurare separatamente attivazione, effetto e disattivazione. |
-| Prossima | 0.1.41, nessun risultato di parità dei filtri ancora dichiarato. | Iniziare dalla matrice qui sotto. Tutte le tappe successive sono da avviare. |
+| 0.1.41–0.1.44 completate | [Figlio e immagini](tests/linux_child.rs), [letture parziali](src/scan/source.rs) e [misure](ROADMAP.md#prestazioni-di-scansione). | I filtri nativi includono interi con segno e virgola fissa. Il percorso compatibile CE tratta gli interi senza segno. Per ±0 il confronto numerico coincide, il confronto dei byte distingue i segni. |
+| 0.2.x completata | [Accesso](src/scan/access.rs), [ricerche](src/scan/query.rs) e [catene](src/scan/tests.rs). | Conservare un solo pacchetto Cargo con moduli separati e GUI facoltativa. Il profilo Dominions resta in `dom6`. Includere solo catene note nella 1.0. Su due radici candidate una sola segue lo spostamento nei casi sintetici a 32 e 64 bit. |
+| 0.3.x–0.5.x completate nel perimetro dichiarato | [Gruppi, veto e riavvio, AA e Lua](tests/lua_matrix.rs), [dati locali](tests/lua_local_data.rs), figlio cooperativo. | Il runtime usa immagini private. Il figlio modifica i propri campi tramite protocollo. Le istruzioni native restano escluse. |
+| 0.6.x completata | [Matrice](COMPATIBILITY.md) su esempi ridistribuibili e 17 tabelle locali. | 755/755 blocchi compilati e 14/83 miste preparabili. Verifiche live su giochi, Wine e Proton ancora da eseguire. |
+| 0.7.x completata | 439 test con GUI, 386 senza GUI, 14 sul figlio e immagini in release, suite sovrapposte. [Desktop](src/scanner/flow.rs) IT ed EN su Wayland e X11 via XWayland, 4/4. [CLI](tests/terminal.rs) senza desktop. | Prova grafica automatizzata. Prove manuali, portale di sistema e Xorg indipendente ancora da eseguire. |
+| Prossima, 0.8.x | Il secondo ambiente Linux è da verificare. | Eseguire i controlli da una copia pulita, verificare aggiornamento, rimozione e ripristino. |
 
 A ogni chiusura aggiornare questa tabella con versione, prova e attività rimasta aperta. Per riprendere dopo una pausa, leggere prima l’ultima prova fallita e il suo caso minimo. Tenere i risultati storici nel [registro delle misure](ROADMAP.md#registro-delle-misure).
 

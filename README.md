@@ -1,6 +1,6 @@
 # Cheat Star
 
-[Guida italiana](GUIDA.md) · [English guide](GUIDE.md) · [Roadmap](ROADMAP.md) · [Pianificazione](pianificazione.md) · [Linux releases](RELEASE.md)
+[Guida italiana](GUIDA.md) · [English guide](GUIDE.md) · [Compatibility](COMPATIBILITY.md) · [Roadmap](ROADMAP.md) · [Pianificazione](pianificazione.md) · [Linux releases](RELEASE.md)
 
 Cheat Star is a native Rust editor for Cheat Engine XML tables on Linux. It can scan values and monitor addresses in a same-user process in read-only mode. The desktop editor keeps scripts inactive. The command line can compile Lua 5.3, inspect Auto Assembler declarations and run trusted Lua scripts offline with synthetic data.
 
@@ -17,6 +17,8 @@ For the CLI alone, omit the graphical dependencies. The command below inspects a
 ```sh
 cargo run --locked --no-default-features -- --check-table examples/tour.CT
 ```
+
+For a keyboard walkthrough and the JSON terminal protocol, see [Keyboard and terminal sessions](GUIDE.md#keyboard-and-terminal-sessions). Try `cargo run --locked -- --capabilities tests/fixtures/bytes.xml` for a per-entry assessment without running the table.
 
 ## Compatibility
 
@@ -54,4 +56,4 @@ Pass additional local table paths to `check` to test import, byte-identical unmo
 
 ## Release status
 
-Cheat Star 0.1.40 is a development preview under the [MIT license](LICENSE). See [Linux releases](RELEASE.md) for the AppImage, desktop integration, offline table checks and build instructions. Dependencies, fonts and the AppImage runtime have their own licenses. The source archive includes a fictional demo table and synthetic test data. No permission to redistribute third-party tables is implied.
+Cheat Star 0.7.0 is a development preview under the [MIT license](LICENSE). See [Linux releases](RELEASE.md) for the AppImage, desktop integration, offline table checks and build instructions. Dependencies, fonts and the AppImage runtime have their own licenses. The source archive includes a fictional demo table and synthetic test data. No permission to redistribute third-party tables is implied.

@@ -16,6 +16,11 @@ cmp LICENSE "$src/LICENSE"
 cmp ROADMAP.md "$src/ROADMAP.md"
 cmp pianificazione.md "$src/pianificazione.md"
 cmp GUIDE.md "$src/GUIDE.md"
+cmp COMPATIBILITY.md "$src/COMPATIBILITY.md"
+cmp packaging/desktop-check.sh "$src/packaging/desktop-check.sh"
+for file in group.xml bytes.xml bytes.json; do
+    cmp "tests/fixtures/$file" "$src/tests/fixtures/$file"
+done
 cmp GUIDA.md "$src/GUIDA.md"
 cmp packaging/check.sh "$src/packaging/check.sh"
 cmp packaging/roadmap.py "$src/packaging/roadmap.py"
@@ -65,6 +70,23 @@ XML
 cp "$src/examples/tour.CT" "$testdir/tour copy.CT"
 run() { "$image" --appimage-extract-and-run "$@"; }
 [[ $(run --version) == "Cheat Star $version" ]]
+run --capabilities "$src/tests/fixtures/bytes.xml" |
+    python3 -c 'import json,sys; assert [e["capability"]["status"] for e in json.load(sys.stdin)["entries"]] == ["image","image"]'
+run --session --image "$src/tests/fixtures/bytes.json" >"$testdir/session.jsonl" <<'JSON'
+{"op":"first","kind":"I32","value":"40"}
+{"op":"next","filter":"unchanged"}
+{"op":"add","row":0,"name":"Score"}
+{"op":"watch","entry":0}
+{"op":"disconnect"}
+{"op":"watch","entry":0}
+JSON
+python3 - "$testdir/session.jsonl" <<'PYTHON'
+import json,sys
+first,second,added,watch,end,stale=map(json.loads,open(sys.argv[1]))
+assert first["rows"]==second["rows"] and first["count"]==1
+assert added["entry"]==0 and watch==dict(context="image",address=4100,value="40")
+assert end["context"]=="disconnected" and "error" in stale
+PYTHON
 run --check-lua "$testdir/tabs.CT" | python3 -c 'import json,sys; assert json.load(sys.stdin)["table_chunks"]==2'
 run --run-lua "$testdir/tabs.CT" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["chunks"]==2 and r["output"]==["42"]'
 run --check-table "$testdir/tour copy.CT" | grep -Fx 'Entries: 5'
