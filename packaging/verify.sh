@@ -18,7 +18,10 @@ cmp pianificazione.md "$src/pianificazione.md"
 cmp GUIDE.md "$src/GUIDE.md"
 cmp COMPATIBILITY.md "$src/COMPATIBILITY.md"
 cmp packaging/desktop-check.sh "$src/packaging/desktop-check.sh"
-for file in group.xml bytes.xml bytes.json; do
+for file in x11-check.sh portal-check.sh chooser.py windows-check.sh matrix.py; do
+    cmp "packaging/$file" "$src/packaging/$file"
+done
+for file in group.xml bytes.xml bytes.json cooperative.xml layout.xml records.xml score.c; do
     cmp "tests/fixtures/$file" "$src/tests/fixtures/$file"
 done
 cmp GUIDA.md "$src/GUIDA.md"
@@ -72,6 +75,10 @@ run() { "$image" --appimage-extract-and-run "$@"; }
 [[ $(run --version) == "Cheat Star $version" ]]
 run --capabilities "$src/tests/fixtures/bytes.xml" |
     python3 -c 'import json,sys; assert [e["capability"]["status"] for e in json.load(sys.stdin)["entries"]] == ["image","image"]'
+run --cooperative "$src/tests/fixtures/cooperative.xml" 8 score 40 2 |
+    python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["before"]==40 and r["after"]==42 and r["run"]["timers"]["callbacks"]==2'
+run --capabilities "$src/tests/fixtures/layout.xml" --memory "$src/tests/fixtures/bytes.json" |
+    python3 -c 'import json,sys; m=json.load(sys.stdin); assert not m["executed"] and all(e["image_simulation"]["status"]=="prepared" and e["image_read"]["status"]=="blocked" for e in m["entries"])'
 run --session --image "$src/tests/fixtures/bytes.json" >"$testdir/session.jsonl" <<'JSON'
 {"op":"first","kind":"I32","value":"40"}
 {"op":"next","filter":"unchanged"}

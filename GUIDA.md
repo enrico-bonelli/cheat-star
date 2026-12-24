@@ -7,14 +7,14 @@
 Per avviare la versione portatile, apri un terminale nella cartella del pacchetto. Se hai scaricato entrambi gli archivi e `SHA256SUMS`, verifica i file con `sha256sum -c SHA256SUMS`.
 
 ```sh
-chmod +x Cheat_Star-0.7.0-x86_64.AppImage
-./Cheat_Star-0.7.0-x86_64.AppImage --appimage-extract-and-run
+chmod +x Cheat_Star-0.7.1-x86_64.AppImage
+./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run
 ```
 
 Con FUSE puoi anche eseguire il file direttamente. Per aggiungere **Cheat Star** al menu delle applicazioni usa il comando seguente. Installa una copia locale che funziona anche se sposti l’AppImage.
 
 ```sh
-./Cheat_Star-0.7.0-x86_64.AppImage --appimage-extract-and-run --install-desktop
+./Cheat_Star-0.7.1-x86_64.AppImage --appimage-extract-and-run --install-desktop
 ```
 
 Ripeti il comando per aggiornare la copia. Per rimuoverla sostituisci `--install-desktop` con `--uninstall-desktop`. Le preferenze e le tabelle restano sul disco.
@@ -83,11 +83,23 @@ Gli indici partono da zero. Ogni risposta elenca fino a 256 righe. Le basi dense
 
 Per cercare la sequenza di byte iniziale sull’immagine invia `{"op":"query","request":{"range":{"start":4096,"end":4100},"vartype":8,"option":1,"low":"A? 71 ?? C4"}}`. Gli estremi JSON sono numeri decimali. L’opzione `"refine":true` accanto a `"op"` filtra i risultati sullo stesso intervallo. Una nuova ricerca riuscita sostituisce la base precedente. Solo `first` e `next` producono righe per `add`. La [guida inglese](GUIDE.md#keyboard-and-terminal-sessions) elenca i codici e la [matrice](COMPATIBILITY.md) distingue le prove automatiche e manuali.
 
+### Riprendere una sessione
+
+Dopo la chiusura del processo il documento resta aperto. Con **Ctrl+K** scegli il nuovo PID e con **F5** avvia una ricerca. I valori monitorati nella vecchia sessione scadono. Aggiungi il nuovo risultato con **Ctrl+Invio** e salva un’altra copia con **Ctrl+S**.
+
+Da terminale `{"op":"status"}` riporta contesto, PID, numero di voci, modifiche e basi disponibili. `{"op":"connect","pid":1234}` oppure `{"op":"connect","image":"tests/fixtures/bytes.json"}` cambia sorgente mantenendo il documento. Se il collegamento riesce, le basi precedenti vengono azzerate. Se fallisce, la sessione precedente resta utilizzabile finché è valida. Gli errori riportano un codice stabile e il messaggio.
+
+Su due immagini della stessa larghezza, con il campo spostato, prova `{"op":"chains","roots":[4096,4100],"target":8192,"other":"dopo.json","moved":12288,"depth":2}`. I numeri sono decimali. Sono ammesse 1–4096 radici e 1–16 letture per catena. Restano solo le radici che raggiungono entrambe le destinazioni allo stesso livello tramite puntatori esatti. Cicli e lacune vengono scartati. Non vengono dedotti offset.
+
+Con `--capabilities tabella.CT --memory immagine.json` controlli anche la risoluzione delle voci e la preparazione con e senza simulazione. La matrice separa compilazione, chiamate dirette, permessi, hotkey, dati locali e operazioni non provate. `prepared` indica che è stato costruito un piano. Nessuno script viene avviato.
+
 ### Motore Lua 5.3 offline
 
 Cheat Star legge le schede `LuaScriptEntry` in ordine. Il controllo compila ogni scheda non vuota separatamente. La prova esplicita con `--run-lua` parte solo dopo che tutte le schede e le voci selezionate hanno superato la compilazione. Le schede condividono le variabili globali. Le variabili locali rimangono nella scheda di origine. I numeri di riga seguono l’anteprima unita con un ritorno a capo tra le schede.
 
-Con `moActivateChildrenAsWell` indica ogni figlio diretto con `--allow-record ID@INDICE`. Un veto annulla le nuove attivazioni in ordine inverso. Con `moDeactivateChildrenAsWell` vengono fermati soltanto figli già ammessi. `moBindActivation` abilita entrambi. `moHideChildren` chiude il gruppo all’apertura. Puoi espanderlo nell’editor senza avviare script. Nel runtime `Collapsed` segue lo stato del gruppo, salvo `moAlwaysHideChildren`.
+Con `moActivateChildrenAsWell` indica ogni figlio diretto con `--allow-record ID@INDICE`. Un veto annulla le nuove attivazioni in ordine inverso. Con `moDeactivateChildrenAsWell` vengono fermati soltanto figli già ammessi. `moBindActivation` abilita entrambi. `moHideChildren` chiude il gruppo all’apertura. Puoi espanderlo nell’editor senza avviare script. Nel runtime `Collapsed` segue lo stato del gruppo, salvo `moAlwaysHideChildren`. Le opzioni di apertura manuale consentono di modificare `Collapsed` senza attivare i figli. In una simulazione `moRecursiveSetValue` applica il valore ai discendenti numerici, ai campi di bit e agli array di byte. Vengono controllati prima tutti i valori e gli intervalli. Una destinazione mancante, fuori scala o sovrapposta annulla l’operazione.
+
+Per provare un singolo campo cooperativo esegui `cheat-star --cooperative tests/fixtures/cooperative.xml 8 score 40 2`. La risposta indica 40 in ingresso e 42 dopo due callback in 2 ms virtuali. Sono disponibili `score` o `reserve`. Ogni richiesta espone soltanto quattro byte tramite il nome `Current`. Il risultato viene restituito dopo la disattivazione. La CLI lavora su una copia. Nel test Linux il processo figlio riceve il valore verificato tramite il proprio protocollo.
 
 - `cheat-star --check-lua tabella.CT` compila lo script della tabella e ogni blocco `{$lua}` senza eseguirli. Il rapporto JSON indica anche le voci miste con Auto Assembler. Le righe degli errori partono da 1 nel campo XML decodificato. La compilazione verifica solo la sintassi.
 - `cheat-star --audit-lua tabella.CT` conta le chiamate globali dirette senza eseguire il codice. Il JSON mostra per ogni nome fino a cinque esempi con ID, fase e riga. Con più file, ad esempio `cheat-star --audit-lua *.ct`, ordina i nomi non risolti per numero di chiamate e indica quante tabelle li usano. Ogni file viene analizzato separatamente. La presenza di una funzione non garantisce che l’intero script funzioni.
@@ -123,7 +135,7 @@ Con `moActivateChildrenAsWell` indica ogni figlio diretto con `--allow-record ID
 
 Esegui `cheat-star --run-lua tests/fixtures/bytes.xml 41 --memory tests/fixtures/bytes.json --simulate-writes` per osservare 42 all’attivazione e 40 alla disattivazione. La voce 42 usa solo AA. La prova richiede file fidati. L’inizializzatore della tabella, se presente, parte anche per una voce solo AA.
 
-`aobscan` e `aobscanmodule` richiedono una sola corrispondenza nell’immagine iniziale e, per il modulo, una dimensione esplicita. Le dichiarazioni condivise valgono in entrambe le fasi. I nomi definiti durante Enable valgono solo in quella fase. Usa `Score: db 2A 00` su una riga, con indirizzo numerico risolto e coppie esadecimali separate da spazi. Sono ammessi da 1 a 4096 byte in Enable o Disable, soltanto nella copia simulata. I dati locali con etichette richiedono la modalità separata `--local-data`. Le istruzioni native e il testo AA prodotto da Lua restano esclusi.
+`aobscan` e `aobscanmodule` richiedono una sola corrispondenza nell’immagine iniziale e, per il modulo, una dimensione esplicita. Le dichiarazioni condivise valgono in entrambe le fasi. I nomi definiti durante Enable valgono solo in quella fase. Usa `Score: db 2A 00` o un’origine su una riga separata. Le direttive `db`, `dw`, `dd` e `dq` accettano interi di 1, 2, 4 e 8 byte in ordine little-endian. Il formato predefinito è esadecimale. Usa `#` per il decimale. Il cursore avanza dopo ogni riga e viene azzerato al cambio di sezione o blocco Lua. `label(Cell)` dichiara un nome da posizionare con `Cell:` prima dell’uso nella stessa fase. Vedi [layout.xml](tests/fixtures/layout.xml). Sono ammessi da 1 a 4096 byte in Enable o Disable, soltanto nella copia simulata. I dati locali con etichette richiedono la modalità separata `--local-data`. Le istruzioni native e il testo AA prodotto da Lua restano esclusi.
 
 ### Controllo statico Auto Assembler
 

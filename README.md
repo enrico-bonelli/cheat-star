@@ -20,6 +20,8 @@ cargo run --locked --no-default-features -- --check-table examples/tour.CT
 
 For a keyboard walkthrough and the JSON terminal protocol, see [Keyboard and terminal sessions](GUIDE.md#keyboard-and-terminal-sessions). Try `cargo run --locked -- --capabilities tests/fixtures/bytes.xml` for a per-entry assessment without running the table.
 
+The minimal build excludes both the desktop and the Dominions profile. Add `--features dom6` to a CLI-only build to include the optional profile. The [0.7.1 checks](RELEASE.md#checking-the-071-changes) cover recovery after process exit, the system file chooser, and read-only Windows fixtures.
+
 ## Compatibility
 
 The editor keeps the source XML in memory. It escapes changes to field contents and reuses the original XML of each moved entry. Comments and extension nodes between entries keep their positions in the original container. New groups use the Cheat Engine `GroupHeader` format. The result is parsed again before writing. Unknown tags, hotkeys, embedded data and scripts outside the edited fields keep their original bytes. Fields containing nested markup or attributes are read-only.
@@ -35,7 +37,7 @@ cargo run --locked --example check -- examples/tour.CT
 
 To run the [Linux scanner tests](tests/linux_child.rs) without a game or desktop, use `cargo test --locked --no-default-features --test linux_child`. Each live case starts a private [test process](tests/fixtures/scan_target.rs). The host must allow the parent to read its own child's memory. See the [fixture protocol](GUIDE.md#testing-the-scanner-without-a-game).
 
-Pass additional local table paths to `check` to test import, byte-identical unmodified export and an in-memory edit. It also adds a UTF-16 record in memory, reopens the XML and verifies the existing entries. It verifies the compatibility categories and symbol references, duplicates and reopens every subtree, edits the type and offsets of one eligible record per table, counts parsed address expressions and fixed-point records, checks a grouped export and verifies that undo restores the original bytes. This offline count does not establish that symbols exist in a running game. The command writes no tables. Keep third-party tables outside source control.
+Pass additional local table paths to `check` to test import, byte-identical unmodified export and a temporary edit on disk, including refusal to overwrite an existing file. It also adds a UTF-16 record in memory, reopens the XML and verifies the existing entries. It verifies the compatibility categories and symbol references, duplicates and reopens every subtree, edits the type and offsets of one eligible record per table, counts parsed address expressions and fixed-point records, checks a grouped export and verifies that undo restores the original bytes. This offline count does not establish that symbols exist in a running game. Only temporary copies are written and removed when the check ends. Keep third-party tables outside source control.
 
 - `src/scan.rs` and `src/scanner.rs` implement value searches and their GUI.
 - `src/scan/memory.rs` and `src/memory.rs` implement bounded reads and the hex viewer.
@@ -56,4 +58,4 @@ Pass additional local table paths to `check` to test import, byte-identical unmo
 
 ## Release status
 
-Cheat Star 0.7.0 is a development preview under the [MIT license](LICENSE). See [Linux releases](RELEASE.md) for the AppImage, desktop integration, offline table checks and build instructions. Dependencies, fonts and the AppImage runtime have their own licenses. The source archive includes a fictional demo table and synthetic test data. No permission to redistribute third-party tables is implied.
+Cheat Star 0.7.1 is a development preview under the [MIT license](LICENSE). See [Linux releases](RELEASE.md) for the AppImage, desktop integration, offline table checks and build instructions. Dependencies, fonts and the AppImage runtime have their own licenses. The source archive includes a fictional demo table and synthetic test data. No permission to redistribute third-party tables is implied.

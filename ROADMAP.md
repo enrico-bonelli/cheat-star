@@ -1,13 +1,13 @@
 # Cheat Star · Roadmap
 
-**Versione di riferimento — 0.7.0, 24 dicembre 2026.** Cheat Star è una preview MIT per Linux x86_64. Questa pagina riassume il percorso verso la 1.0 e conserva le misure di ogni versione. La [pianificazione operativa](pianificazione.md) contiene le attività, le dipendenze, le prove di accettazione e le decisioni aperte.
+**Versione di riferimento — 0.7.1, 24 dicembre 2026.** Cheat Star è una preview MIT per Linux x86_64. Questa pagina riassume il percorso verso la 1.0 e conserva le misure di ogni versione. La [pianificazione operativa](pianificazione.md) contiene le attività, le dipendenze, le prove di accettazione e le decisioni aperte.
 
-**Prossimo traguardo — 0.8.x.** Ripetere i controlli in un secondo ambiente Linux pulito e provare aggiornamento e recupero della versione precedente. Il lavoro dalla 0.1.41 alla 0.7.x è confluito nella sola 0.7.0. La [matrice](COMPATIBILITY.md) distingue prove automatiche, limiti e verifiche ancora da fare.
+**Prossimo traguardo — 0.8.x.** Ripetere i controlli in un secondo ambiente Linux pulito e provare aggiornamento e recupero della versione precedente. La [verifica della 0.7.1](#verifica-della-071) copre i criteri delle fasi dalla 0.2.x alla 0.7.x. La [matrice](COMPATIBILITY.md) distingue prove automatiche, limiti e verifiche ancora da fare.
 
 ## Stato del progetto
 
 - **Disponibile** — editor XML, organizzazione delle tabelle, scanner, visualizzatore di memoria, monitoraggio in lettura di indirizzi e puntatori, sessioni CLI in JSON per riga, distribuzione locale AppImage e sorgenti.
-- **Disponibile offline** — esecuzione esplicita di Lua da riga di comando, immagini di memoria, scritture simulate, timer, eventi, dipendenze e hotkey virtuali. Con `--local-data` Lua può leggere i dati locali delle voci selezionate. Le voci miste e solo AA supportano un sottoinsieme con `define`, `assert`, ricerca di pattern univoci e `db` su immagine privata con simulazione esplicita.
+- **Disponibile offline** — esecuzione esplicita di Lua da riga di comando, immagini di memoria, scritture simulate, timer, eventi, dipendenze e hotkey virtuali. Con `--local-data` Lua può leggere i dati locali delle voci selezionate. Le voci miste e solo AA supportano un sottoinsieme con `define`, `assert`, ricerca di pattern univoci e `db`, `dw`, `dd`, `dq` su immagine privata con simulazione esplicita.
 - **Limiti attuali** — l’editor non esegue script. Il runtime Lua non si collega ai processi. Restano fuori dalla compatibilità dichiarata le tabelle binarie o cifrate, l’esecuzione di assembler nativo e il congelamento dei valori nel gioco.
 
 ## Tappe e criteri di verifica
@@ -228,10 +228,20 @@ TMPDIR=/dev/shm cargo test --locked --release --no-default-features --lib measur
 cargo test --locked --release --no-default-features --test linux_child child_timing -- --ignored --nocapture --test-threads=1
 ```
 
+## Verifica della 0.7.1
+
+Motore `3111506`, 24 dicembre 2026. La [matrice](COMPATIBILITY.md) riporta i casi, gli esiti e le prove escluse. Le [istruzioni di verifica](RELEASE.md#checking-the-071-changes) includono le dipendenze per i controlli grafici e Windows.
+
+- `bash packaging/check.sh` ha superato formattazione e Clippy, 452 test con GUI, 396 senza GUI e 15 nella suite Linux in release. Le configurazioni si sovrappongono. Le esclusioni ordinarie sono 12 con GUI e 4 senza. Le due misure, i due test Windows e il flusso grafico sono stati eseguiti separatamente. I sette casi che richiedono una partita di Dominions restano non provati.
+- Ripetuti i confronti su 17 tabelle e 1.754 voci, con impronta e conteggi della 0.7.0 invariati. [Copie fisiche e modifica](examples/check.rs) su 17/17 file. Individuati 27 gruppi con indirizzo da distinguere dalle letture singole. Il rapporto per voce indica 316 gruppi in totale.
+- Due cicli per campo sul figlio Linux, con riposizionamento e riavvio. [Wine e Proton](tests/windows_child.rs) hanno letto entrambi i cicli del figlio Windows x64. Nel [caso di regressione](tests/lua_matrix.rs) un veto lasciava attivo un discendente se il genitore intermedio prevedeva solo l’attivazione. Il ripristino segue ora l’ordine inverso delle transizioni realmente eseguite.
+- Desktop in italiano e inglese, 4/4 casi su Wayland e XWayland, 2/2 su Xvfb e 4/4 col portale GTK. Verificati perdita e sostituzione del processo, seconda ricerca e salvataggio del documento recuperato. Controllo manuale e giochi reali esclusi.
+- Con i comandi e il carico della 0.7.0, l’affinamento denso di 64 MiB ha richiesto 28.323 µs [28.045–29.446] e il processo di misura ha raggiunto 84.276 KiB di RSS. Sul figlio, in µs, avvio e collegamento 2569 [2063–2857], mappe 35 [21–38], ricerca 134 [65–155], affinamento 43 [23–49]. Le misure sono locali.
+
 ## Aggiornamento a ogni versione
 
 1. Eseguire i comandi seguenti dalla radice dei sorgenti. Usare lo stesso insieme di file per il confronto e tenere i rapporti locali in `target/`.
-2. Confrontare `corpus_sha256` tra i rapporti. Se cambia, misurare separatamente il nuovo campione. Per la 0.7.0 l’impronta è `62dda5e6091581f1fdbdcd4d74e478a3597dae1183897d5bf1a697488cbad98e`.
+2. Confrontare `corpus_sha256` tra i rapporti. Se cambia, misurare separatamente il nuovo campione. Per la 0.7.1 l’impronta è `62dda5e6091581f1fdbdcd4d74e478a3597dae1183897d5bf1a697488cbad98e`.
 3. Aggiornare le misure e indicare i test esclusi. Spiegare le regressioni e aggiungere un esempio sintetico per ogni correzione significativa.
 4. Aggiornare il prossimo traguardo e lo [stato delle attività](pianificazione.md#avanzamento). Seguire la [verifica dei pacchetti](RELEASE.md). Controllare il rapporto anche con il binario distribuito.
 
@@ -242,10 +252,13 @@ cargo run --locked --offline -- --check-mixed tests/fixtures/local-data.xml --lo
 python3 packaging/roadmap.py examples/tour.CT
 # Per il campione locale impostare CT_DIR sulla directory delle tabelle.
 cargo run --locked --offline --example local_memory -- "$CT_DIR"/*.ct
-python3 packaging/roadmap.py "$CT_DIR"/*.ct > target/roadmap-0.7.0.json
-python3 packaging/roadmap.py --binary dist/Cheat_Star-0.7.0-x86_64.AppImage \
-  --appimage "$CT_DIR"/*.ct > target/roadmap-appimage-0.7.0.json
-cmp target/roadmap-0.7.0.json target/roadmap-appimage-0.7.0.json
+python3 packaging/roadmap.py "$CT_DIR"/*.ct > target/roadmap-0.7.1.json
+python3 packaging/roadmap.py --binary dist/Cheat_Star-0.7.1-x86_64.AppImage \
+  --appimage "$CT_DIR"/*.ct > target/roadmap-appimage-0.7.1.json
+cmp target/roadmap-0.7.1.json target/roadmap-appimage-0.7.1.json
+python3 packaging/matrix.py "$CT_DIR"/*.ct > target/matrix-0.7.1.json
+python3 packaging/matrix.py --binary dist/Cheat_Star-0.7.1-x86_64.AppImage --appimage "$CT_DIR"/*.ct > target/matrix-appimage-0.7.1.json
+cmp target/matrix-0.7.1.json target/matrix-appimage-0.7.1.json
 ```
 
 Il rapporto usa solo `--audit-lua`, `--check-aa`, `--check-mixed` e `--check-hotkeys`. Contiene nomi di file e diagnostica. Prima di condividerlo controllare che questi dati siano pubblicabili. Per una guida alle prove offline consultare la [guida italiana](GUIDA.md#motore-lua-53-offline).

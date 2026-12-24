@@ -1,6 +1,6 @@
-# Cheat Star 0.7.0 · Matrice di compatibilità
+# Cheat Star 0.7.1 · Matrice di compatibilità
 
-Linux x86_64, 24 dicembre 2026, motore `c2673fb`. Ogni riga riguarda solo il contesto indicato. **S** significa superato, **B** bloccato dal limite indicato, **N** non provato, **—** non applicabile. Una prova negativa passa quando il motore rifiuta l’operazione attesa. Il rifiuto resta un limite per chi usa la tabella.
+Linux x86_64, 24 dicembre 2026, motore `3111506`. Ogni riga riguarda solo il contesto indicato. **S** significa superato, **B** bloccato dal limite indicato, **N** non provato, **—** non applicabile. Una prova negativa passa quando il motore rifiuta l’operazione attesa. Il rifiuto resta un limite per chi usa la tabella.
 
 ## Casi riproducibili
 
@@ -14,10 +14,23 @@ Linux x86_64, 24 dicembre 2026, motore `c2673fb`. Ogni riga riguarda solo il con
 | Bytes 41 senza permesso di simulazione | S | — | S | — | B | — | — | — | [Piani errati](tests/lua_matrix.rs). Rifiuto prima dell’inizializzatore, come per pattern assente o ambiguo, ciclo di alias e istruzioni native. |
 | Punteggio e riserva, figlio Linux | S | S | S | — | — | S | — | — | [Scansione e monitoraggio](tests/linux_child.rs) e [terminale](tests/terminal.rs). Il processo resta in sola lettura. |
 | Timer 8 e puntatore, figlio cooperativo | S | — | S | S | S | S | S | S | [Prova cooperativa](tests/linux_child.rs). Il test legge il risultato dalla copia e inoltra solo il valore del campo nominato al figlio. Due cicli per destinazione, con `REPOINT`. |
+| Gruppo annidato, attivazione senza disattivazione automatica | S | — | — | S | B | S | S | — | [Veto](tests/lua_matrix.rs) intenzionale sul fratello. Il discendente viene rilasciato anche se il genitore ha la sola attivazione. Due tentativi indipendenti. |
+| Records 14, immagine e scritture simulate | S | S | S | S | S | S | S | S | [Records](tests/fixtures/records.xml). Due figli, ID ripetuto, tipo personalizzato, due schede, simbolo e AOB. La coppia 40 e 163 passa a 42 e 42, poi ai valori iniziali. Rifiutati 256 e destinazioni sovrapposte senza scritture parziali. |
+| Layout 50, AA e Lua su immagine | S | S | S | S | S | S | S | S | [Layout](tests/fixtures/layout.xml). Modulo con nome, etichetta, due parole e un intero. Lettura di 42 e ripristino di 40. |
+| Layout 51, solo AA su immagine | S | S | S | — | S | S | S | S | Una riga `dq`, quattro byte e un intero. Confronto di tutti i byte iniziali e finali su due cicli. |
+| Layout, varianti errate | S | — | B | — | B | — | — | — | Etichette duplicate, prive di posizione o di origine, dimensioni errate e istruzioni escluse si fermano prima dell’inizializzatore. |
+| Cooperative 8, Linux e campo nominato | S | — | S | S | S | S | S | S | [Tabella](tests/fixtures/cooperative.xml) e [protocollo](tests/linux_child.rs). Due callback, due cicli per campo, due processi. A 0 ms e con la voce 9 in errore nessun valore è consegnato al figlio. |
+| Hotkey 41, tasto A, copia simulata | S | — | S | S | S | S | S | S | [Due invii indipendenti](tests/lua_matrix.rs) con esito 42. Rifiuto senza consenso alla simulazione. |
+| Score 41, Wine 11.23 x64 | S | S | S | — | — | S | — | — | [Figlio Windows](tests/windows_child.rs), ricerca e puntatore, due cicli 40 → 42 → 40 e uscita. |
+| Score 41, Proton Experimental 11.0-20261221 x64 | S | S | S | — | — | S | — | — | Stesso PE e stessi controlli nel prefisso temporaneo Proton tramite il suo caricatore x64. |
 | Dominions 6 live, Linux nativo | N | N | N | N | N | N | N | N | I sette test opzionali richiedono un gioco aperto e dati di partita. |
 | Giochi sotto Wine o Proton | N | N | N | N | N | N | N | N | Nessuna partita provata. Una voce “Proton” nel campione indica soltanto il nome della variante. |
 
-Il runtime opera su XML in chiaro. Formati binari o cifrati, patch su processi, freeze live, debugger, iniezione, istruzioni native e assembler restituito da Lua sono esclusi. La ricerca di catene candidate resta sperimentale. La risoluzione di catene note è disponibile.
+Il runtime opera su XML in chiaro. Formati binari o cifrati, patch su processi, freeze live, debugger, iniezione, istruzioni native e assembler restituito da Lua sono esclusi. La risoluzione di catene note è disponibile. [Due immagini](src/scan/chains.rs) permettono anche di verificare radici fornite e puntatori esatti. La ricerca generale di offset resta esclusa.
+
+I test Windows usano esclusivamente [score.c](tests/fixtures/score.c) e [prefissi temporanei](packaging/windows-check.sh). Il percorso di lancio standard di Proton ha trasferito il figlio ad un altro processo e Linux ha negato la lettura. Il test ripetibile avvia il caricatore incluso in Proton come figlio diretto e verifica il PID e il percorso del PE. Nessuna modifica alle autorizzazioni del sistema. Il lancio tramite Steam e i giochi restano fuori dai risultati.
+
+[La suite di confronto](tests/lua_matrix.rs) esegue per due volte le famiglie di riferimento con libreria, CLI e AppImage. Confronta i rapporti JSON o gli errori completi e l’assenza di un rapporto parziale. Copre anche timer, limiti di memoria, istruzioni, dipendenze, veto e riattivazione. I risultati riguardano le combinazioni registrate.
 
 ## Filtri e letture
 
@@ -38,7 +51,9 @@ Le colonne confrontano i filtri di `first` e `next` con `query` sulla stessa seq
 
 ## Campione storico di terzi
 
-Il [rapporto statico](packaging/roadmap.py) verifica 17 tabelle. L’impronta è `62dda5e6091581f1fdbdcd4d74e478a3597dae1183897d5bf1a697488cbad98e`. Ogni famiglia ha superato la lettura XML e la compilazione dei blocchi indicati. Tutti gli effetti e i cicli sui giochi restano **N**. I dati dei singoli file rimangono in locale.
+Il [rapporto statico](packaging/roadmap.py) verifica 17 tabelle. L’impronta è `62dda5e6091581f1fdbdcd4d74e478a3597dae1183897d5bf1a697488cbad98e`. Ogni famiglia ha superato la lettura XML e la compilazione dei blocchi indicati. Tutti gli effetti e i cicli sui giochi restano **N**. I dati dei singoli file rimangono in locale. [La prova su disco](examples/check.rs) ha salvato una copia di ciascuna tabella, ha verificato la riapertura, il rifiuto della sovrascrittura e una modifica in un secondo file temporaneo. Tutte le 17 prove sono passate.
+
+`--capabilities` restituisce per ogni indice e ID una famiglia, gli esiti XML, la compilazione, le chiamate dirette, i vincoli delle hotkey e le fasi non provate. `--memory` aggiunge la risoluzione delle voci e il controllo del piano con e senza simulazione. Il [riepilogo](packaging/matrix.py) sul campione senza immagine distingue 316 gruppi, 1.019 valori e 419 script. Il primo esito è una lettura predisposta per 1.000 voci, un gruppo per 316, una compilazione offline per 311, una richiesta di immagine per 56, un possibile modello locale per 48 e un blocco per 23. Le 13 preparazioni locali confermate fanno parte delle 48 candidate. Le 393 voci con Lua contengono i 755 blocchi compilati.
 
 | Famiglia e varianti del campione | File | Blocchi compilati | Miste preparate / miste | Hotkey preparate / hotkey |
 |---|---:|---:|---:|---:|
@@ -56,11 +71,13 @@ La preparazione standard avviene senza immagine, con un secondo tentativo per i 
 
 ## Desktop
 
-La [prova da tastiera](src/scanner/flow.rs) usa il vero ciclo grafico di eframe. Il test immette gli eventi in egui e fornisce i percorsi temporanei scelti per apertura e salvataggio. Il figlio è reale. Ripetere con `bash packaging/desktop-check.sh` da una sessione che offra entrambi i backend. La verifica finale è stata eseguita con KWin virtuale, Wayland e XWayland.
+La [prova da tastiera](src/scanner/flow.rs) usa il ciclo grafico di eframe. Dopo la prima riapertura termina il figlio, verifica che le letture siano scadute e che il documento sia intatto, sceglie un nuovo PID, esegue un’altra scansione, aggiunge il risultato e riapre dal disco la seconda copia. Gli eventi nell’applicazione sono simulati in egui.
 
-| Flusso | Wayland IT | Wayland EN | X11 via XWayland IT | X11 via XWayland EN |
-|---|---|---|---|---|
-| Apertura, scelta PID, prima ricerca, annullamento, affinamento, aggiunta, lettura, modifiche non salvate, disconnessione, salvataggio, riapertura e uscita del figlio | S | S | S | S |
-| Tastiera fisica, selettore del desktop e controllo visivo manuale | N | N | N | N |
+| Procedura | Wayland IT / EN | XWayland IT / EN | X11 indipendente IT / EN |
+|---|---|---|---|
+| [Flusso completo](packaging/desktop-check.sh) con percorsi di prova e KWin virtuale | S / S | S / S | — |
+| [Flusso con Xvfb](packaging/x11-check.sh) | — | — | S / S |
+| [Selettore GTK tramite portale](packaging/portal-check.sh) con annullamento, tre chiamate di apertura e due salvataggi | S / S | — | S / S |
+| Tastiera fisica e controllo visivo manuale | N / N | N / N | N / N |
 
-Per la prova manuale seguire la [sequenza di tasti](GUIDA.md#scorciatoie-e-sessioni). Controllare anche ridimensionamento, testo troncato, ritorno del focus e annullamento nel selettore. Un server Xorg autonomo resta da provare.
+Il portale GTK gira su Xvfb privato in entrambe le configurazioni, mentre la finestra principale usa il backend indicato. GTK ha segnalato di non poter associare il dialogo alla finestra principale. Il test verifica i file e i risultati. La posizione della finestra e il focus fisico restano da controllare manualmente con la [sequenza di tasti](GUIDA.md#scorciatoie-e-sessioni). Per ripetere i controlli consultare [RELEASE.md](RELEASE.md#checking-the-071-changes).

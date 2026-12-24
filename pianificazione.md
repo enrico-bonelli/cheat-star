@@ -1,8 +1,8 @@
 # Cheat Star · Pianificazione fino alla 1.0
 
-**Base verificata** — 0.7.0, motore `c2673fb`, 24 dicembre 2026. **Prossima attività** — 0.8.x, ripetere `bash packaging/check.sh` dai sorgenti estratti su un secondo sistema Linux pulito.
+**Base verificata** — 0.7.1, motore `3111506`, 24 dicembre 2026. **Prossima attività** — 0.8.x, ripetere `bash packaging/check.sh` dai sorgenti estratti su un secondo sistema Linux pulito.
 
-La [roadmap](ROADMAP.md#verifica-della-070) riporta i risultati. Le tappe dalla 0.1.41 alla 0.7.x sono state integrate in un’unica versione. Le sezioni operative corrispondenti restano come criteri di verifica. Mancano tempi di lavoro separati per iterazione, quindi non è disponibile una stima per estrapolazione. Il porting Linux preesistente rimane separato.
+La [roadmap](ROADMAP.md#verifica-della-071) riporta i risultati. La 0.7.0 ha integrato le tappe dalla 0.1.41 alla 0.7.x. La 0.7.1 completa i controlli delle tappe dalla 0.2.x alla 0.7.x nel perimetro documentato. Le sezioni operative corrispondenti restano come criteri di verifica. Mancano tempi di lavoro separati per iterazione, quindi non è disponibile una stima per estrapolazione. Il porting Linux preesistente rimane separato.
 
 ## Perimetro della 1.0
 
@@ -16,17 +16,19 @@ Il traguardo proposto è una prima versione stabile MIT per Linux x86_64. Una pe
 | Lua 5.3 e Auto Assembler (AA) | Esecuzione esplicita sul sottoinsieme documentato, con dati e contesti dichiarati per ogni prova. Arresto comprensibile per le operazioni escluse. |
 | Distribuzione | Sorgenti e AppImage verificabili, guide italiana e inglese, matrice di compatibilità, procedura per segnalare regressioni. |
 
-**Decisione di prodotto confermata per il perimetro della 0.7.0.** La review indica come obiettivo più ampio la parità operativa con Cheat Engine. Questa pianificazione distingue la prima stabile da quell’obiettivo. Scrittura diretta su processi di gioco, freeze live, esecuzione AA nativa, iniezione di codice e debugger con breakpoint restano esigenze aperte. Le prove cooperative non ne dimostrano il funzionamento. Se una di queste capacità diventa indispensabile alla 1.0, aggiornare perimetro, rischi, stime e prove prima di fissare la beta. Lo stesso vale per le tabelle cifrate o binarie. Ogni capacità esclusa resta visibile nella matrice finale.
+**Decisione di prodotto confermata per il perimetro della 0.7.1.** La review indica come obiettivo più ampio la parità operativa con Cheat Engine. Questa pianificazione distingue la prima stabile da quell’obiettivo. Scrittura diretta su processi di gioco, freeze live, esecuzione AA nativa, iniezione di codice e debugger con breakpoint restano esigenze aperte. Le prove cooperative non ne dimostrano il funzionamento. Se una di queste capacità diventa indispensabile alla 1.0, aggiornare perimetro, rischi, stime e prove prima di fissare la beta. Lo stesso vale per le tabelle cifrate o binarie. Ogni capacità esclusa resta visibile nella matrice finale.
 
 ## Avanzamento
 
 | Stato | Evidenza | Conseguenza per il lavoro |
 |---|---|---|
 | 0.1.41–0.1.44 completate | [Figlio e immagini](tests/linux_child.rs), [letture parziali](src/scan/source.rs) e [misure](ROADMAP.md#prestazioni-di-scansione). | I filtri nativi includono interi con segno e virgola fissa. Il percorso compatibile CE tratta gli interi senza segno. Per ±0 il confronto numerico coincide, il confronto dei byte distingue i segni. |
-| 0.2.x completata | [Accesso](src/scan/access.rs), [ricerche](src/scan/query.rs) e [catene](src/scan/tests.rs). | Conservare un solo pacchetto Cargo con moduli separati e GUI facoltativa. Il profilo Dominions resta in `dom6`. Includere solo catene note nella 1.0. Su due radici candidate una sola segue lo spostamento nei casi sintetici a 32 e 64 bit. |
-| 0.3.x–0.5.x completate nel perimetro dichiarato | [Gruppi, veto e riavvio, AA e Lua](tests/lua_matrix.rs), [dati locali](tests/lua_local_data.rs), figlio cooperativo. | Il runtime usa immagini private. Il figlio modifica i propri campi tramite protocollo. Le istruzioni native restano escluse. |
-| 0.6.x completata | [Matrice](COMPATIBILITY.md) su esempi ridistribuibili e 17 tabelle locali. | 755/755 blocchi compilati e 14/83 miste preparabili. Verifiche live su giochi, Wine e Proton ancora da eseguire. |
-| 0.7.x completata | 439 test con GUI, 386 senza GUI, 14 sul figlio e immagini in release, suite sovrapposte. [Desktop](src/scanner/flow.rs) IT ed EN su Wayland e X11 via XWayland, 4/4. [CLI](tests/terminal.rs) senza desktop. | Prova grafica automatizzata. Prove manuali, portale di sistema e Xorg indipendente ancora da eseguire. |
+| 0.2.x | [Accesso](src/scan/access.rs), [catene](src/scan/chains.rs), [Windows](tests/windows_child.rs) e [CLI](tests/terminal.rs). | Un pacchetto Cargo, GUI facoltativa e profilo `dom6` escluso dalla build minima. Catene note e verifica esplicita di radici su due immagini. Nessuna ricerca generale degli offset. |
+| 0.3.x | [Veto e cicli annidati](tests/lua_matrix.rs) e [copie su disco](examples/check.rs) per 17/17 tabelle. | Un veto ripristina le transizioni dei discendenti. Verificate le modifiche ricorsive su dati numerici privati. |
+| 0.4.x | [Campo cooperativo](src/lua/runtime/cooperative.rs) e [figlio](tests/linux_child.rs). Timer, callback, simboli, liste, letture, conversioni, hotkey, limiti e riavvio. | Il figlio applica valori nominati dopo la chiusura del ciclo. Nessun accesso di Lua ai processi. |
+| 0.5.x | [Cicli di prova](tests/lua_matrix.rs) su dati locali e immagini, con e senza Lua. | Origini, etichette, pattern univoci e dati interi. Istruzioni native e AA generato restano esclusi. |
+| 0.6.x | [Matrice](COMPATIBILITY.md), 1.754 voci, 755/755 blocchi compilati, 14/83 miste preparabili. | Linux, Wine e caricatore Proton verificati su programmi di prova. Partite reali non provate. |
+| 0.7.x | [Recupero desktop](src/scanner/flow.rs) e [portale](packaging/portal-check.sh) in italiano e inglese. Sessioni CLI riconnettibili. | Prove automatizzate passate. Registrare separatamente il controllo manuale con tastiera fisica, focus e posizionamento dei dialoghi. |
 | Prossima, 0.8.x | Il secondo ambiente Linux è da verificare. | Eseguire i controlli da una copia pulita, verificare aggiornamento, rimozione e ripristino. |
 
 A ogni chiusura aggiornare questa tabella con versione, prova e attività rimasta aperta. Per riprendere dopo una pausa, leggere prima l’ultima prova fallita e il suo caso minimo. Tenere i risultati storici nel [registro delle misure](ROADMAP.md#registro-delle-misure).

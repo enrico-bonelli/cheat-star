@@ -141,6 +141,15 @@ AddressList[0].Active=true</AssemblerScript></CheatEntry>
 
 type Outcome = Result<Value, String>;
 
+// The AppImage runtime derives its extraction path from the image hash.
+// Concurrent tests must never unpack into the same directory.
+fn packaged(path: &std::ffi::OsStr, work: &tempfile::TempDir) -> Command {
+    let mut cmd = Command::new(path);
+    cmd.env("TMPDIR", work.path())
+        .arg("--appimage-extract-and-run");
+    cmd
+}
+
 fn library(t: &Table, ms: u32) -> Outcome {
     run(t, ms)
         .map(|report| serde_json::to_value(report).unwrap())
@@ -197,8 +206,8 @@ fn alternating_runs_match_the_cli_and_optional_appimage() {
             "CLI at {ms} ms"
         );
         if let Some(path) = &image {
-            let mut command = Command::new(path);
-            command.arg("--appimage-extract-and-run");
+            let work = tempfile::tempdir().unwrap();
+            let command = packaged(path, &work);
             assert_eq!(cli(command, ms), expected, "AppImage at {ms} ms");
         }
     }
@@ -281,11 +290,10 @@ fn patterns_and_literal_rows_replay_in_library_cli_and_appimage() {
         for image in [&m, &after] {
             assert_eq!(image.memory_page(0x1004).unwrap().byte(0x1004), Some(40));
         }
+        let work = tempfile::tempdir().unwrap();
         let mut commands = vec![Command::new(env!("CARGO_BIN_EXE_cheat-star"))];
         if let Some(binary) = std::env::var_os("CHEAT_STAR_TEST_APPIMAGE") {
-            let mut command = Command::new(binary);
-            command.arg("--appimage-extract-and-run");
-            commands.push(command);
+            commands.push(packaged(&binary, &work));
         }
         for mut command in commands {
             let result = command
@@ -368,11 +376,10 @@ error('unexpected child')</AssemblerScript></CheatEntry></CheatEntries>
 // Compare successful reports and full failure chains, including the absence
 // of partial stdout. Both adapters run in fresh processes on each iteration.
 fn compare_frontends(path: &str, mode: &str, args: &[&str], expected: &Outcome) {
+    let work = tempfile::tempdir().unwrap();
     let mut commands = vec![Command::new(env!("CARGO_BIN_EXE_cheat-star"))];
     if let Some(binary) = std::env::var_os("CHEAT_STAR_TEST_APPIMAGE") {
-        let mut cmd = Command::new(binary);
-        cmd.arg("--appimage-extract-and-run");
-        commands.push(cmd);
+        commands.push(packaged(&binary, &work));
     }
     for mut cmd in commands {
         let result = cmd.args([mode, path]).args(args).output().unwrap();
