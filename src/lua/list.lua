@@ -187,7 +187,7 @@ local function create()
 end
 
 local fields = {'Description','Address','VarType','OffsetCount','ShowAsHex','ShowAsSigned',
-                'ShowAsBinary','CustomTypeName','IsGroupHeader','IsAddressGroupHeader','Color','NoCheckbox'}
+                'ShowAsBinary','CustomTypeName','IsGroupHeader','IsAddressGroupHeader','Color','NoCheckbox','Collapsed','AlwaysHideChildren','ManualFold','RecursiveSetValue'}
 local function snapshot(row)
   local copy = {OffsetText={}, dropdown=copyList(row)}
   if row.HotkeyCount > 0 then

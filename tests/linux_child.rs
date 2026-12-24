@@ -924,3 +924,52 @@ fn all_integer_widths_and_float_change_semantics() {
         );
     }
 }
+
+#[test]
+fn named_protocol_disables_before_commit_and_restarts_after_exit() {
+    use cheat_star::lua::Field;
+    let table = Table::parse(include_str!("fixtures/cooperative.xml").into()).unwrap();
+    for _ in 0..2 {
+        let mut t = Target::start();
+        let s = t.session();
+        let chain = watch(&format!("[[{:X}]]", t.fields["root"]));
+        for (field, other) in [("score", "reserve"), ("reserve", "score")] {
+            let at = t.fields[field];
+            let saved = t.send(&format!("READ {other}"));
+            for _ in 0..2 {
+                t.ok(&format!("SET {field} 40"));
+                let sample = || {
+                    s.observe(&[&chain], &Default::default())
+                        .unwrap()
+                        .remove(0)
+                        .unwrap()
+                };
+                assert_eq!(sample().location, at);
+                let before = sample().value.parse().unwrap();
+                let which: Field = field.parse().unwrap();
+                for (id, ms) in [(8, 0), (9, 2)] {
+                    assert!(
+                        table
+                            .cooperative_tick(id.into(), which, before, ms)
+                            .is_err()
+                    );
+                    assert_eq!(t.send(&format!("READ {field}")), "40");
+                }
+                let tick = table.cooperative_tick(8.into(), which, before, 2).unwrap();
+                assert_eq!(tick.field, which);
+                assert_eq!(tick.run.timers.unwrap().callbacks, 2);
+                assert_eq!(tick.before, 40);
+                assert_eq!(sample().location, at);
+                assert_eq!(tick.after, 42);
+                t.ok(&format!("SET {field} {}", tick.after));
+                assert_eq!(t.send(&format!("READ {field}")), "42");
+                assert_eq!(t.send(&format!("READ {other}")), saved);
+                t.ok(&format!("DEC {field} 2"));
+                assert_eq!(sample().value, "40");
+            }
+            t.ok("REPOINT");
+        }
+        t.quit();
+        assert!(s.observe(&[&chain], &Default::default()).is_err());
+    }
+}

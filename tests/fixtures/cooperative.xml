@@ -1,0 +1,24 @@
+<CheatTable><CheatEntries>
+<CheatEntry><ID>8</ID><AssemblerScript><![CDATA[
+[ENABLE]
+{$lua}
+local t=createTimer(nil,false)
+t.Interval=1
+t.OnTimer=function() writeInteger('Current',42) end
+t.Enabled=true
+{$asm}
+[DISABLE]
+{$lua}
+assert(readInteger('Current')==42,'no tick')
+print('held',readInteger('Current'))
+]]></AssemblerScript></CheatEntry>
+<CheatEntry><ID>9</ID><AssemblerScript><![CDATA[
+[ENABLE]
+{$lua}
+writeInteger('Current',88)
+{$asm}
+[DISABLE]
+{$lua}
+error('rollback')
+]]></AssemblerScript></CheatEntry>
+</CheatEntries></CheatTable>

@@ -696,7 +696,7 @@ struct Editor {
     path: Option<PathBuf>,
     query: String,
     collapsed: Vec<bool>,
-    support: Option<(usize, cheat_star::lua::Capability)>,
+    support: Option<capabilities::Inspection>,
     selected: Option<usize>,
     show_lua: bool,
     watches: watch::Watches,

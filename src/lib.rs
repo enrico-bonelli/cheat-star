@@ -2,6 +2,7 @@
 //! Keep the input bytes as the source of truth, including unknown extensions.
 pub mod compare;
 pub mod compat;
+#[cfg(feature = "dom6")]
 pub mod dom6;
 mod edit;
 pub mod lua;

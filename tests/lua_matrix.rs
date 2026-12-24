@@ -364,3 +364,366 @@ error('unexpected child')</AssemblerScript></CheatEntry></CheatEntries>
     assert_eq!(report.output, ["root"]);
     assert!(report.dependencies.is_empty());
 }
+
+// Compare successful reports and full failure chains, including the absence
+// of partial stdout. Both adapters run in fresh processes on each iteration.
+fn compare_frontends(path: &str, mode: &str, args: &[&str], expected: &Outcome) {
+    let mut commands = vec![Command::new(env!("CARGO_BIN_EXE_cheat-star"))];
+    if let Some(binary) = std::env::var_os("CHEAT_STAR_TEST_APPIMAGE") {
+        let mut cmd = Command::new(binary);
+        cmd.arg("--appimage-extract-and-run");
+        commands.push(cmd);
+    }
+    for mut cmd in commands {
+        let result = cmd.args([mode, path]).args(args).output().unwrap();
+        let err = String::from_utf8(result.stderr).unwrap();
+        match expected {
+            Ok(report) => {
+                assert!(
+                    result.status.success() && err.is_empty(),
+                    "{path} {args:?} {err}"
+                );
+                assert_eq!(
+                    &serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+                    report
+                );
+            }
+            Err(reason) => {
+                assert_eq!(result.status.code(), Some(1), "{path} {args:?} {err}");
+                assert!(result.stdout.is_empty());
+                assert_eq!(err, format!("{path}: {reason}\n"));
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_field_transport_has_no_results_on_failed_cleanup() {
+    let path = "tests/fixtures/cooperative.xml";
+    let t = Table::open(path.as_ref()).unwrap();
+    for _ in 0..2 {
+        for field in ["score", "reserve"] {
+            for (id, ms, ok) in [("8", "2", true), ("9", "2", false), ("8", "0", false)] {
+                let result = t
+                    .cooperative_tick(
+                        id.parse().unwrap(),
+                        field.parse().unwrap(),
+                        40,
+                        ms.parse().unwrap(),
+                    )
+                    .map(|r| serde_json::to_value(r).unwrap())
+                    .map_err(|e| format!("{e:#}"));
+                assert_eq!(result.is_ok(), ok);
+                if let Ok(ref tick) = result {
+                    assert_eq!(tick["after"], 42);
+                    assert_eq!(tick["run"]["timers"]["callbacks"], 2);
+                }
+                compare_frontends(path, "--cooperative", &[id, field, "40", ms], &result);
+            }
+        }
+    }
+}
+
+#[test]
+fn record_and_data_families_repeat_with_and_without_permission() {
+    use cheat_star::scan::MemoryImage;
+    let input = "tests/fixtures/bytes.json";
+    let m = MemoryImage::open(input.as_ref()).unwrap();
+    for (path, id, count) in [
+        ("tests/fixtures/records.xml", "14", 4),
+        ("tests/fixtures/layout.xml", "50", 4),
+        ("tests/fixtures/layout.xml", "51", 3),
+    ] {
+        let t = Table::open(path.as_ref()).unwrap();
+        let xml = t.to_xml().unwrap();
+        let mut first = None;
+        for _ in 0..2 {
+            let selector = id.parse().unwrap();
+            let (run, after) = t.simulate_image(selector, &m, 0).unwrap();
+            assert_eq!(run.writes.unwrap().operations, count);
+            assert!(run.symbols.is_empty());
+            for at in (0x1000..0x1008).chain(0x2000..0x2004) {
+                assert_eq!(
+                    after.memory_page(at).unwrap().byte(at),
+                    m.memory_page(at).unwrap().byte(at)
+                );
+            }
+            if id == "14" {
+                assert_eq!(run.output, ["enabled\t42\t42\t84", "disabled\t40\t163"]);
+            }
+            let report = serde_json::to_value(&run).unwrap();
+            assert_eq!(first.get_or_insert_with(|| report.clone()), &report);
+            compare_frontends(
+                path,
+                "--run-lua",
+                &[id, "--memory", input, "--simulate-writes"],
+                &Ok(report),
+            );
+            let err = t
+                .run_lua_selected(Session {
+                    id: Some(selector),
+                    image: Some(&m),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            compare_frontends(
+                path,
+                "--run-lua",
+                &[id, "--memory", input],
+                &Err(format!("{err:#}")),
+            );
+            assert_eq!(t.to_xml().unwrap(), xml);
+        }
+    }
+}
+
+#[test]
+fn local_and_group_permissions_match_after_reopening_and_veto() {
+    for _ in 0..2 {
+        let path = "tests/fixtures/local-data.xml";
+        let t = Table::open(path.as_ref()).unwrap();
+        let id = "41@0".parse().unwrap();
+        for local in [false, true] {
+            let mut args = vec!["41@0"];
+            let mut allowed = vec![];
+            if local {
+                args.extend(["--local-data", "41@0"]);
+                allowed.push(id);
+            }
+            let result = t
+                .run_lua_with_local_data(
+                    Session {
+                        id: Some(id),
+                        ..Default::default()
+                    },
+                    &allowed,
+                )
+                .map(|r| {
+                    assert_eq!(r.output, ["1\t2"]);
+                    serde_json::to_value(r).unwrap()
+                })
+                .map_err(|e| format!("{e:#}"));
+            assert_eq!(result.is_ok(), local);
+            compare_frontends(path, "--run-lua", &args, &result);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for ready in [false, true] {
+            let mut t = Table::open("tests/fixtures/group.xml".as_ref()).unwrap();
+            if ready {
+                t.entries[2].description.value = "Ready".into();
+            }
+            let path = dir.path().join(if ready { "fixed.CT" } else { "veto.CT" });
+            t.save_copy(&path).unwrap();
+            let t = Table::open(&path).unwrap();
+            let result = t
+                .run_lua_selected(Session {
+                    id: Some("10".parse().unwrap()),
+                    allowed: &["11@1".parse().unwrap(), "11@2".parse().unwrap()],
+                    ..Default::default()
+                })
+                .map(|r| serde_json::to_value(r).unwrap())
+                .map_err(|e| format!("{e:#}"));
+            assert_eq!(result.is_ok(), ready);
+            compare_frontends(
+                path.to_str().unwrap(),
+                "--run-lua",
+                &["10", "--allow-record", "11@1", "--allow-record", "11@2"],
+                &result,
+            );
+        }
+    }
+}
+
+#[test]
+fn image_layout_rejects_bad_rows_before_the_initializer() {
+    let m = cheat_star::scan::MemoryImage::parse(include_bytes!("fixtures/bytes.json")).unwrap();
+    for (row, code) in [
+        ("label(Item)\n1000: dd 1", "unplaced_label"),
+        ("label(Item)\nlabel(ITEM)", "duplicate_label"),
+        ("label(Item)\nItem: dd 1", "label_without_origin"),
+        ("1000: dw 10000", "integer_range"),
+        ("1004: dq 1", "missing_data_span"),
+        ("1004: dd 1\n[DISABLE]\ndd 0", "missing_data_origin"),
+        ("1000: dd 1,,2", "invalid_data_row"),
+        ("1000: dd 1\n[DISABLE]\n1000: nop", "unsupported"),
+    ] {
+        let t=Table::parse(format!("<CheatTable><LuaScript>error('initializer ran')</LuaScript><CheatEntries><CheatEntry><ID>3</ID><AssemblerScript>[ENABLE]\n{row}</AssemblerScript></CheatEntry></CheatEntries></CheatTable>")).unwrap();
+        let err = t.simulate_image(3.into(), &m, 0).err().unwrap().to_string();
+        assert!(
+            err.contains(code)
+                && err.contains("#3@0")
+                && err.contains("line")
+                && err.contains(if row.contains("DISABLE") {
+                    "Disable"
+                } else {
+                    "Enable"
+                }),
+            "{err}"
+        );
+        assert_eq!(m.memory_page(0x1004).unwrap().byte(0x1004), Some(40));
+    }
+}
+
+#[test]
+fn syntax_memory_time_and_event_limits_match_across_frontends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("limits.CT");
+    let file = path.to_str().unwrap();
+    for (script, ok) in [
+        (
+            "local s=string.rep('x',100); assert(#s==100); print('ready')",
+            true,
+        ),
+        ("return string.rep('x',70000000)", false),
+        ("while true do end", false),
+        ("for i=1,257 do createTimer() end", false),
+        (
+            "createTimer(1,function() error('timed failure') end)",
+            false,
+        ),
+        ("createTimer(1,function() print('tick') end)", true),
+    ] {
+        let xml = format!("<CheatTable><LuaScript><![CDATA[{script}]]></LuaScript></CheatTable>");
+        std::fs::write(&path, &xml).unwrap();
+        let t = Table::open(&path).unwrap();
+        for _ in 0..2 {
+            let result = t
+                .run_lua_for(None, None, &[], 1)
+                .map(|r| serde_json::to_value(r).unwrap())
+                .map_err(|e| format!("{e:#}"));
+            assert_eq!(result.is_ok(), ok, "{script}");
+            compare_frontends(file, "--run-lua", &["--advance-ms", "1"], &result);
+            assert_eq!(t.to_xml().unwrap(), xml);
+        }
+    }
+}
+
+#[test]
+fn hotkey_changes_are_explicit_and_reset_between_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.CT");
+    let file = path.to_str().unwrap();
+    std::fs::write(&path,r#"<CheatTable><CheatEntries><CheatEntry><ID>41</ID><VariableType>4 Bytes</VariableType><Address>1004</Address>
+<Hotkeys><Hotkey><ID>1</ID><Keys><Key>65</Key></Keys><Action>Increase Value</Action><Value>2</Value></Hotkey></Hotkeys></CheatEntry></CheatEntries>
+<LuaScript><![CDATA[assert(readInteger(0x1004)==40)
+AddressList[0].Hotkey[0].OnPostHotkey=function() print(readInteger(0x1004)) end]]></LuaScript></CheatTable>"#).unwrap();
+    let key = dir.path().join("events.json");
+    std::fs::write(
+        &key,
+        r#"{"keys":[{"at_ms":1,"key":65,"down":true},{"at_ms":2,"key":65,"down":false}]}"#,
+    )
+    .unwrap();
+    let responses = cheat_star::lua::Responses::open(&key).unwrap();
+    let t = Table::open(&path).unwrap();
+    let input = "tests/fixtures/bytes.json";
+    let image = cheat_star::scan::MemoryImage::open(input.as_ref()).unwrap();
+    for _ in 0..2 {
+        for simulate in [true, false] {
+            let mut args = vec![
+                "--allow-hotkey",
+                "41",
+                "--memory",
+                input,
+                "--advance-ms",
+                "2",
+                "--responses",
+                key.to_str().unwrap(),
+            ];
+            if simulate {
+                args.push("--simulate-writes");
+            }
+            let result = t
+                .run_lua_with_options(Session {
+                    hotkeys: &[41],
+                    simulate,
+                    image: Some(&image),
+                    advance_ms: 2,
+                    responses: Some(&responses),
+                    ..Default::default()
+                })
+                .map(|r| {
+                    assert_eq!(r.output, ["42"]);
+                    assert_eq!(r.keyboard.as_ref().unwrap().record_actions, 1);
+                    serde_json::to_value(r).unwrap()
+                })
+                .map_err(|e| format!("{e:#}"));
+            assert_eq!(result.is_ok(), simulate, "{result:?}");
+            compare_frontends(file, "--run-lua", &args, &result);
+        }
+    }
+}
+
+#[test]
+fn matrix_distinguishes_preparation_resolution_and_actual_execution() {
+    let input = "tests/fixtures/bytes.json";
+    let image = cheat_star::scan::MemoryImage::open(input.as_ref()).unwrap();
+    for path in [
+        "tests/fixtures/records.xml",
+        "tests/fixtures/layout.xml",
+        "tests/fixtures/local-data.xml",
+    ] {
+        let t = Table::open(path.as_ref()).unwrap();
+        let matrix = t.compatibility_matrix(Some(&image)).unwrap();
+        assert_eq!(matrix["executed"], false);
+        for row in matrix["entries"].as_array().unwrap() {
+            assert_eq!(row["copy_reopen"], "passed_in_memory");
+            assert_ne!(row["activation"], "passed");
+        }
+        let rows = &matrix["entries"];
+        if path.ends_with("records.xml") {
+            assert_eq!(rows[1]["resolution"], "passed");
+            assert_eq!(rows[5]["compilation"], "passed");
+            assert!(rows[5]["calls"]["image_calls"].as_u64().unwrap() > 0);
+        } else if path.ends_with("layout.xml") {
+            assert_eq!(rows[0]["image_read"]["status"], "blocked");
+            assert_eq!(rows[1]["image_simulation"]["status"], "prepared");
+        } else {
+            assert_eq!(rows[0]["local_data"]["status"], "prepared");
+        }
+        compare_frontends(path, "--capabilities", &["--memory", input], &Ok(matrix));
+    }
+}
+
+#[test]
+fn nested_group_veto_restores_only_transitions_owned_by_this_tree() {
+    let table = Table::parse(
+        r#"<CheatTable><CheatEntries>
+<CheatEntry><ID>1</ID><GroupHeader>1</GroupHeader><Options moBindActivation="1"/>
+<CheatEntries>
+<CheatEntry><ID>2</ID><GroupHeader>1</GroupHeader><Options moActivateChildrenAsWell="1"/>
+<CheatEntries>
+<CheatEntry><ID>3</ID><AssemblerScript>[ENABLE]
+{$lua}
+local timer=createTimer(nil,false)
+timer.OnTimer=function() error('late') end
+timer.Enabled=true
+{$asm}
+[DISABLE]
+{$lua}
+released=true
+</AssemblerScript></CheatEntry>
+</CheatEntries></CheatEntry>
+<CheatEntry><ID>4</ID><AssemblerScript>{$lua}
+error('veto must prevent execution')
+</AssemblerScript></CheatEntry>
+</CheatEntries></CheatEntry></CheatEntries>
+<LuaScript><![CDATA[
+AddressList[3].OnActivate=function() return false end
+function onMemRecPostExecute(row,on,ok)
+  if row.ID==1 and not ok then
+    assert(released and not AddressList[1].Active and not AddressList[2].Active)
+    error('verified nested cleanup')
+  end
+end
+]]></LuaScript></CheatTable>"#
+            .into(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let error = table
+            .run_lua_with_dependencies(Some(1), None, &[2, 3, 4])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("verified nested cleanup"), "{error}");
+    }
+}

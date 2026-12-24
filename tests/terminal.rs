@@ -116,3 +116,70 @@ fn capabilities_explain_requirements_without_running_scripts() {
         assert_eq!(row["capability"]["status"], "image");
     }
 }
+
+#[test]
+fn reconnect_replaces_only_the_session_and_verifies_image_chains() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("before.json");
+    let other = dir.path().join("after.json");
+    for (file, pointer) in [(&path, "00 20 00 00"), (&other, "00 30 00 00")] {
+        std::fs::write(
+            file,
+            json!({"pointer_size":4,"segments":[
+                {"address":"1000","bytes":pointer},{"address":"1004","bytes":"00 20 00 00"},
+                {"address":"2000","bytes":"28 00 00 00"},{"address":"3000","bytes":"2A 00 00 00"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    cmd.args(["--session", "--image"]).arg(&path);
+    let r = replay(
+        cmd,
+        vec![
+            json!({"op":"first","kind":"I32","value":"40"}),
+            json!({"op":"add","row":0,"name":"Value"}),
+            json!({"op":"connect","pid":0}),
+            json!({"op":"status"}),
+            json!({"op":"chains","roots":[4096,4100],"target":8192,"other":other,"moved":12288,"depth":2}),
+            json!({"op":"disconnect"}),
+            json!({"op":"connect","image":other}),
+            json!({"op":"next","filter":"changed"}),
+            json!({"op":"first","kind":"I32","value":"42"}),
+            json!({"op":"save","path":dir.path().join("copy.CT")}),
+        ],
+    );
+    assert_eq!(r[2]["code"], "closed");
+    assert_eq!(r[3]["snapshot"], true);
+    assert_eq!(
+        r[4]["chains"],
+        json!([{"root":4096,"depth":1,"expression":"[1000]"}])
+    );
+    assert_eq!(r[6]["changed"], true);
+    assert_eq!(r[6]["snapshot"], false);
+    assert!(r[7]["error"].is_string());
+    assert_eq!(r[8]["rows"][0]["address"], 12288);
+    assert_eq!(r[9]["saved"], true);
+}
+
+#[test]
+fn address_group_and_unresolved_reader_have_distinct_statuses() {
+    let source = r#"<CheatTable><CheatEntries>
+    <CheatEntry><ID>1</ID><GroupHeader>1</GroupHeader><Address>1000</Address>
+    <CheatEntries><CheatEntry><ID>2</ID><VariableType>4 Bytes</VariableType><Address>+4</Address></CheatEntry></CheatEntries></CheatEntry>
+    <CheatEntry><ID>3</ID><VariableType>4 Bytes</VariableType><Address>Absent</Address></CheatEntry>
+    <CheatEntry><ID>4</ID><AssemblerScript>{$lua}
+    error('This must never run')</AssemblerScript></CheatEntry>
+    </CheatEntries></CheatTable>"#;
+    let table = cheat_star::Table::parse(source.into()).unwrap();
+    let m = cheat_star::scan::MemoryImage::parse(include_bytes!("fixtures/bytes.json")).unwrap();
+    let result = table.compatibility_matrix(Some(&m)).unwrap();
+    let rows = &result["entries"];
+    assert_eq!(rows[0]["family"], "group");
+    assert_eq!(rows[0]["resolution"], "passed");
+    assert_eq!(rows[1]["resolution"], "passed");
+    assert_eq!(rows[2]["resolution"], "blocked");
+    assert_eq!(rows[3]["family"], "lua");
+    assert_eq!(rows[3]["activation"], "not_tested");
+}

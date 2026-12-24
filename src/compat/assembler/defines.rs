@@ -38,6 +38,8 @@ pub(super) struct Scope {
     pub names: BTreeMap<String, String>,
     pub definitions: Vec<Definition>,
     phase: Option<Phase>,
+    cursor: Option<u64>,
+    pending: BTreeMap<(Phase, String), usize>,
 }
 
 pub(super) fn is_define(text: &str) -> bool {
@@ -48,6 +50,9 @@ pub(super) fn is_define(text: &str) -> bool {
 
 impl Scope {
     pub fn enter(&mut self, phase: Phase) {
+        if self.phase != Some(phase) {
+            self.cursor = None;
+        }
         if self
             .phase
             .replace(phase)
@@ -205,46 +210,108 @@ impl ImagePlan<'_> {
             scope.enter(phase);
             return scope.declare(table, phase, line, &format!("define({name},#{at})"));
         }
-        // Only a literal byte row with its own address is executable.
-        // No cursor, code, implicit allocation or process writer is involved.
-        if let Some((origin, row)) = text.split_once(':')
-            && let (op, data) = operation(row.trim())
-            && op.eq_ignore_ascii_case("db")
-        {
-            if !self.simulate {
-                return Err("requires_simulated_writes");
-            }
-            if phase == Phase::Shared || steps.len() >= 256 || text.len() > 16384 {
-                return Err("invalid_data_row");
-            }
-            scope.enter(phase);
-            let address = match table.aa_expression(origin.trim(), &scope.names) {
-                Ok(StaticExpr::Number(n)) if n > 0 => n as u64,
-                _ => return Err("unresolved_data_address"),
-            };
-            let bytes = data
-                .split_ascii_whitespace()
-                .map(|b| {
-                    if b.len() != 2 || !b.bytes().all(|c| c.is_ascii_hexdigit()) {
-                        return Err("invalid_byte");
-                    }
-                    u8::from_str_radix(b, 16).map_err(|_| "invalid_byte")
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if !(1..=4096).contains(&bytes.len())
-                || self.memory.bytes(address, bytes.len()).is_none()
+        scope.enter(phase);
+        if op.eq_ignore_ascii_case("label") {
+            let name = rest
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .ok_or("bad_label")?
+                .trim()
+                .to_ascii_lowercase();
+            if !identifier(&name)
+                || name.len() > 256
+                || name.bytes().all(|c| c.is_ascii_hexdigit())
+                || phase == Phase::Shared
+                || scope.pending.len() >= 256
             {
-                return Err("missing_data_span");
+                return Err("bad_label");
             }
-            steps.push(ImageStep {
-                phase,
-                line,
-                expression: format!("{address:X}"),
-                action: ImageAction::Store(bytes),
-            });
+            if scope.names.contains_key(&name)
+                || table.symbols.contains_key(&name)
+                || scope.pending.insert((phase, name), line).is_some()
+            {
+                return Err("duplicate_label");
+            }
             return Ok(());
         }
-        scope.check_line(table, steps, phase, line, text)
+        let (origin, row) = match super::plan::split_origin(text) {
+            Some((name, row)) => (Some(name.trim()), row.trim()),
+            None => (None, text),
+        };
+        let (command, data) = operation(row);
+        let width = match command.to_ascii_lowercase().as_str() {
+            "db" => 1,
+            "dw" => 2,
+            "dd" => 4,
+            "dq" => 8,
+            _ if origin.is_some() && row.is_empty() => 0,
+            _ if origin.is_some() => return Err("unsupported"),
+            _ => return scope.check_line(table, steps, phase, line, text),
+        };
+        if !self.simulate {
+            return Err("requires_simulated_writes");
+        }
+        if phase == Phase::Shared || steps.len() >= 256 || text.len() > 16384 {
+            return Err("invalid_data_row");
+        }
+        if let Some(origin) = origin {
+            let key = origin.to_ascii_lowercase();
+            if scope.pending.remove(&(phase, key)).is_some() {
+                let at = scope.cursor.ok_or("label_without_origin")?;
+                scope.declare(table, phase, line, &format!("define({origin},#{at})"))?;
+            } else {
+                let address = match table.aa_expression(origin, &scope.names) {
+                    Ok(StaticExpr::Number(n)) if n > 0 => n as u64,
+                    Ok(StaticExpr::Relative(name, offset)) => self
+                        .memory
+                        .module_list
+                        .iter()
+                        .find(|m| m.name.eq_ignore_ascii_case(name.trim_matches('"')))
+                        .and_then(|m| m.base.checked_add_signed(offset))
+                        .ok_or("unresolved_data_address")?,
+                    _ => return Err("unresolved_data_address"),
+                };
+                if self.memory.bytes(address, 1).is_none() {
+                    return Err("missing_data_span");
+                }
+                scope.cursor = Some(address);
+            }
+        }
+        if width == 0 {
+            return Ok(());
+        }
+        let address = scope.cursor.ok_or("missing_data_origin")?;
+        let mut bytes = Vec::new();
+        for part in data.split(',') {
+            if part.trim().is_empty() {
+                return Err("invalid_data_row");
+            }
+            for token in part.split_ascii_whitespace() {
+                if !super::plan::integer(token) {
+                    return Err(if width == 1 {
+                        "invalid_byte"
+                    } else {
+                        "invalid_integer"
+                    });
+                }
+                let n = super::plan::literal(token, width).ok_or("integer_range")?;
+                bytes.extend_from_slice(&n.to_le_bytes()[..width]);
+                if bytes.len() > 4096 {
+                    return Err("invalid_data_row");
+                }
+            }
+        }
+        if self.memory.bytes(address, bytes.len()).is_none() {
+            return Err("missing_data_span");
+        }
+        scope.cursor = address.checked_add(bytes.len() as u64);
+        steps.push(ImageStep {
+            phase,
+            line,
+            expression: format!("{address:X}"),
+            action: ImageAction::Store(bytes),
+        });
+        Ok(())
     }
 }
 
@@ -346,7 +413,7 @@ impl Table {
     }
 
     /// Preflight the entire record before starting even the table initializer.
-    /// Only scoped aliases and read-only pattern checks can accompany Lua.
+    /// Image writes require a private, explicitly enabled simulation.
     pub(crate) fn lua_conditions(&self, source: &str) -> Result<Conditions, ConditionError> {
         self.image_conditions(source, None)
     }
@@ -361,6 +428,9 @@ impl Table {
         let mut problem = None;
         let mut budget = 0;
         let (script, _) = Script::walk(source, &mut budget, 0, &mut Default::default(), |event| {
+            if matches!(event, Event::Lua(_) | Event::Section(_, _)) {
+                scope.cursor = None;
+            }
             if let Event::Assembly(phase, line, text) = event
                 && problem.is_none()
                 && let Err(code) = match image.as_deref_mut() {
@@ -373,6 +443,14 @@ impl Table {
         });
         if let Some(error) = problem {
             return Err(error);
+        }
+        if let Some(((phase, _), line)) = scope.pending.iter().min_by_key(|(_, line)| *line) {
+            return Err(ConditionError::Rejected(rejected(
+                *phase,
+                *line,
+                "label",
+                "unplaced_label",
+            )));
         }
         if script.partial || (scope.definitions.is_empty() && steps.is_empty()) {
             return Err(ConditionError::Incomplete);

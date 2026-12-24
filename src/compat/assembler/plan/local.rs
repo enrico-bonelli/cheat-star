@@ -292,7 +292,7 @@ impl LocalLayout {
 
 // AA integers default to hex. Accept the full unsigned range or a signed
 // negative value fitting the field. Never truncate an oversized magnitude.
-fn literal(token: &str, width: usize) -> Option<u64> {
+pub(crate) fn literal(token: &str, width: usize) -> Option<u64> {
     let magnitude = token.strip_prefix(['+', '-']).unwrap_or(token);
     let value = if let Some(decimal) = magnitude.strip_prefix('#') {
         decimal.parse::<i128>().ok()?

@@ -18,7 +18,9 @@ use std::{
 
 mod bindings;
 mod capability;
+mod cooperative;
 pub use capability::Capability;
+pub use cooperative::{Field, Tick};
 mod clock;
 mod lookup;
 mod packed;
@@ -115,6 +117,13 @@ fn records(lua: &Lua, table: &Table) -> mlua::Result<mlua::Table> {
         row.set(
             "Collapsed",
             e.options().hide_children || e.options().always_hide_children,
+        )?;
+        let options = e.options();
+        row.set("RecursiveSetValue", options.recursive_set_value)?;
+        row.set("AlwaysHideChildren", options.always_hide_children)?;
+        row.set(
+            "ManualFold",
+            options.allow_manual_collapse_and_expand || options.manual_expand_collapse,
         )?;
         row.set("Description", e.description.value.as_str())?;
         row.set("Address", e.address.value.as_str())?;
@@ -794,20 +803,69 @@ impl Table {
                             },
                         )?,
                     )?;
+                    // Validate every target against the same snapshot before any mutation.
                     host.set(
                         "writeRecord",
                         scope.create_function(
-                            |_, (slot, row, input, numerical): (usize, mlua::Table, String, bool)| {
-                                let packed = Packed::from_row(&row)?.ok_or_else(|| {
-                                    Error::runtime(
-                                        "Only byte arrays and bit fields support record writes",
-                                    )
-                                })?;
-                                let at = resolve(OfflineTarget::Record(slot))?;
-                                let data = packed
-                                    .encode(&memory.borrow(), at, &input, numerical)
-                                    .map_err(Error::external)?;
-                                patch(at, &data)
+                            |_, (rows, input, numerical): (mlua::Table, String, bool)| {
+                                let mut batch = Vec::new();
+                                let mut total = 0;
+                                let mut ranges = std::collections::BTreeMap::new();
+                                for pair in rows.sequence_values::<mlua::Table>() {
+                                    let pair = pair?;
+                                    let slot = pair.raw_get::<usize>(1)?;
+                                    let row = pair.raw_get::<mlua::Table>(2)?;
+                                    let at = resolve(OfflineTarget::Record(slot))?;
+                                    let data = if let Some(packed) = Packed::from_row(&row)? {
+                                        packed
+                                            .encode(&memory.borrow(), at, &input, numerical)
+                                            .map_err(Error::external)?
+                                    } else {
+                                        let layout = read_layout(&row)?;
+                                        if layout.kind.text() {
+                                            return Err(Error::runtime(
+                                                "Unsupported record write type",
+                                            ));
+                                        }
+                                        let number =
+                                            if !numerical && layout.display == DisplayMode::Hex {
+                                                let hex = input.trim().trim_start_matches("0x");
+                                                u64::from_str_radix(hex, 16)
+                                                    .map_err(Error::external)?
+                                                    .to_string()
+                                            } else {
+                                                input.clone()
+                                            };
+                                        layout.kind.encode(&number).map_err(Error::external)?
+                                    };
+                                    let end = at
+                                        .checked_add(data.len() as u64)
+                                        .ok_or_else(|| Error::runtime("Address overflow"))?;
+                                    if ranges
+                                        .range(..end)
+                                        .next_back()
+                                        .is_some_and(|(_, last)| *last > at)
+                                        || memory.borrow().bytes(at, data.len()).is_none()
+                                    {
+                                        return Err(Error::runtime(
+                                            "Missing or overlapping record data",
+                                        ));
+                                    }
+                                    ranges.insert(at, end);
+                                    total += data.len();
+                                    batch.push((at, data));
+                                    if batch.len() + writes.get().operations > 4096
+                                        || total + writes.get().bytes > 1024 * 1024
+                                    {
+                                        return Err(Error::runtime(
+                                            "Simulated write limit exceeded",
+                                        ));
+                                    }
+                                }
+                                for (at, data) in batch {
+                                    patch(at, &data)?;
+                                }
+                                Ok(())
                             },
                         )?,
                     )?;

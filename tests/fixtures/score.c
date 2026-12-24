@@ -1,0 +1,36 @@
+// Freestanding Windows x64 test child. Exposes one field to its parent over pipes.
+typedef unsigned long DWORD;
+typedef unsigned long long U64;
+typedef void *HANDLE;
+__declspec(dllimport) HANDLE GetStdHandle(DWORD);
+__declspec(dllimport) int WriteFile(HANDLE, const void *, DWORD, DWORD *, void *);
+__declspec(dllimport) int ReadFile(HANDLE, void *, DWORD, DWORD *, void *);
+__declspec(dllimport) void ExitProcess(DWORD);
+
+static volatile DWORD score = 40;
+static volatile DWORD *volatile root = &score;
+
+static void send(U64 word) {
+    char text[17];
+    DWORD length;
+    for (int i = 15; i >= 0; --i) {
+        text[i] = "0123456789ABCDEF"[word & 15];
+        word >>= 4;
+    }
+    text[16] = '\n';
+    if (!WriteFile(GetStdHandle(-11), text, sizeof text, &length, 0) || length != sizeof text)
+        ExitProcess(1);
+}
+void start(void) {
+    char command;
+    DWORD length;
+    send((U64)&score);
+    send((U64)&root);
+    while (ReadFile(GetStdHandle(-10), &command, 1, &length, 0) && length == 1) {
+        if (command == '+') score = 42;
+        else if (command == '-') score = 40;
+        else break;
+        send(score);
+    }
+    ExitProcess(0);
+}

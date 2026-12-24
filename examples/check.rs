@@ -1,4 +1,4 @@
-//! Exercise import, byte-for-byte export and a reversible edit in memory.
+//! Exercise import, byte-for-byte export and a reversible edit using temporary copies.
 use anyhow::{Context, Result, ensure};
 use cheat_star::compat::Status;
 use cheat_star::{Address, Arrange, Record, Table, scan::Kind};
@@ -18,6 +18,7 @@ struct Counts {
     partial: usize,
     copied: usize,
     configured: usize,
+    disk_edits: usize,
     plans: usize,
     with_offsets: usize,
     fixed: usize,
@@ -85,10 +86,21 @@ fn check(path: &std::path::Path, counts: &mut Counts) -> Result<usize> {
         table.to_xml()?.as_bytes() == bytes,
         "Export changed the original"
     );
+    let folder = tempfile::tempdir()?;
+    let original = folder.path().join("original.CT");
+    table.save_copy(&original)?;
+    ensure!(fs::read(&original)? == bytes);
+    ensure!(Table::open(&original)?.to_xml()?.as_bytes() == bytes);
     if let Some(i) = table.entries.iter().position(|e| e.description.editable()) {
         let old = table.entries[i].description.value.clone();
         table.entries[i].description.value.push_str(" & <test>");
-        let mut edited = Table::parse(table.to_xml()?)?;
+        ensure!(table.save_copy(&original).is_err());
+        ensure!(fs::read(&original)? == bytes);
+        let copy = folder.path().join("edited.CT");
+        table.save_copy(&copy)?;
+        let mut edited = Table::open(&copy)?;
+        ensure!(edited.to_xml()? == table.to_xml()?);
+        counts.disk_edits += 1;
         ensure!(edited.entries[i].description.value == table.entries[i].description.value);
         ensure!(edited.lua == table.lua && edited.entries.len() == table.entries.len());
         for (a, b) in table.entries.iter().zip(&edited.entries) {
@@ -251,6 +263,10 @@ fn main() -> Result<()> {
         counts.graph_targets,
         counts.graph_ambiguous,
         counts.missing_ids
+    );
+    println!(
+        "{} temporary edits reopened with overwrite refusal verified.",
+        counts.disk_edits
     );
     println!("{files} tables, {total} entries. Grouping and undo verified.");
     println!(

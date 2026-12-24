@@ -4,6 +4,7 @@ pub use allocations::{AllocationClass, AllocationReview, LocalAllocation};
 mod checks;
 mod lifecycle;
 mod local;
+pub(super) use local::literal;
 pub use local::{LocalLayout, LocalMemory, LocalModel};
 mod symbols;
 pub use super::defines::Definition;
@@ -150,7 +151,7 @@ fn size(text: &str) -> Option<usize> {
 }
 
 // Recognize literals only to determine their width, never to generate bytes.
-fn integer(token: &str) -> bool {
+pub(super) fn integer(token: &str) -> bool {
     let token = token.strip_prefix(['+', '-']).unwrap_or(token);
     if let Some(decimal) = token.strip_prefix('#') {
         return !decimal.is_empty() && decimal.bytes().all(|c| c.is_ascii_digit());
@@ -163,7 +164,7 @@ fn integer(token: &str) -> bool {
     !hex.is_empty() && hex.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-fn split_origin(text: &str) -> Option<(&str, &str)> {
+pub(super) fn split_origin(text: &str) -> Option<(&str, &str)> {
     let (prefix, tail) = text.split_once(':')?;
     (!prefix.contains(['\'', ','])
         && prefix.matches('"').count().is_multiple_of(2)

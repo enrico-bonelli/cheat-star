@@ -159,7 +159,7 @@ for _,op in ipairs({
   function() b.Value='102' end,
   function() b.NumericalValue=32 end,
   function() b.NumericalValue=-1 end,
-  function() p.Value='4' end,
+  function() p.Value='4294967296' end,
   function() writeBytes(0x1003,1,2) end,
   function() writeBytes(0x1000,{1,2,256}) end,
   function() writeBytes(0x1000,{[1]=0,[3]=1}) end,
@@ -269,4 +269,16 @@ assert(a.Value==s)
         .writes
         .unwrap();
     assert_eq!((writes.operations, writes.bytes), (256, 1024 * 1024));
+}
+
+#[test]
+fn numeric_assignment_through_pointer_is_private_and_checked() {
+    let t = fixture(
+        "local p=AddressList[2]; p.Value='4'; assert(readInteger(0x1000)==4 and p.Value=='4'); assert(not pcall(p.setValue,'4294967296') and p.Value=='4')",
+    );
+    let m = image();
+    assert!(t.run_lua_with_image(None, Some(&m)).is_err());
+    let run = t.run_lua_simulated(None, &m, &[], 0).unwrap();
+    assert_eq!(run.writes.unwrap().bytes, 4);
+    assert_eq!(m.memory_page(0x1000).unwrap().byte(0x1000), Some(0xA5));
 }

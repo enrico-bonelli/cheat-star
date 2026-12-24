@@ -3,20 +3,52 @@ use crate::{Editor, MUTED, i18n::tr};
 use cheat_star::lua::Capability;
 use eframe::egui::Ui;
 
+pub(super) struct Inspection {
+    key: usize,
+    status: Capability,
+    calls: anyhow::Result<Option<cheat_star::lua::LocalApiReport>>,
+}
+
 impl Editor {
     pub(super) fn inspect_support(&mut self, ui: &mut Ui, index: usize) {
         let e = &self.table.entries[index];
         if e.script.is_none() && e.kind != "Group" {
+            match self.table.watch(index) {
+                Ok(_) if self.watches.value(index).is_some() => ui.weak(localized_format!(
+                    "Current reading · read only",
+                    "Lettura corrente · sola lettura"
+                )),
+                Ok(_) if self.watches.contains(index) => ui.weak(localized_format!(
+                    "Waiting for a valid reading",
+                    "In attesa di una lettura valida"
+                )),
+                Ok(plan) => {
+                    let name = plan.symbol().or_else(|| plan.module()).unwrap_or_default();
+                    ui.weak(
+                        localized_format!(
+                            "Monitoring requires a session · {name}",
+                            "Monitoraggio disponibile in sessione · {name}"
+                        )
+                        .trim_end_matches(" · "),
+                    )
+                }
+                Err(error) => ui.weak(crate::i18n::engine(&error)),
+            };
             return;
         }
         let key = e.key();
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(MUTED, tr("Preview only"));
             if ui.button(tr("Check entry")).clicked() {
-                self.support = Some((key, self.table.capability(index)));
+                self.support = Some(Inspection {
+                    key,
+                    status: self.table.capability(index),
+                    calls: self.table.entry_calls(index),
+                });
             }
         });
-        let Some((_, status)) = self.support.as_ref().filter(|(k, _)| *k == key) else {
+        let Some(Inspection { status, calls, .. }) = self.support.as_ref().filter(|x| x.key == key)
+        else {
             return;
         };
         let message = match status {
@@ -48,5 +80,36 @@ impl Editor {
             }
         };
         ui.label(message);
+        match calls {
+            Ok(Some(report)) => {
+                let (read, write, unknown) = (
+                    report.image_calls,
+                    report.simulation_calls,
+                    report.unresolved_calls,
+                );
+                ui.weak(localized_format!(
+                    "Direct calls · image {read} · simulated writes {write} · unresolved {unknown}",
+                    "Chiamate dirette · immagine {read} · scritture simulate {write} · irrisolte {unknown}"
+                ));
+                for group in report
+                    .globals
+                    .iter()
+                    .filter(|g| g.availability == cheat_star::lua::Availability::Unresolved)
+                    .take(4)
+                {
+                    if let Some(site) = group.examples.first() {
+                        let (name, line) = (&group.name, site.line);
+                        ui.label(localized_format!(
+                            "{name} · line {line}",
+                            "{name} · riga {line}"
+                        ));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                ui.label(crate::i18n::engine(error));
+            }
+        }
     }
 }

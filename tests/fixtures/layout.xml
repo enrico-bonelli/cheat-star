@@ -1,0 +1,32 @@
+<CheatTable><CheatEntries>
+<CheatEntry><ID>50</ID><AssemblerScript><![CDATA[
+define(BaseSlot,"Demo.bin")
+[ENABLE]
+label(Cell)
+BaseSlot:
+dw 71A3
+dw C400
+Cell: dd #42
+assert(Cell,2A 00 00 00)
+{$lua}
+assert(readInteger('Cell')==42)
+print('enabled',readInteger('Cell'))
+{$asm}
+[DISABLE]
+"Demo.bin"+4:
+dd #40
+assert("Demo.bin"+4,28 00 00 00)
+{$lua}
+print('disabled',readInteger('"Demo.bin"+4'))
+]]></AssemblerScript></CheatEntry>
+<CheatEntry><ID>51</ID><AssemblerScript><![CDATA[
+[ENABLE]
+1000:
+dq 0000002AC40071A3
+assert(1004,2A 00 00 00)
+[DISABLE]
+1000: db A3,71,00,C4
+dd 28
+assert(1004,28 00 00 00)
+]]></AssemblerScript></CheatEntry>
+</CheatEntries></CheatTable>

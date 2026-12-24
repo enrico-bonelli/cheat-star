@@ -28,3 +28,30 @@ pub(super) fn classify(error: anyhow::Error) -> anyhow::Error {
         _ => error,
     }
 }
+
+impl AccessError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Denied => "denied",
+            Self::Closed => "closed",
+            Self::Replaced => "replaced",
+            Self::Missing(_) => "missing",
+            Self::Ambiguous(_) => "ambiguous",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn permission_errors_are_distinct_from_exit() {
+        for (kind, code) in [
+            (std::io::ErrorKind::PermissionDenied, "denied"),
+            (std::io::ErrorKind::NotFound, "closed"),
+        ] {
+            let error = classify(std::io::Error::from(kind).into());
+            assert_eq!(error.downcast_ref::<AccessError>().unwrap().code(), code);
+        }
+    }
+}

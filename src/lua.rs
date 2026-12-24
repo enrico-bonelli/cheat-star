@@ -129,9 +129,9 @@ mod audit;
 pub use audit::{ApiReport, Availability, CallSite, GlobalCalls, LocalApiReport, RecordReference};
 mod runtime;
 pub use runtime::{
-    AaBlocker, Capability, DependencyChange, HotkeyCheck, HotkeyOwner, KeyboardReport, MixedCheck,
-    MixedRecord, Preflight, RecordSelector, Responses, Run, Session, TimerReport, VirtualReport,
-    WriteReport,
+    AaBlocker, Capability, DependencyChange, Field, HotkeyCheck, HotkeyOwner, KeyboardReport,
+    MixedCheck, MixedRecord, Preflight, RecordSelector, Responses, Run, Session, Tick, TimerReport,
+    VirtualReport, WriteReport,
 };
 
 #[cfg(test)]

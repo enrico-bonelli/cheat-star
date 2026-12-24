@@ -722,28 +722,15 @@ fn candidate_chains_need_independent_validation() {
             )
             .unwrap()
         };
-        let candidates = |image: &MemoryImage, target: u64| {
-            let mut roots = vec![];
-            for start in [0x1000, 0x1100, 0x1200] {
-                let mut at = start;
-                let mut seen = std::collections::BTreeSet::new();
-                while seen.insert(at) && seen.len() <= 4 {
-                    let Some(data) = image.bytes(at, width) else {
-                        break;
-                    };
-                    let mut raw = [0u8; 8];
-                    raw[..width].copy_from_slice(data);
-                    at = u64::from_le_bytes(raw);
-                    if at == target {
-                        roots.push(start);
-                        break;
-                    }
-                }
-            }
-            roots
-        };
-        assert_eq!(candidates(&make(false), 0x3000), [0x1000, 0x1100]);
-        assert_eq!(candidates(&make(true), 0x3100), [0x1000]);
+        let roots = [0x1000, 0x1100, 0x1200, 0x1300, 0x1000];
+        let (first, next) = (make(false), make(true));
+        let check = |moved, depth| first.verified_chains(&roots, 0x3000, &next, moved, depth);
+        let validated = check(0x3100, 4).unwrap();
+        assert_eq!(validated.len(), 1);
+        assert_eq!(validated[0].expression, "[[1000]]");
+        assert!(check(0x3100, 1).unwrap().is_empty());
+        assert!(check(0x3000, 4).is_err());
+        assert!(check(0x3100, 17).is_err());
     }
 }
 

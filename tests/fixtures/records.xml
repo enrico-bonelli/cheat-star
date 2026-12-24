@@ -1,0 +1,51 @@
+<CheatTable CheatEngineTableVersion="45">
+<CheatEntries>
+<CheatEntry><ID>10</ID><Description>"Pair"</Description><GroupHeader>1</GroupHeader>
+<Options moHideChildren="1" moAllowManualCollapseAndExpand="1" moRecursiveSetValue="1"/>
+<CheatEntries>
+<CheatEntry><ID>11</ID><Description>"Score"</Description><VariableType>4 Bytes</VariableType><Address>1004</Address></CheatEntry>
+<CheatEntry><ID>12</ID><Description>"Nested"</Description><Options moAlwaysHideChildren="1"/><GroupHeader>1</GroupHeader>
+<CheatEntries>
+<CheatEntry><ID>11</ID><Description>"Small"</Description><VariableType>Byte</VariableType><Address>2000</Address><Future flag="X"/></CheatEntry>
+</CheatEntries></CheatEntry>
+</CheatEntries></CheatEntry>
+<!-- keep the custom type -->
+<CheatEntry><ID>13</ID><Description>"Ratio"</Description><VariableType>Custom</VariableType><CustomType>Ratio</CustomType><Address>1004</Address></CheatEntry>
+<CheatEntry><ID>14</ID><AssemblerScript><![CDATA[
+[ENABLE]
+{$lua}
+local g,score,nested,small,ratio=AddressList[0],AddressList[1],AddressList[2],AddressList[3],AddressList[4]
+assert(g.Collapsed and nested.Collapsed and not g.Active)
+g.Collapsed=false
+assert(not g.Active and not pcall(function() nested.Collapsed=false end))
+assert(score.Parent==g and small.Parent==nested and g[0]==score and g[1]==nested)
+assert(getCustomType('Ratio')==nil and getAddressSafe('Counter')==nil)
+registerCustomTypeLua('Ratio',1,function(x) return x*2 end,function(x) return x//2 end)
+registerSymbol('Counter',getAddress('"Demo.bin"+4'))
+assert(getAddress('Counter')==0x1004)
+assert(readInteger('Counter')==40 and readSmallInteger('Counter')==40 and readByte('Counter')==40)
+assert(ratio.NumericalValue==80 and not pcall(registerCustomTypeLua,'Ratio',0,print,print))
+local matches=AOBScan('A? 71 ?? C4')
+assert(matches.Count==2 and AOBScan('DE AD BE EF')==nil)
+matches.destroy()
+assert(not pcall(function() return matches.Count end))
+assert(not pcall(g.setValue,'256'))
+assert(score.Value=='40' and small.Value=='163')
+small.Address='1004'
+assert(not pcall(g.setValue,'41') and score.Value=='40')
+small.Address='2000'
+g.Value='42'
+assert(score.Value=='42' and small.Value=='42' and ratio.NumericalValue==84)
+print('enabled',score.Value,small.Value,ratio.Value)
+{$asm}
+[DISABLE]
+{$lua}
+AddressList[1].Value='40'
+AddressList[3].Value='163'
+unregisterSymbol('Counter')
+assert(getAddressSafe('Counter')==nil)
+print('disabled',AddressList[1].Value,AddressList[3].Value)
+]]></AssemblerScript></CheatEntry>
+</CheatEntries>
+<LuaScript><LuaScriptEntry Name="first"><![CDATA[seen=1]]></LuaScriptEntry><LuaScriptEntry Name="second"><![CDATA[assert(seen==1)]]></LuaScriptEntry></LuaScript>
+</CheatTable>

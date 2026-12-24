@@ -19,6 +19,18 @@ enum Target {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    Connect {
+        pid: Option<u32>,
+        image: Option<PathBuf>,
+    },
+    Status,
+    Chains {
+        roots: Vec<u64>,
+        target: u64,
+        other: PathBuf,
+        moved: u64,
+        depth: usize,
+    },
     Open {
         path: PathBuf,
     },
@@ -58,6 +70,11 @@ struct State {
     matches: Option<Matches>,
 }
 impl State {
+    fn reset(&mut self, target: Option<Target>) {
+        self.target = target;
+        self.snapshot = None;
+        self.matches = None;
+    }
     fn run(&mut self, cmd: Command) -> Result<Value> {
         use Command::*;
         let progress = Progress::default();
@@ -74,6 +91,40 @@ impl State {
         };
         let document = || self.table.as_ref().context("No open table");
         let snapshot = match cmd {
+            Connect { pid, image } => {
+                let fresh = match (pid, image) {
+                    (Some(pid), None) => Target::Linux(Process::by_pid(pid)?.attach()?),
+                    (None, Some(path)) => Target::Image(MemoryImage::open(&path)?),
+                    _ => anyhow::bail!("Supply exactly one pid or image"),
+                };
+                self.reset(Some(fresh));
+                return self.run(Status);
+            }
+            Status => {
+                let pid = if let Some(Target::Linux(s)) = data {
+                    s.process().check()?;
+                    Some(s.process().pid)
+                } else {
+                    None
+                };
+                return Ok(
+                    json!({"context":context,"pid":pid,"entries":self.table.as_ref().map(|t|t.entries.len()),"changed":self.table.as_ref().is_some_and(Table::changed),"snapshot":self.snapshot.is_some(),"query":self.matches.is_some()}),
+                );
+            }
+            Chains {
+                roots,
+                target: at,
+                other,
+                moved,
+                depth,
+            } => {
+                let Target::Image(image) = target()? else {
+                    anyhow::bail!("Chains require two offline images")
+                };
+                let chains =
+                    image.verified_chains(&roots, at, &MemoryImage::open(&other)?, moved, depth)?;
+                return Ok(json!({"context":context,"chains":chains}));
+            }
             Open { path } => {
                 ensure!(
                     !self.table.as_ref().is_some_and(Table::changed),
@@ -162,9 +213,7 @@ impl State {
                 return Ok(json!({"saved":true}));
             }
             Disconnect => {
-                self.target = None;
-                self.snapshot = None;
-                self.matches = None;
+                self.reset(None);
                 return Ok(json!({"context":"disconnected"}));
             }
             Quit => return Ok(json!({"quit":true})),
@@ -208,7 +257,19 @@ pub fn session(mode: &str, arg: PathBuf) -> Result<()> {
         let cmd = serde_json::from_slice::<Command>(&line);
         let done = matches!(cmd, Ok(Command::Quit));
         let result = cmd.map_err(anyhow::Error::from).and_then(|c| state.run(c));
-        let reply = result.unwrap_or_else(|e| json!({"error":format!("{e:#}")}));
+        let reply = result.unwrap_or_else(|e| {
+            use cheat_star::scan::AccessError;
+            let code = e
+                .downcast_ref::<AccessError>()
+                .map(AccessError::code)
+                .unwrap_or("request");
+            if let Some(Target::Linux(session)) = &state.target
+                && session.process().check().is_err()
+            {
+                state.reset(None);
+            }
+            json!({"error":format!("{e:#}"),"code":code})
+        });
         writeln!(out, "{reply}")?;
         out.flush()?;
         if done {

@@ -106,7 +106,9 @@ impl Process {
 }
 
 mod access;
+mod chains;
 pub use access::AccessError;
+pub use chains::Chain;
 mod query;
 pub use offline::Request;
 pub use query::{Match, Matches};

@@ -347,7 +347,8 @@ impl Editor {
             .enumerate()
             .map(|(i, e)| (e.key(), i))
             .collect();
-        self.collapsed = vec![false; self.table.entries.len()];
+        self.collapsed = self.table.initial_folds();
+        self.support = None;
         for (old, key) in keys.iter().enumerate() {
             self.collapsed[positions[key]] = before.collapsed[old];
         }
@@ -384,6 +385,7 @@ impl Editor {
             return Ok(());
         };
         self.rename = false;
+        self.support = None;
         match change {
             Undo::Structure(snapshot, removed) => {
                 let keys: Vec<_> = self.table.entries.iter().map(Entry::key).collect();

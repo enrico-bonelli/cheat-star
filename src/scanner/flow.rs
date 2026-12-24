@@ -25,6 +25,38 @@ impl Drop for Flow {
 }
 impl Flow {
     fn new(done: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        let (child, output) = Self::spawn_fixture();
+        let mut app = App::default();
+        let lang = if std::env::var("CHEAT_STAR_LANG").unwrap() == "it" {
+            Language::Italian
+        } else {
+            Language::English
+        };
+        app.settings.test_language(lang);
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.CT");
+        cheat_star::Table::empty().save_copy(&input).unwrap();
+        let copy = dir.path().join("copy.CT");
+        if let Some(paths) = std::env::var_os("CHEAT_STAR_TEST_CHOOSER") {
+            std::fs::File::create_new(paths)
+                .unwrap()
+                .write_all(dir.path().as_os_str().as_encoded_bytes())
+                .unwrap();
+        } else {
+            app.file_choices
+                .extend([input, copy.clone(), copy, dir.path().join("recovered.CT")]);
+        }
+        Self {
+            app,
+            child,
+            output,
+            step: 0,
+            start: Instant::now(),
+            dir,
+            done,
+        }
+    }
+    fn spawn_fixture() -> (Child, BufReader<ChildStdout>) {
         let mut child = Command::new(std::env::var_os("CHEAT_STAR_FIXTURE").unwrap())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -37,27 +69,7 @@ impl Flow {
             serde_json::from_str::<serde_json::Value>(&line).unwrap()["pid"],
             child.id()
         );
-        let mut app = App::default();
-        let lang = if std::env::var("CHEAT_STAR_LANG").unwrap() == "it" {
-            Language::Italian
-        } else {
-            Language::English
-        };
-        app.settings.test_language(lang);
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.CT");
-        cheat_star::Table::empty().save_copy(&input).unwrap();
-        let copy = dir.path().join("copy.CT");
-        app.file_choices.extend([input, copy.clone(), copy]);
-        Self {
-            app,
-            child,
-            output,
-            step: 0,
-            start: Instant::now(),
-            dir,
-            done,
-        }
+        (child, output)
     }
     fn send(&mut self, cmd: &str) {
         writeln!(self.child.stdin.as_mut().unwrap(), "{cmd}").unwrap();
@@ -82,13 +94,14 @@ impl Flow {
         let ctrl = Modifiers::COMMAND;
         let none = Modifiers::NONE;
         assert!(
-            self.start.elapsed() < Duration::from_secs(15),
+            self.start.elapsed() < Duration::from_secs(45),
             "Timeout at step {}",
             self.step
         );
         let s = &self.app.scanner;
         let doc = || self.app.doc.as_ref().unwrap();
         let events = match self.step {
+            0 if std::env::var_os("CHEAT_STAR_TEST_CHOOSER").is_some() => key(O, ctrl),
             0 => vec![],
             1 => key(O, ctrl),
             2 => {
@@ -178,9 +191,41 @@ impl Flow {
                 vec![]
             }
             27 if s.session.is_some() => return vec![],
-            _ => {
+            27 => {
                 assert!(s.results.is_none() && s.error.is_some());
+                assert!(s.selected.is_none() && s.history.is_empty());
+                assert_eq!(doc().watches.value(0), None);
                 assert_eq!(doc().table.entries.len(), 1);
+                (self.child, self.output) = Self::spawn_fixture();
+                key(K, ctrl)
+            }
+            28 => vec![Event::Text(self.child.id().to_string())],
+            29 => key(Enter, none),
+            30 => key(L, ctrl),
+            31 => vec![Event::Text("713942875".into())],
+            32 => key(F5, none),
+            33 if s.busy() => return vec![],
+            33 => {
+                assert_eq!(s.session.as_ref().unwrap().process().pid, self.child.id());
+                assert_eq!(s.results.as_ref().unwrap().snapshot.count(), 1);
+                assert!(s.error.is_none() && s.history.is_empty());
+                key(Enter, ctrl)
+            }
+            34 => {
+                assert_eq!(doc().table.entries.len(), 2);
+                assert_eq!(doc().watches.value(0), None);
+                assert_eq!(doc().watches.value(1), Some("713942875"));
+                key(S, ctrl)
+            }
+            _ => {
+                assert!(!doc().table.changed());
+                assert_eq!(
+                    cheat_star::Table::open(&self.dir.path().join("recovered.CT"))
+                        .unwrap()
+                        .entries
+                        .len(),
+                    2
+                );
                 self.done.store(true, std::sync::atomic::Ordering::SeqCst);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return vec![];
