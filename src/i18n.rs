@@ -616,6 +616,13 @@ pub fn tr(s: &str) -> &str {
         "File exceeds 64 MiB" => "Il file supera 64 MiB",
         "Expected a CheatTable root" => "L’elemento radice deve essere CheatTable",
         "Missing configuration directory" => "Cartella di configurazione non disponibile",
+        "Unknown project format" => "Formato dei progetti sconosciuto",
+        "Invalid or duplicate project name" => "Nome del progetto non valido o duplicato",
+        "Invalid process filter" => "Filtro dei processi non valido",
+        "Missing settings directory" => "Cartella delle preferenze non disponibile",
+        "Unknown library format" => "Formato della libreria sconosciuto",
+        "Invalid library paths" => "Percorsi della libreria non validi",
+        "Invalid favorite" => "Preferito non valido",
         "Settings file too large" => "File delle preferenze troppo grande",
         _ => s,
     }
@@ -631,6 +638,14 @@ mod tests {
     fn translation_scope_keeps_data_and_technical_names() {
         with_language(Language::Italian, || {
             assert_eq!(tr("Open table"), "Apri");
+            assert_eq!(
+                diagnostic("/tmp/a — b: Open table — Unknown library format"),
+                "/tmp/a — b: Open table — Formato della libreria sconosciuto"
+            );
+            assert_eq!(
+                diagnostic("/tmp/p — Invalid process filter"),
+                "/tmp/p — Filtro dei processi non valido"
+            );
             assert_eq!(
                 diagnostic("Invalid minimum: Invalid value for 4 bytes · signed"),
                 "Minimo non valido: Valore non valido per 4 byte · con segno"

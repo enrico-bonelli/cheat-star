@@ -230,7 +230,7 @@ cargo test --locked --release --no-default-features --test linux_child child_tim
 
 ## Verifica della 0.7.1
 
-Motore `3111506`, 24 dicembre 2026. La [matrice](COMPATIBILITY.md) riporta i casi, gli esiti e le prove escluse. Le [istruzioni di verifica](RELEASE.md#checking-the-071-changes) includono le dipendenze per i controlli grafici e Windows.
+Motore `3111506`, 24 dicembre 2026. La [matrice](COMPATIBILITY.md) riporta i casi, gli esiti e le prove escluse. Le [istruzioni di verifica](RELEASE.md#checking-the-072-changes) includono le dipendenze per i controlli grafici e Windows.
 
 - `bash packaging/check.sh` ha superato formattazione e Clippy, 452 test con GUI, 396 senza GUI e 15 nella suite Linux in release. Le configurazioni si sovrappongono. Le esclusioni ordinarie sono 12 con GUI e 4 senza. Le due misure, i due test Windows e il flusso grafico sono stati eseguiti separatamente. I sette casi che richiedono una partita di Dominions restano non provati.
 - Ripetuti i confronti su 17 tabelle e 1.754 voci, con impronta e conteggi della 0.7.0 invariati. [Copie fisiche e modifica](examples/check.rs) su 17/17 file. Individuati 27 gruppi con indirizzo da distinguere dalle letture singole. Il rapporto per voce indica 316 gruppi in totale.
@@ -247,6 +247,13 @@ La revisione del 24 dicembre riapre le tappe 0.2.x–0.7.x rispetto alla parità
 - Il figlio Linux verifica `+X`, protezioni e una scansione `Unknown` con 5 GiB virtuali usando `pagemap`. Wine e Proton x64 verificano ricerca, puntatore e uscita. Su x86 le intestazioni compilate sono verificate, mentre il processo ha negato l’accesso.
 - Desktop, CLI e profilo opzionale hanno build distinte. I test X11 usano la consegna di eventi sul display privato. Per le differenze fra ambienti vedere la [matrice](COMPATIBILITY.md).
 - Il protocollo cooperativo è confinato ai test. L’interfaccia pubblica non espone i campi del figlio. La simulazione di Lua resta separata dal processo.
+
+### Verifica delle correzioni successive a `46d8563`
+
+- Su 17 tabelle e 1.754 voci il [controllo per voce](packaging/matrix.py) conferma 13 modelli locali preparabili su 48 voci con `alloc` iniziale. Le altre 35 passano tra le 82 voci bloccate. Il rapporto statico complessivo resta identico. Nessuno script del campione è stato eseguito.
+- Le [prove su Linux](tests/linux_child.rs) verificano una riserva sparsa di 2 GiB con limite di 512 MiB e una di 5 GiB con limite di 64 MiB. Due mappature dello stesso file, privata e condivisa, conservano entrambe il valore cercato anche quando `pagemap` le indica inizialmente assenti. La [regressione sulla cronologia](src/scan/tests.rs) controlla che `Unchanged` conservi la stima del primo snapshot con una pagina non nulla seguita da pagine a zero.
+- `packaging/check.sh` ha superato formattazione e Clippy. Sono passati 477 test con tutte le funzionalità, 418 senza GUI, 54 con la sola GUI e 16 sul figlio Linux in release. Le configurazioni si sovrappongono. Eseguiti a parte i due test `pagemap`, le due misure, i controlli delle intestazioni PE, i processi x64 con Wine e Proton e i sei flussi grafici in italiano e inglese su Xvfb, Wayland e XWayland.
+- Le verifiche riguardano i sorgenti locali. Restano esclusi i sette casi che richiedono una partita di Dominions, la prova del processo Windows a 32 bit e la ricostruzione dell’AppImage.
 
 ## Aggiornamento a ogni versione
 

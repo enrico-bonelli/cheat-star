@@ -1,15 +1,11 @@
-//! Only for oversized Linux Unknown snapshots. Keep resident and swapped
-//! pages. Never join separate mappings or infer values for excluded holes.
+//! Only for oversized Linux Unknown snapshots. Trim only uncommitted
+//! private anonymous pages. Never join separate mappings or infer values for excluded holes.
 use super::{Progress, Source, access};
 use anyhow::{Context, Result, ensure};
 use std::{fs::File, ops::Range};
 type Ranges = Vec<Range<u64>>;
 
-pub(super) fn populated(
-    pid: u32,
-    maps: &[Range<u64>],
-    progress: &Progress,
-) -> Result<(Ranges, u64)> {
+pub(super) fn populated(pid: u32, maps: &str, progress: &Progress) -> Result<(Ranges, u64)> {
     let aux = std::fs::read("/proc/self/auxv")?;
     let size = aux
         .as_chunks::<{ 2 * size_of::<usize>() }>()
@@ -32,14 +28,22 @@ pub(super) fn populated(
 
 fn collect(
     file: &impl Source,
-    maps: &[Range<u64>],
+    maps: &str,
     size: u64,
     progress: &Progress,
 ) -> Result<(Ranges, u64)> {
     let mut ranges = Ranges::new();
     let mut skipped = 0;
     let mut buf = vec![0u8; 65536];
-    for map in maps {
+    for region in super::readable(maps).filter(|r| r.flags & 2 != 0) {
+        progress.check()?;
+        let map = region.span;
+        // A missing PTE says nothing about bytes backed by a file or
+        // shared object. Include those mappings in the normal size check.
+        if region.kind != 0x20000 {
+            ranges.push(map);
+            continue;
+        }
         ensure!(
             map.start.is_multiple_of(size) && map.end.is_multiple_of(size),
             "Unaligned mapping"
@@ -77,6 +81,15 @@ mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
     #[test]
+    fn unfaulted_file_and_shared_regions_are_kept() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(8 * 5).unwrap();
+        let maps = "0-1000 rw-p 0 00:00 0\n1000-2000 rw-p 0 08:02 2 /a.exe\n2000-3000 rw-s 0 00:01 0\n3000-4000 r--p 0 08:02 3 /b\n4000-5000 rw-p 0 08:02 4";
+        let (ranges, skipped) = collect(&file, maps, 4096, &Progress::default()).unwrap();
+        assert_eq!(ranges, [4096..8192, 8192..12288, 16384..20480]);
+        assert_eq!(skipped, 4096);
+    }
+    #[test]
     fn large_sparse_snapshot_keeps_swapped_pages_and_mapping_boundaries() {
         let file = tempfile::tempfile().unwrap();
         let size = 4096;
@@ -90,8 +103,13 @@ mod tests {
         ] {
             file.write_all_at(&flags.to_ne_bytes(), page * 8).unwrap();
         }
-        let (ranges, holes) =
-            collect(&file, &[0..size, size..end], size, &Progress::default()).unwrap();
+        let (ranges, holes) = collect(
+            &file,
+            &format!("0-1000 rw-p 0 00:00 0\n1000-{end:x} rw-p 0 00:00 0"),
+            size,
+            &Progress::default(),
+        )
+        .unwrap();
         assert_eq!(ranges, [0..size, size..size * 3, end - size..end]);
         assert_eq!(holes, end - 4 * size);
     }

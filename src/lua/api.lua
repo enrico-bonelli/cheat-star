@@ -568,6 +568,7 @@ local function perform(index, wanted, callerID, callerIndex, changed)
   if ok then
     post()
   else
+    row.Active = not wanted
     -- Post hooks must see the failed state, but cannot replace its cause.
     local primary = scope.failure or tostring(err)
     local notified, secondary = pcall(post)
@@ -575,7 +576,7 @@ local function perform(index, wanted, callerID, callerIndex, changed)
     if not notified and secondary ~= primary then
       primary = primary..'\nAlso failed: '..tostring(secondary)
     end
-    if veto and changed and notified then return false,primary end
+    if veto and notified then return false,primary end
     scope.failure = primary
     error(primary, 0)
   end
@@ -649,18 +650,21 @@ local function run()
     if not ok or scope.failure then scope.raise('Table block at line '..tab.line, err) end
   end
   if host.root ~= nil then
-    if not change(host.root, true, true) then error('Root activation vetoed by '..selector(host.root)..' OnActivate before', 0) end
+    local ok,cause = change(host.root, true, true)
+    if not ok then error(cause or 'Root activation vetoed by '..selector(host.root)..' OnActivate before', 0) end
   end
   dispatch()
   if host.root ~= nil then
-    if not change(host.root, false, true) then error('Root deactivation vetoed by '..selector(host.root)..' OnDeactivate before', 0) end
+    local ok,cause = change(host.root, false, true)
+    if not ok then error(cause or 'Root deactivation vetoed by '..selector(host.root)..' OnDeactivate before', 0) end
   end
   -- Release still-active dependencies in reverse order of successful activation.
   closing = true
   for i = #order, 1, -1 do
     local index = order[i]
-    if rows[index+1].Active and not change(index, false, true) then
-      error('Cleanup vetoed by '..selector(index)..' OnDeactivate before', 0)
+    if rows[index+1].Active then
+      local ok,cause = change(index, false, true)
+      if not ok then error(cause or 'Cleanup vetoed by '..selector(index)..' OnDeactivate before', 0) end
     end
   end
   scope.check()

@@ -4,8 +4,12 @@ impl Scanner {
         if self.unknown
             && self.estimate.is_none()
             && let Some(game) = &self.selected
+            && let Some(result) = self.estimating.poll(ui.ctx(), || {
+                let game = game.clone();
+                move || game.coverage_mib()
+            })
         {
-            self.estimate = game.coverage_mib().ok();
+            self.estimate = Some(result);
         }
         ui.label(tr("Limit"));
         ui.add(
@@ -19,16 +23,20 @@ impl Scanner {
         ));
         if !self.unknown {
             ui.small(tr("of matching pages"));
-        } else if let Some(size) = self.estimate {
-            if size > 4096 {
+        } else if let Some(Err(error)) = &self.estimate {
+            ui.colored_label(Color32::LIGHT_RED, crate::desktop::i18n::engine(error));
+        } else if let Some(Ok(size)) = self.estimate {
+            if size > self.limit_mib.unwrap_or(512) as u64 {
                 ui.colored_label(
                     Color32::LIGHT_RED,
                     localized_format!(
-                        "{size} MiB mapped. Only populated pages will be scanned.",
-                        "{size} MiB mappati. Scansione delle sole pagine presenti o in swap."
+                        "{size} MiB mapped. Uncommitted private anonymous pages will be skipped.",
+                        "{size} MiB mappati. Le pagine anonime private mai allocate saranno escluse."
                     ),
                 );
-            } else if size > self.limit_mib.unwrap_or(512) as u64 {
+                if size > 4096 {
+                    return;
+                }
                 let suggested = size.next_multiple_of(256) as usize;
                 if ui
                     .button(localized_format!(
@@ -100,6 +108,7 @@ impl Scanner {
                 if !self.can_unalign() {
                     self.unaligned = false;
                 }
+                self.estimating.invalidate();
                 self.estimate = None;
                 self.mode = Mode::Exact;
                 self.error = None;
@@ -191,6 +200,7 @@ impl Scanner {
                     .checkbox(&mut self.unknown, tr("Unknown initial value"))
                     .changed()
                 {
+                    self.estimating.invalidate();
                     self.estimate = None;
                     self.error = None;
                     self.mode = Mode::Exact;

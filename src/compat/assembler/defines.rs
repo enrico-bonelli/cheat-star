@@ -3,7 +3,7 @@ use super::plan::{Finding, operation};
 use super::{Event, Phase, Script, identifier};
 use crate::{Table, scan::StaticExpr};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Serialize)]
 pub struct Definition {
@@ -40,7 +40,7 @@ pub(super) struct Scope {
     phase: Option<Phase>,
     cursor: Option<u64>,
     pending: BTreeMap<(Phase, String), usize>,
-    exported: BTreeMap<String, String>,
+    exported: BTreeSet<String>,
 }
 
 pub(super) fn is_define(text: &str) -> bool {
@@ -59,7 +59,7 @@ impl Scope {
             .replace(phase)
             .is_some_and(|previous| previous != phase && previous != Phase::Shared)
         {
-            self.names.clone_from(&self.exported);
+            self.names.retain(|name, _| self.exported.contains(name));
             for def in &self.definitions {
                 if def.phase == Phase::Shared || def.phase == phase {
                     def.bind(&mut self.names);
@@ -141,7 +141,8 @@ pub(crate) struct ImageStep {
 pub(crate) enum ImageAction {
     Verify(Vec<(u8, u8)>),
     Store(String, Vec<u8>),
-    Symbol(bool),
+    // Forward labels receive their resolved address before execution.
+    Symbol(bool, Option<u64>),
 }
 
 /// Resolve unique patterns in the caller's original image. The resulting
@@ -221,18 +222,33 @@ impl ImagePlan<'_> {
                 .and_then(|s| s.strip_suffix(')'))
                 .ok_or("bad_arguments")?
                 .trim();
-            if text.len() > 4096 || !super::names_valid(args) {
+            let wildcard = !register && args == "*";
+            if text.len() > 4096 || (!wildcard && !super::names_valid(args)) {
                 return Err("invalid_names");
             }
-            for item in args.split(',').flat_map(str::split_ascii_whitespace) {
+            // Expand only this record's exports, never symbols from Lua or
+            // another active record.
+            let items: Vec<String> = if wildcard {
+                scope.exported.iter().cloned().collect()
+            } else {
+                args.split(',')
+                    .flat_map(str::split_ascii_whitespace)
+                    .map(str::to_owned)
+                    .collect()
+            };
+            for item in items {
                 let name = item.to_ascii_lowercase();
                 if steps.len() >= 256 {
                     return Err("symbol_limit");
                 }
                 if register {
-                    let expression = scope.names.get(&name).ok_or("unknown_symbol")?.clone();
-                    scope.exported.insert(name.clone(), expression);
-                } else if scope.exported.remove(&name).is_none() {
+                    if !scope.names.contains_key(&name)
+                        && !scope.pending.contains_key(&(phase, name.clone()))
+                    {
+                        return Err("unknown_symbol");
+                    }
+                    scope.exported.insert(name.clone());
+                } else if !scope.exported.remove(&name) {
                     return Err("unregistered_symbol");
                 } else if !scope
                     .definitions
@@ -244,8 +260,8 @@ impl ImagePlan<'_> {
                 steps.push(ImageStep {
                     phase,
                     line,
-                    expression: name,
-                    action: ImageAction::Symbol(register),
+                    expression: item,
+                    action: ImageAction::Symbol(register, None),
                 });
             }
             return Ok(());
@@ -295,9 +311,17 @@ impl ImagePlan<'_> {
         }
         if let Some(origin) = origin {
             let key = origin.to_ascii_lowercase();
-            if scope.pending.remove(&(phase, key)).is_some() {
+            if scope.pending.remove(&(phase, key.clone())).is_some() {
                 let at = scope.cursor.ok_or("label_without_origin")?;
                 scope.declare(table, phase, line, &format!("define({origin},#{at})"))?;
+                for step in steps.iter_mut() {
+                    if step.phase == phase
+                        && step.expression.eq_ignore_ascii_case(&key)
+                        && let ImageAction::Symbol(true, address) = &mut step.action
+                    {
+                        *address = Some(at);
+                    }
+                }
             } else {
                 let address = match table.aa_expression(origin, &scope.names) {
                     Ok(StaticExpr::Number(n)) if n > 0 => n as u64,

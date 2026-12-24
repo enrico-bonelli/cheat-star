@@ -25,12 +25,16 @@ pub enum Capability {
 }
 impl Table {
     pub fn capability(&self, index: usize) -> Capability {
-        self.inspect_capability(index)
+        self.inspect_capability(index, None)
             .unwrap_or_else(|e| Capability::Blocked {
                 reason: format!("{e:#}"),
             })
     }
-    fn inspect_capability(&self, index: usize) -> anyhow::Result<Capability> {
+    fn inspect_capability(
+        &self,
+        index: usize,
+        inventory: Option<&mut crate::compat::plan::Report>,
+    ) -> anyhow::Result<Capability> {
         let e = self
             .entries
             .get(index)
@@ -69,7 +73,12 @@ impl Table {
                 if let Some(b) = err.downcast_ref::<AaBlocker>() {
                     let line = b.finding.line;
                     let source = e.script.as_deref().unwrap_or_default();
+                    // AA rejection happens before ordinary plan compilation.
+                    // Check both the initializer and all phases without running them.
+                    let (blocks, _) = crate::compat::Script::lua_blocks(source)?;
+                    Plan::check_blocks(self.lua_initializers().chain(blocks))?;
                     if b.finding.operation == "alloc" && b.lua_blocks > 0 {
+                        Plan::prepare_using(self, &opts, &[selector], inventory)?;
                         return Ok(Capability::LocalCandidate { line });
                     }
                     if matches!(
@@ -156,6 +165,7 @@ impl Table {
     pub fn compatibility_matrix(&self, image: Option<&MemoryImage>) -> Result<Value> {
         let (syntax, mut calls) = self.requirements(None)?;
         let mixed = self.check_mixed_with_local_data()?;
+        let mut inventory = self.check_aa()?;
         let local: BTreeMap<_, _> = mixed
             .records
             .iter()
@@ -173,7 +183,11 @@ impl Table {
         let copy = Table::open(&path)?;
         let reopened = rendered == xml && copy.tree_xml(&copy.source)? == xml;
         for (index, e) in self.entries.iter().enumerate() {
-            let cap = self.capability(index);
+            let cap = self
+                .inspect_capability(index, Some(&mut inventory))
+                .unwrap_or_else(|e| Capability::Blocked {
+                    reason: format!("{e:#}"),
+                });
             let mut row = json!({"id":e.id,"entry":index,"capability":cap,"xml":"passed",
                 "copy_reopen":if reopened{"passed_disk"}else{"failed"},"resolution":"not_tested",
                 "compilation":"not_applicable","activation":"not_tested","effect":"not_tested","deactivation":"not_tested","reactivation":"not_tested"});

@@ -4,6 +4,10 @@ pub fn diagnostic(message: &str) -> String {
     if !italian() {
         return message.to_owned();
     }
+    // A settings path may itself contain a colon or an em dash.
+    if let Some((path, reason)) = message.rsplit_once(" — ") {
+        return format!("{path} — {}", diagnostic(reason));
+    }
     if message.contains(": ") {
         return message
             .split(": ")
@@ -45,8 +49,9 @@ pub fn diagnostic(message: &str) -> String {
     if let Some(n) = message.strip_suffix(" nested entries") {
         return format!("{n} voci annidate");
     }
-    if tr(message) != message {
-        return tr(message).to_owned();
+    let translated = tr(message);
+    if translated != message {
+        return translated.to_owned();
     }
     if let Some(name) = message.strip_prefix("Unsupported type · ") {
         return format!("Tipo non supportato · {name}");

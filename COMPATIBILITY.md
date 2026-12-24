@@ -1,6 +1,6 @@
 # Cheat Star 0.7.2 · Matrice di compatibilità
 
-Linux x86_64, 24 dicembre 2026, motore `3111506`. Ogni riga riguarda solo il contesto indicato. **S** significa superato, **B** bloccato dal limite indicato, **N** non provato, **—** non applicabile. Una prova negativa passa quando il motore rifiuta l’operazione attesa. Il rifiuto resta un limite per chi usa la tabella.
+Linux x86_64, 24 dicembre 2026, motore `46d8563`. Ogni riga riguarda solo il contesto indicato. **S** significa superato, **B** bloccato dal limite indicato, **N** non provato, **—** non applicabile. Una prova negativa passa quando il motore rifiuta l’operazione attesa. Il rifiuto resta un limite per chi usa la tabella.
 
 ## Casi riproducibili
 
@@ -55,7 +55,7 @@ Le colonne confrontano i filtri di `first` e `next` con `query` sulla stessa seq
 
 Il [rapporto statico](packaging/roadmap.py) verifica 17 tabelle. L’impronta è `62dda5e6091581f1fdbdcd4d74e478a3597dae1183897d5bf1a697488cbad98e`. Ogni famiglia ha superato la lettura XML e la compilazione dei blocchi indicati. Tutti gli effetti e i cicli sui giochi restano **N**. I dati dei singoli file rimangono in locale. [La prova su disco](examples/check.rs) ha salvato una copia di ciascuna tabella, ha verificato la riapertura, il rifiuto della sovrascrittura e una modifica in un secondo file temporaneo. Tutte le 17 prove sono passate.
 
-`--capabilities` restituisce per ogni indice e ID una famiglia, gli esiti XML, la compilazione, le chiamate dirette, i vincoli delle hotkey e le fasi non provate. `--memory` aggiunge la risoluzione delle voci e il controllo del piano con e senza simulazione. Il [riepilogo](packaging/matrix.py) sul campione senza immagine distingue 316 gruppi, 1.019 valori e 419 script. Il primo esito è una lettura predisposta per 1.000 voci, un gruppo per 316, una compilazione offline per 311, una richiesta di immagine per 32, un possibile modello locale per 48 e un blocco per 47. Le 13 preparazioni locali confermate fanno parte delle 48 candidate. Le 393 voci con Lua contengono i 755 blocchi compilati.
+`--capabilities` restituisce per ogni indice e ID una famiglia, gli esiti XML, la compilazione, le chiamate dirette, i vincoli delle hotkey e le fasi non provate. `--memory` aggiunge la risoluzione delle voci e il controllo del piano con e senza simulazione. Il [riepilogo](packaging/matrix.py) sul campione senza immagine distingue 316 gruppi, 1.019 valori e 419 script. Nel motore `46d8563` la prima classificazione indicava 48 possibili modelli locali e 47 blocchi. Dopo la correzione il preflight verifica anche la compilazione Lua e il piano locale completo. Sullo stesso campione risultano 1.000 letture predisposte, 316 gruppi, 311 compilazioni offline, 32 richieste di immagine, **13 modelli locali preparati e 82 voci bloccate**. Le 35 voci riclassificate si fermavano al primo `alloc`. Le 393 voci con Lua contengono i 755 blocchi compilati.
 
 | Famiglia e varianti del campione | File | Blocchi compilati | Miste preparate / miste | Hotkey preparate / hotkey |
 |---|---:|---:|---:|---:|

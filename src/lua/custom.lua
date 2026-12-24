@@ -102,9 +102,16 @@ end
 local function write(index,row,value,recursive)
   local t=lookup(row)
   if not t then return nil end
+  -- Discard incompatible input before resolving a child address.
   if recursive and not pcall(number,value,t.float) then return false end
   local at=host.current(index,false)
-  local data=encode(t,value,at)
+  local ok,data=pcall(encode,t,value,at)
+  if not ok then
+    host.check()
+    scope.check()
+    if recursive then return false end
+    error(data,0)
+  end
   return char(unpack(data,1,t.size)),at
 end
 return read,write

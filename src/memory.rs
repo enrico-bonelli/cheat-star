@@ -60,7 +60,6 @@ impl Viewer {
         self.selected = Some(at);
         self.input = format!("{at:X}");
         self.error = None;
-        self.page = None;
         self.previous = None;
         self.last = None;
     }
@@ -96,7 +95,10 @@ impl Viewer {
                     if self.page.is_none() {
                         self.error = None;
                     }
-                    self.previous = self.page.replace(page);
+                    self.previous = self
+                        .page
+                        .replace(page)
+                        .filter(|old| old.start() == self.start);
                 }
                 Err(err) => {
                     self.page = None;
@@ -184,6 +186,13 @@ impl Viewer {
             }
             return None;
         };
+        if page.start() != self.start {
+            // Keep the last grid visible with its own address labels, but
+            // never preview or add a selection against the wrong bytes.
+            grid(ui, page, None, at, 0);
+            ui.spinner();
+            return None;
+        }
         let width = page.preview(at, self.kind).map_or(1, |(_, n)| n);
         let at = if let Some(clicked) = grid(ui, page, self.previous.as_ref(), at, width) {
             self.selected = Some(clicked);
@@ -334,7 +343,11 @@ fn grid(
     const ASCII: f32 = 9.;
     let (area, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), H * (ROWS + 1) as f32),
-        Sense::click(),
+        if width == 0 {
+            Sense::hover()
+        } else {
+            Sense::click()
+        },
     );
     let painter = ui.painter_at(area);
     painter.rect_filled(area, 4., INK);
@@ -386,9 +399,10 @@ fn grid(
             let hex = cell(row + 1, col, false);
             let ascii = cell(row + 1, col, true);
             let selected = address.checked_sub(at).is_some_and(|n| n < width as u64);
-            let hovered = response
-                .hover_pos()
-                .is_some_and(|pos| hex.contains(pos) || ascii.contains(pos));
+            let hovered = width > 0
+                && response
+                    .hover_pos()
+                    .is_some_and(|pos| hex.contains(pos) || ascii.contains(pos));
             if hovered && response.clicked() {
                 clicked = Some(address);
             }
@@ -436,6 +450,25 @@ mod tests {
     use super::*;
     #[cfg(feature = "dom6")]
     use cheat_star::{dom6::Game, scan::Process};
+
+    #[test]
+    fn moving_keeps_the_last_grid_without_relabelling_bytes() {
+        let image = cheat_star::scan::MemoryImage::parse(
+            br#"{"pointer_size":8,"segments":[{"address":"1000","bytes":"2A"}]}"#,
+        )
+        .unwrap();
+        let mut viewer = Viewer {
+            page: Some(image.memory_page(0x1000).unwrap()),
+            ..Default::default()
+        };
+        viewer.move_page(0x1010, 0x1010);
+        let old = viewer.page.as_ref().unwrap();
+        assert_eq!(old.start(), 0x1000);
+        assert_eq!(old.byte(0x1000), Some(42));
+        assert_eq!(old.byte(0x1010), None);
+        assert_eq!(viewer.selected, Some(0x1010));
+        assert!(viewer.last.is_none());
+    }
 
     #[test]
     fn navigation_at_address_space_edges_never_wraps() {
@@ -500,7 +533,11 @@ mod tests {
                 })
                 .textures_delta
                 .clear();
-                if viewer.page.is_some() {
+                if viewer
+                    .page
+                    .as_ref()
+                    .is_some_and(|p| p.start() == viewer.start)
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(5));

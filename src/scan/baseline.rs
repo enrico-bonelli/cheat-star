@@ -15,6 +15,8 @@ pub(super) struct Page {
     len: usize,
     // Exact results can share a single word, even at overlapping addresses.
     data: Arc<[u8]>,
+    // One zero or exact-word pool per snapshot, independent of history.
+    pooled: bool,
     active: Option<Arc<[u64]>>,
     count: usize,
 }
@@ -176,6 +178,7 @@ pub(super) fn first(
                 start: at,
                 len: data.len(),
                 data: previous,
+                pooled: pattern.is_some() || zero_page,
                 active,
                 count: matches,
             });
@@ -190,9 +193,7 @@ pub(super) fn first(
         }
         Ok(())
     })?;
-    if !unknown {
-        finish(out);
-    }
+    finish(out, unknown);
     Ok(())
 }
 
@@ -204,12 +205,15 @@ fn check_range_budget(retained: u64, limit_mib: usize) -> Result<()> {
     Ok(())
 }
 
-fn finish(out: &mut Snapshot) {
-    // Drop the alternate representation once the final count is known.
-    if out.count <= MAX_HITS {
+fn finish(out: &mut Snapshot, unknown: bool) {
+    // Unknown initial scans only build pages, even below the hit limit.
+    if !unknown && out.count <= MAX_HITS {
         out.pages = Vec::new();
     } else {
         out.hits = Vec::new();
+        // Finalize this on the scan worker. History queries run on the UI
+        // thread and must not traverse millions of pages per entry.
+        out.page_storage = storage(&out.pages);
     }
 }
 
@@ -341,17 +345,18 @@ pub(super) fn refine(
             } else {
                 Some(Arc::from(&mask[..slots.div_ceil(64)]))
             };
-            let data = if let Some(word) = &pattern {
-                word.clone()
+            let (data, pooled) = if let Some(word) = &pattern {
+                (word.clone(), true)
             } else if same || (len == page.len && matches!(filter, Filter::Unchanged)) {
-                page.data.clone()
+                (page.data.clone(), page.pooled)
             } else {
-                Arc::from(current)
+                (Arc::from(current), false)
             };
             out.pages.push(Page {
                 start,
                 len,
                 data,
+                pooled,
                 active,
                 count,
             });
@@ -361,23 +366,21 @@ pub(super) fn refine(
         old.count == 0 || out.lost < old.count,
         "All candidate addresses are unavailable"
     );
-    finish(out);
+    finish(out, false);
     Ok(())
 }
 
 // Zero-filled pages and exact words share their allocation. Count it once,
 // even when nonzero pages are interspersed. Masks are private to each page.
-pub(super) fn storage(pages: &[Page]) -> usize {
-    let mut shared = None;
+fn storage(pages: &[Page]) -> usize {
+    let mut counted_pool = false;
     pages
         .iter()
         .map(|p| {
             let mut bytes = p.active.as_ref().map_or(0, |m| 32 + 8 * m.len());
-            if shared != Some(p.data.as_ptr()) {
+            if !p.pooled || !counted_pool {
                 bytes += 32 + p.data.len();
-                if Arc::strong_count(&p.data) > 1 && shared.is_none() {
-                    shared = Some(p.data.as_ptr())
-                }
+                counted_pool |= p.pooled;
             }
             bytes
         })

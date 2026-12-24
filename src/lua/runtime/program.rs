@@ -128,7 +128,7 @@ impl<'a> Plan<'a> {
 
     // Batch preflight can lend its existing AA inventory. Each root consumes
     // only its own definitions, exactly once, and gets a fresh session budget.
-    fn prepare_using<T: Copy + Into<RecordSelector>>(
+    pub(super) fn prepare_using<T: Copy + Into<RecordSelector>>(
         table: &'a Table,
         options: &Session<'_, T>,
         local_data: &[RecordSelector],
@@ -377,8 +377,9 @@ impl<'a> Plan<'a> {
                             match &check.action {
                                 crate::compat::plan::ImageAction::Verify(_) => "assert",
                                 crate::compat::plan::ImageAction::Store(name, _) => name.as_str(),
-                                crate::compat::plan::ImageAction::Symbol(true) => "registersymbol",
-                                crate::compat::plan::ImageAction::Symbol(false) =>
+                                crate::compat::plan::ImageAction::Symbol(true, _) =>
+                                    "registersymbol",
+                                crate::compat::plan::ImageAction::Symbol(false, _) =>
                                     "unregistersymbol",
                             },
                             check.line
@@ -499,13 +500,18 @@ impl<'a> Plan<'a> {
 
 impl Plan<'_> {
     pub(super) fn check_compilation(&self) -> Result<()> {
+        Self::check_blocks(
+            self.init
+                .iter()
+                .chain(self.programs.values().flat_map(|p| &p.blocks))
+                .copied(),
+        )
+    }
+
+    pub(super) fn check_blocks<'a>(blocks: impl Iterator<Item = Block<'a>>) -> Result<()> {
         let lua = super::vm()?;
-        for block in self
-            .init
-            .iter()
-            .chain(self.programs.values().flat_map(|p| &p.blocks))
-        {
-            compile(&lua, *block)
+        for block in blocks {
+            compile(&lua, block)
                 .with_context(|| format!("{:?} block at line {}", block.phase, block.first_line))?;
         }
         Ok(())

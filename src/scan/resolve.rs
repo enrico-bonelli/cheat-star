@@ -2,8 +2,16 @@
 use super::{AccessError, DisplayMode, Kind, Session};
 use crate::Address;
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, fs::File, ops::Range, os::unix::fs::FileExt};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    ops::Range,
+    os::unix::fs::FileExt,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
+const WATCH_MAP_TTL: Duration = Duration::from_secs(3);
 const MAX_STEPS: usize = 64;
 const MAX_DEPTH: usize = 32;
 
@@ -206,10 +214,20 @@ fn location(
     Ok(at)
 }
 
+// Only mapping metadata is cached. Pointer values and target bytes must
+// always come from the pinned session, even on successive UI frames.
+pub(super) struct WatchMaps {
+    loaded: Instant,
+    maps: String,
+    ranges: Arc<[Range<u64>]>,
+    modules: OnceLock<Arc<Modules>>,
+    width: OnceLock<Option<usize>>,
+}
+
 struct Reader<'a> {
     memory: &'a File,
-    ranges: Vec<Range<u64>>,
-    modules: Modules,
+    ranges: Arc<[Range<u64>]>,
+    modules: Arc<Modules>,
     symbols: &'a BTreeMap<String, u64>,
     width: Option<usize>,
 }
@@ -291,6 +309,24 @@ fn observe_with(
 }
 
 impl Session {
+    fn watch_metadata(&self) -> Result<Arc<WatchMaps>> {
+        let mut slot = self.watch_maps.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = slot.as_ref().filter(|c| c.loaded.elapsed() < WATCH_MAP_TTL) {
+            return Ok(cache.clone());
+        }
+        let maps = self.process.maps()?;
+        let ranges = super::mappings(&maps, true);
+        ensure!(!ranges.is_empty(), "No readable mappings");
+        let cache = Arc::new(WatchMaps {
+            loaded: Instant::now(),
+            ranges: ranges.into(),
+            maps,
+            modules: OnceLock::new(),
+            width: OnceLock::new(),
+        });
+        *slot = Some(cache.clone());
+        Ok(cache)
+    }
     /// Resolve every pointer again on each sample. Errors in one row are local
     /// to that row. Session bindings use lowercase keys and are never exported.
     pub fn observe(
@@ -299,20 +335,23 @@ impl Session {
         symbols: &BTreeMap<String, u64>,
     ) -> Result<Vec<Result<Reading>>> {
         self.process.check()?;
-        let maps = self.process.maps()?;
-        let ranges = super::mappings(&maps, true);
-        ensure!(!ranges.is_empty(), "No readable mappings");
+        let cache = self.watch_metadata()?;
         let reader = Reader {
             memory: &self.memory,
-            ranges,
+            ranges: cache.ranges.clone(),
             symbols,
             modules: if watches.iter().any(|w| !matches!(w.base, Base::Literal(_))) {
-                modules(&maps)
+                cache
+                    .modules
+                    .get_or_init(|| Arc::new(modules(&cache.maps)))
+                    .clone()
             } else {
-                Modules::new()
+                Arc::default()
             },
             width: if watches.iter().any(|w| w.steps.contains(&Step::Pointer)) {
-                self.pointer_width_in(&maps)
+                *cache
+                    .width
+                    .get_or_init(|| self.pointer_width_in(&cache.maps))
             } else {
                 None
             },
@@ -350,26 +389,27 @@ fn pe_width(file: &File, span: &Range<u64>) -> Option<usize> {
         _ => None,
     }
 }
+fn choose_width(widths: impl Iterator<Item = usize>, pid: u32) -> Option<usize> {
+    let mut pe = None;
+    for width in widths {
+        if pe.is_some_and(|prior| prior != width) {
+            return elf_width(pid);
+        }
+        pe = Some(width);
+    }
+    pe.or_else(|| elf_width(pid))
+}
 impl Session {
     fn pointer_width_in(&self, maps: &str) -> Option<usize> {
-        let mut pe = None;
-        for region in super::readable(maps) {
-            if !region
-                .name
-                .trim_end_matches(" (deleted)")
-                .to_ascii_lowercase()
-                .ends_with(".exe")
-            {
-                continue;
-            }
-            if let Some(width) = pe_width(&self.memory, &region.span) {
-                if pe.is_some_and(|prior| prior != width) {
-                    return None;
-                }
-                pe = Some(width);
-            }
-        }
-        pe.or_else(|| elf_width(self.process.pid))
+        let widths = super::readable(maps)
+            .filter(|r| {
+                r.name
+                    .trim_end_matches(" (deleted)")
+                    .to_ascii_lowercase()
+                    .ends_with(".exe")
+            })
+            .filter_map(|r| pe_width(&self.memory, &r.span));
+        choose_width(widths, self.process.pid)
     }
     pub fn pointer_width(&self) -> Result<usize> {
         self.process.check()?;
@@ -384,6 +424,35 @@ mod tests {
     use super::*;
     use crate::Table;
     use tempfile::tempfile;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn watch_metadata_is_reused_and_expires() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let mut session = crate::scan::Process::by_pid(child.id())
+            .unwrap()
+            .attach()
+            .unwrap();
+        let cached = session.watch_metadata().unwrap();
+        assert!(Arc::ptr_eq(&cached, &session.watch_metadata().unwrap()));
+        drop(cached);
+        let slot = session.watch_maps.get_mut().unwrap().as_mut().unwrap();
+        Arc::get_mut(slot).unwrap().loaded -= WATCH_MAP_TTL;
+        let expired = slot.clone();
+        assert!(!Arc::ptr_eq(&expired, &session.watch_metadata().unwrap()));
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn conflicting_pe_widths_use_the_host_elf_class() {
+        let pid = std::process::id();
+        assert_eq!(
+            choose_width([4, 8].into_iter(), pid),
+            Some(size_of::<usize>())
+        );
+        assert_eq!(choose_width([4, 4].into_iter(), pid), Some(4));
+    }
 
     #[test]
     #[ignore = "packaging/windows-check.sh supplies compiled PE32 and PE64 files"]
@@ -427,8 +496,8 @@ mod tests {
     fn reader<'a>(memory: &'a File, symbols: &'a BTreeMap<String, u64>) -> Reader<'a> {
         Reader {
             memory,
-            ranges: crate::scan::regions(MAPS),
-            modules: modules(MAPS),
+            ranges: crate::scan::regions(MAPS).into(),
+            modules: modules(MAPS).into(),
             symbols,
             width: Some(8),
         }

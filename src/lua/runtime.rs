@@ -815,15 +815,27 @@ impl Table {
                     scope.create_function(|_, (index, check): (usize, usize)| {
                         let check = plan.assertion(index, check, &mut offline.borrow_mut())?;
                         use crate::compat::plan::ImageAction;
-                        if let ImageAction::Symbol(register) = check.action {
-                            let name = &check.expression;
-                            let value = if register {
+                        if let ImageAction::Symbol(register, forward) = check.action {
+                            let name = &check.expression.to_ascii_lowercase();
+                            let value = if forward.is_some() {
+                                forward
+                            } else if register {
                                 Some(resolve(OfflineTarget::Expression(name))?)
                             } else {
                                 None
                             };
                             let state = &mut *offline.borrow_mut();
                             if let Some(at) = value {
+                                // A forward label isn't visible to bind_at yet.
+                                // Apply the same ownership check before export.
+                                if state.symbols.contains_key(name)
+                                    && state.exports.get(name) != Some(&index)
+                                {
+                                    return Err(Error::runtime(format!(
+                                        "AA export conflicts with existing symbol '{}'",
+                                        check.expression
+                                    )));
+                                }
                                 if state.symbols.len() >= MAX_SYMBOLS
                                     && !state.symbols.contains_key(name)
                                 {
@@ -841,13 +853,13 @@ impl Table {
                             }
                             names
                                 .borrow_mut()
-                                .register(name, value.map(|_| name.clone()));
+                                .register(name, value.map(|_| check.expression.clone()));
                             return Ok(());
                         }
                         let at = resolve(OfflineTarget::Expression(&check.expression))?;
                         let expected = match &check.action {
                             ImageAction::Verify(bytes) => bytes,
-                            ImageAction::Symbol(_) => unreachable!(),
+                            ImageAction::Symbol(..) => unreachable!(),
                             ImageAction::Store(_, data) => return patch(at, data),
                         };
                         let snapshot = memory.borrow();

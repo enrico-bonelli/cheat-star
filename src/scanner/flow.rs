@@ -13,7 +13,7 @@ struct Flow {
     child: Child,
     output: BufReader<ChildStdout>,
     step: u8,
-    awaiting: Option<Key>,
+    awaiting: VecDeque<Key>,
     x11: bool,
     start: Instant,
     dir: tempfile::TempDir,
@@ -54,7 +54,7 @@ impl Flow {
             output,
             step: 0,
             x11: std::env::var_os("CHEAT_STAR_TEST_X11").is_some(),
-            awaiting: None,
+            awaiting: VecDeque::new(),
             start: Instant::now(),
             dir,
             done,
@@ -248,6 +248,44 @@ impl Flow {
         events
     }
 }
+fn digit_keys(text: &str) -> VecDeque<Key> {
+    text.chars()
+        .map(|digit| Key::from_name(&digit.to_string()).unwrap())
+        .collect()
+}
+
+fn consume_releases(awaiting: &mut VecDeque<Key>, events: &[Event]) {
+    for event in events {
+        if let Event::Key {
+            key,
+            pressed: false,
+            ..
+        } = event
+            && awaiting.front() == Some(key)
+        {
+            awaiting.pop_front();
+        }
+    }
+}
+
+#[test]
+fn repeated_digits_wait_for_the_whole_x11_sequence() {
+    let mut keys = digit_keys("713942877");
+    for (i, key) in digit_keys("713942877").into_iter().enumerate() {
+        consume_releases(
+            &mut keys,
+            &[Event::Key {
+                key,
+                pressed: false,
+                physical_key: None,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(keys.len(), 8 - i);
+    }
+}
+
 impl eframe::App for Flow {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         if !self.x11 {
@@ -260,21 +298,16 @@ impl eframe::App for Flow {
             self.step,
             self.awaiting
         );
-        if let Some(expected) = self.awaiting {
-            if input
-                .events
-                .iter()
-                .any(|e| matches!(e,Event::Key{key,pressed:false,..} if *key==expected))
-            {
-                self.awaiting = None;
-            }
+        if !self.awaiting.is_empty() {
+            consume_releases(&mut self.awaiting, &input.events);
+            // Give the editor this frame to process the final character.
             return;
         }
         if self.start.elapsed() < Duration::from_millis(300) {
             return;
         }
         let events = self.events(ctx);
-        let (command, key) = match events.first() {
+        let (command, keys) = match events.first() {
             None => return,
             Some(Event::Key { key, modifiers, .. }) => (
                 format!(
@@ -283,12 +316,9 @@ impl eframe::App for Flow {
                     if modifiers.shift { "shift+" } else { "" },
                     key
                 ),
-                *key,
+                VecDeque::from([*key]),
             ),
-            Some(Event::Text(text)) => (
-                text.clone(),
-                Key::from_name(&text[text.len() - 1..]).unwrap(),
-            ),
+            Some(Event::Text(text)) => (text.clone(), digit_keys(text)),
             _ => panic!("Unexpected test input"),
         };
         eprintln!("X11 step {}", self.step);
@@ -297,7 +327,7 @@ impl eframe::App for Flow {
             .status()
             .unwrap();
         assert!(status.success());
-        self.awaiting = Some(key);
+        self.awaiting = keys;
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.app.draw(ui);

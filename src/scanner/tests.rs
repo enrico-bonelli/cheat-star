@@ -309,8 +309,13 @@ fn worker_cancel_and_failed_scan_keep_results() {
         &scanner.history.front().unwrap().snapshot
     ));
     scanner.unknown = true;
-    render(&mut scanner, &ctx);
-    assert!(scanner.estimate.is_some());
+    let start = Instant::now();
+    while scanner.estimate.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        render(&mut scanner, &ctx);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(scanner.estimate, Some(Ok(_))));
     scanner.start(true).unwrap();
     finish(&mut scanner, &ctx);
     assert!(!scanner.unknown && scanner.mode == Mode::Changed);

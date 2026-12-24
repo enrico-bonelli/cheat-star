@@ -822,3 +822,25 @@ fn interrupted_partial_and_faults_stop_at_page_boundary() {
         assert_eq!(err.downcast_ref::<AccessError>(), Some(&expected));
     }
 }
+
+#[test]
+fn regression_unchanged_shared_first_page_keeps_zero_pool() {
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(2 * 1024 * 1024).unwrap();
+    file.write_all_at(&[1], 0).unwrap();
+    let old = run(&file, None, Filter::Unknown(Kind::U8)).unwrap();
+    let new = run(&file, Some(&old), Filter::Unchanged).unwrap();
+    assert_eq!(old.count(), new.count());
+    assert_eq!(old.page_storage, 2 * (4096 + 32));
+    assert!(old.estimated_bytes() < 200_000);
+    assert_eq!(new.estimated_bytes(), old.estimated_bytes());
+}
+
+#[test]
+fn regression_last_address_page() {
+    let image = MemoryImage::captured((u64::MAX - 4095)..u64::MAX, vec![42; 4095], 2, 0x20000);
+    let p = Progress::default();
+    let old = image.scan(None, exact(Kind::U8, "42"), &p, 64).unwrap();
+    let new = image.scan(Some(&old), Filter::Unchanged, &p, 64).unwrap();
+    assert_eq!(new.count(), 4095);
+}

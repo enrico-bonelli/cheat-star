@@ -93,7 +93,7 @@ impl View {
         self.selected = None;
         self.b = Some(second.clone());
         if self.a == second {
-            self.stage = Stage::Failed(tr("Choose a different file.").into());
+            self.stage = Stage::Failed("Choose a different file.".into());
             return;
         }
         let first = self.a.clone();
@@ -114,9 +114,7 @@ impl View {
             self.stage = match rx.try_recv() {
                 Ok(Ok(report)) => Stage::Ready(report),
                 Ok(Err(message)) => Stage::Failed(message),
-                Err(TryRecvError::Disconnected) => {
-                    Stage::Failed(tr("Analysis interrupted.").into())
-                }
+                Err(TryRecvError::Disconnected) => Stage::Failed("Analysis interrupted.".into()),
                 Err(TryRecvError::Empty) => {
                     ui.ctx().request_repaint_after(Duration::from_millis(40));
                     return;

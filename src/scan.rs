@@ -106,6 +106,7 @@ impl Process {
         Ok(Session {
             process: self.clone(),
             memory,
+            watch_maps: Default::default(),
         })
     }
 }
@@ -159,6 +160,7 @@ impl From<usize> for ScanOptions {
 pub struct Snapshot {
     hits: Vec<Hit>,
     pages: Vec<Page>,
+    page_storage: usize,
     count: usize,
     kind: Kind,
     width: usize,
@@ -176,6 +178,7 @@ impl Snapshot {
             stride: if kind.text() { 1 } else { width },
             hits: vec![],
             pages: vec![],
+            page_storage: 0,
             count: 0,
             skipped_bytes: 0,
             lost: 0,
@@ -215,7 +218,7 @@ impl Snapshot {
         self.hits.capacity() * std::mem::size_of::<Hit>()
             + self.hits.len() * extra
             + self.pages.capacity() * std::mem::size_of::<Page>()
-            + baseline::storage(&self.pages)
+            + self.page_storage
     }
     pub fn display(&self, index: usize) -> (String, String) {
         let h = &self.hits[index];
@@ -298,7 +301,8 @@ fn readable(maps: &str) -> impl Iterator<Item = Region> + '_ {
         else {
             return None;
         };
-        let name = parts.skip(3).collect::<Vec<_>>().join(" ");
+        let inode = parts.nth(2)?;
+        let name = parts.collect::<Vec<_>>().join(" ");
         if name.starts_with("/dev/") || name.starts_with("[vvar") {
             return None;
         }
@@ -307,7 +311,7 @@ fn readable(maps: &str) -> impl Iterator<Item = Region> + '_ {
         if start >= end || start % 4 != 0 || end % 4 != 0 {
             return None;
         }
-        let file = name.starts_with('/');
+        let file = inode != "0" || name.starts_with('/');
         let kind = if file && execute == b'x' {
             0x1000000
         } else if file || sharing == b's' {
@@ -340,6 +344,7 @@ pub struct Session {
     process: Process,
     // Pin the original address space across filters, including after PID reuse.
     memory: File,
+    watch_maps: std::sync::Mutex<Option<std::sync::Arc<resolve::WatchMaps>>>,
 }
 impl Session {
     pub fn process(&self) -> &Process {
@@ -380,13 +385,21 @@ impl Session {
                 "Results belong to a different process"
             );
         }
-        let mut ranges = self.process.ranges()?;
+        let options = options.into();
+        let maps = self.process.maps()?;
+        let mut ranges = regions(&maps);
+        ensure!(!ranges.is_empty(), "No writable regions");
         let mut skipped = 0;
-        if before.is_none()
-            && matches!(filter, Filter::Unknown(_))
-            && ranges.iter().map(|r| r.end - r.start).sum::<u64>() > 4096 * 1024 * 1024u64
-        {
-            (ranges, skipped) = pagemap::populated(self.process.pid, &ranges, progress)?;
+        if before.is_none() && matches!(filter, Filter::Unknown(_)) {
+            ensure!(
+                (1..=4096).contains(&options.limit_mib),
+                "Snapshot limit must be 1–4096 MiB"
+            );
+            if ranges.iter().map(|r| r.end - r.start).sum::<u64>()
+                > options.limit_mib as u64 * 1024 * 1024
+            {
+                (ranges, skipped) = pagemap::populated(self.process.pid, &maps, progress)?;
+            }
         }
         let mut out = search(
             &self.memory,
@@ -572,15 +585,15 @@ fn refine(
         }
         if region == ranges.len()
             || !ranges[region].contains(&start)
-            || start + width as u64 > ranges[region].end
+            || width as u64 > ranges[region].end - start
         {
             out.lost += 1;
             i += 1;
         } else {
             // Coalesce nearby candidates within the same page and mapping.
-            let end = ranges[region].end.min((start | 4095) + 1);
+            let end = ranges[region].end.min((start | 4095).saturating_add(1));
             let mut j = i + 1;
-            while j < old.len() && old[j].address + width as u64 <= end {
+            while j < old.len() && old[j].address <= end.saturating_sub(width as u64) {
                 j += 1;
             }
             let n = (old[j - 1].address + width as u64 - start) as usize;

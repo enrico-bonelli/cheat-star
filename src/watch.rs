@@ -186,6 +186,8 @@ impl Watches {
             }
             if !self.items.is_empty() && ui.small_button(tr("Stop all")).clicked() {
                 self.items.clear();
+                self.pending.invalidate();
+                self.last = None;
             }
         }
     }

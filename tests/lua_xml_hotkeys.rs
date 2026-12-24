@@ -448,3 +448,25 @@ fn conflicting_authorizations_and_duplicate_ids_are_rejected() {
         .to_string();
     assert!(err.contains("Ambiguous record ID"), "{err}");
 }
+
+#[test]
+fn signed_hex_hotkeys_use_raw_bits_and_accept_uppercase_prefix() {
+    let body = format!("{BYTE}<ShowAsSigned>1</ShowAsSigned><ShowAsHex>1</ShowAsHex>");
+    for raw in ["FF", "0XFF", "$FF", "0xff", "100", "0x0xFF"] {
+        let t = fixture(
+            &body,
+            &binding(0, 112, "Set Value", raw),
+            "keyDown(VK_F1) assert(readByte(0x1100)==255 and AddressList[0].NumericalValue==-1)",
+        );
+        let result = t.run_lua_with_options(Session {
+            image: Some(&demo()),
+            simulate: true,
+            ..options()
+        });
+        if matches!(raw, "100" | "0x0xFF") {
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+        }
+    }
+}

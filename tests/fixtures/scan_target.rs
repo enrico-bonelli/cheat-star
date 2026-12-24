@@ -133,9 +133,14 @@ fn main() -> io::Result<()> {
     // Opt-in oversized sparse mapping. Touch a single byte, leaving the
     // remaining anonymous pages uncommitted for the pagemap integration test.
     let mut sparse = Vec::<u8>::new();
-    if std::env::args().nth(1).as_deref() == Some("--sparse") {
+    let gib = match std::env::args().nth(1).as_deref() {
+        Some("--sparse") => 5u64,
+        Some("--sparse-small") => 2,
+        _ => 0,
+    };
+    if gib > 0 {
         sparse
-            .try_reserve_exact(5u64.wrapping_mul(1024 * 1024 * 1024) as usize)
+            .try_reserve_exact(usize::try_from(gib * 1024 * 1024 * 1024).unwrap())
             .map_err(io::Error::other)?;
         sparse.push(7);
     }

@@ -178,6 +178,8 @@ pub(super) struct Scanner {
     focus_process: bool,
     range: Option<range::RangeSearch>,
     last_check: Option<Instant>,
+    checking: super::sampling::Pending<()>,
+    estimating: super::sampling::Pending<u64>,
     games: Vec<Process>,
     search: String,
     selected: Option<Process>,
@@ -188,7 +190,7 @@ pub(super) struct Scanner {
     kind: Kind,
     unknown: bool,
     pub(super) limit_mib: Option<usize>,
-    estimate: Option<u64>,
+    estimate: Option<Result<u64>>,
     value: String,
     high: String,
     unaligned: bool,
@@ -260,6 +262,8 @@ impl Scanner {
     fn select(&mut self, process: Option<Process>) {
         self.range = None;
         self.last_check = None;
+        self.checking.invalidate();
+        self.estimating.invalidate();
         self.session = None;
         self.viewer = Default::default();
         self.results = None;
@@ -425,9 +429,14 @@ impl Scanner {
         {
             let interval = Duration::from_secs(1);
             ui.ctx().request_repaint_after(interval);
-            if self.last_check.is_none_or(|t| t.elapsed() >= interval) {
+            if self.last_check.is_none_or(|t| t.elapsed() >= interval)
+                && let Some(result) = self.checking.poll(ui.ctx(), || {
+                    let session = session.clone();
+                    move || session.process().check()
+                })
+            {
                 self.last_check = Some(Instant::now());
-                if let Err(e) = session.process().check() {
+                if let Err(e) = result {
                     self.select(None);
                     self.error = Some(format!(
                         "{} · {}",
@@ -451,6 +460,8 @@ impl Scanner {
         }
         match outcome {
             Ok(Ok(snapshot)) => {
+                self.checking.invalidate();
+                self.last_check = None;
                 self.session = Some(job.session);
                 let previous_count = if job.first {
                     None

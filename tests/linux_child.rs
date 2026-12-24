@@ -1012,22 +1012,99 @@ fn executable_range_uses_real_mapping_flags() {
 #[test]
 #[ignore = "requires 5 GiB of virtual address space and a readable child pagemap"]
 fn sparse_unknown_uses_real_pagemap() {
-    let mut t = Target::with_args(&["--sparse"]);
-    let session = t.session();
-    assert!(session.process().coverage_mib().unwrap() >= 5120);
+    for (flag, gib, limit) in [("--sparse-small", 2u64, 512), ("--sparse", 5, 64)] {
+        let mut t = Target::with_args(&[flag]);
+        let session = t.session();
+        assert!(session.process().coverage_mib().unwrap() >= gib * 1024);
+        let initial = session
+            .scan(
+                None,
+                Filter::Unknown(Kind::U32),
+                &Progress::default(),
+                limit,
+            )
+            .unwrap();
+        assert!(initial.skipped_bytes > (gib - 1) * 1024 * 1024 * 1024);
+        t.ok("SET score 40");
+        let changed = session
+            .run(Some(&initial), Filter::Changed, &Progress::default())
+            .unwrap();
+        assert!(
+            changed
+                .hits()
+                .iter()
+                .any(|h| h.address == t.fields["score"])
+        );
+        t.quit();
+    }
+}
+
+#[test]
+#[ignore = "requires python3 and a readable child pagemap"]
+fn sparse_unknown_keeps_unfaulted_private_and_shared_file_pages() {
+    use std::os::unix::fs::FileExt;
+    // The child maps the same word twice without touching either mapping.
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    let value = 0x5a79_3e21_u32;
+    file.write_all(&value.to_le_bytes()).unwrap();
+    file.as_file().set_len(65536).unwrap();
+    let path = file.path().canonicalize().unwrap();
+    let mut child = Command::new("python3")
+        .args([
+            "-I",
+            "-S",
+            "-c",
+            r#"
+import mmap, sys
+f = open(sys.argv[1], "r+b")
+a = mmap.mmap(f.fileno(), 0, flags=mmap.MAP_PRIVATE)
+b = mmap.mmap(f.fileno(), 0, flags=mmap.MAP_SHARED)
+hole = mmap.mmap(-1, 128 << 20, flags=mmap.MAP_PRIVATE)
+print(mmap.PAGESIZE, flush=True)
+if sys.stdin.readline().strip() == 'QUIT':
+    print('OK')
+"#,
+        ])
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut target = Target {
+        output: BufReader::new(child.stdout.take().unwrap()),
+        child,
+        fields: BTreeMap::new(),
+    };
+    let size = target.line().parse::<u64>().unwrap();
+    let session = target.session();
+    let regions: Vec<_> = session
+        .readable_regions()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.name == path.to_string_lossy())
+        .collect();
+    assert_eq!(regions.len(), 2);
+    let pagemap = std::fs::File::open(format!("/proc/{}/pagemap", target.child.id())).unwrap();
+    for region in &regions {
+        let mut flags = [0; 8];
+        pagemap
+            .read_exact_at(&mut flags, region.span.start / size * 8)
+            .unwrap();
+        assert_eq!(u64::from_ne_bytes(flags) >> 62, 0);
+    }
     let initial = session
         .scan(None, Filter::Unknown(Kind::U32), &Progress::default(), 64)
         .unwrap();
-    assert!(initial.skipped_bytes > 4096 * 1024 * 1024u64);
-    t.ok("SET score 40");
-    let changed = session
-        .run(Some(&initial), Filter::Changed, &Progress::default())
+    assert!(initial.skipped_bytes >= 128 << 20);
+    let hits = session
+        .run(
+            Some(&initial),
+            exact(Kind::U32, &value.to_string()),
+            &Progress::default(),
+        )
         .unwrap();
-    assert!(
-        changed
-            .hits()
-            .iter()
-            .any(|h| h.address == t.fields["score"])
-    );
-    t.quit();
+    for region in &regions {
+        row(&hits, region.span.start);
+    }
+    target.quit();
 }

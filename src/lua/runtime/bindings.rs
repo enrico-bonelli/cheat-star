@@ -53,11 +53,8 @@ fn numeric(layout: Layout) -> Result<()> {
 fn operand(binding: &Hotkey, layout: Layout) -> Result<String> {
     let value = binding.value.trim();
     let number = if layout.display == DisplayMode::Hex {
-        let hex = value
-            .strip_prefix("0x")
-            .or_else(|| value.strip_prefix('$'))
-            .unwrap_or(value);
-        i128::from_str_radix(hex, 16)?.to_string()
+        let bytes = super::encoding::hex(layout.kind, value).map_err(|e| anyhow::anyhow!("{e}"))?;
+        layout.kind.format(&bytes)
     } else {
         value.to_owned()
     };

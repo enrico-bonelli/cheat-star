@@ -71,7 +71,7 @@ python3 packaging/matrix.py examples/tour.CT
 
 Use `bash packaging/windows-check.sh wine32` or `bash packaging/windows-check.sh proton32` for the separate 32-bit checks. Both loaders may create another process. A denied read fails that check. The default script builds both PE variants and validates both headers, then checks live x64 reads.
 
-The optional `cargo test --locked --no-default-features --test linux_child sparse_unknown_uses_real_pagemap -- --ignored --exact` test needs 5 GiB of virtual address space and permission to read the test child's pagemap.
+Run `cargo test --locked --no-default-features --test linux_child sparse_unknown -- --ignored` for the two Linux pagemap checks. They require Python 3, 5 GiB of virtual address space and permission to read the test child's pagemap. One check exercises 2 GiB and 5 GiB sparse mappings with limits of 512 and 64 MiB respectively. The other verifies that unfaulted private and shared file mappings both survive the first scan.
 
 `packaging/build.sh` runs `packaging/check.sh` before packaging. The checks include a profile-free desktop build. Run `bash packaging/check.sh` from the source directory to check the desktop and CLI builds. The default binary includes the GUI. A CLI-only build uses `cargo build --locked --no-default-features`. The package checks exercise two independent Lua tabs and compare both guides with the source archive.
 
