@@ -590,11 +590,11 @@ Select **Check entry** in the inspector or run `cheat-star --capabilities TABLE.
 
 Add `--memory IMAGE.json` to `--capabilities TABLE.CT` to check watch resolution and compare read-only and simulated image plans. Each entry reports its family, syntax, direct-call requirements, hotkeys where present, and separate lifecycle states. Preparation leaves execution untested.
 
-After a target exits, press **Ctrl+K**, select a replacement PID and start a fresh scan. The document survives. In a terminal session `{"op":"status"}` reports the context, PID, document and snapshots. `{"op":"connect","pid":1234}` or `{"op":"connect","image":"tests/fixtures/bytes.json"}` replaces the source and clears the snapshots on success. A failed connection preserves a valid prior target. Replies include a machine-readable error code when a request fails.
+After a target exits, press **Ctrl+K**, select a replacement PID and start a fresh scan. The document survives. In a terminal session `{"op":"status"}` reports the context, PID, `writable` flag, `frozen` count, `freeze_fatal`, `freeze_errors`, document and snapshots. `{"op":"connect","pid":1234}` or `{"op":"connect","image":"tests/fixtures/bytes.json"}` replaces the source and clears the snapshots and any active freezes on success. A failed connection preserves a valid prior target. Replies include a machine-readable error code when a request fails.
 
 For two offline images with the same pointer width, use `{"op":"chains","roots":[4096,4100],"target":8192,"other":"after.json","moved":12288,"depth":2}`. Supply 1–4096 roots, a depth of 1–16 and distinct mapped targets. Only exact pointer chains of equal length reaching both locations qualify. Cycles, holes and incidental matches are discarded. No offsets are inferred.
 
-Use `cheat-star --session --pid PID` for a read-only Linux session or try this example from the source directory with a fresh output filename.
+Use `cheat-star --session --pid PID` for a read-only Linux session, `cheat-star --session --launch -- PROGRAM [ARGS...]` to launch and own a direct child process, or add `--allow-write` to explicitly enable live `{"op":"write",...}` (`address` + `kind` + `value`, `address` + `hex`, or `entry` + `value`), `{"op":"freeze","entry":0,"value":"777"}`, and `{"op":"unfreeze"}` (or `{"op":"unfreeze","entry":0}`) commands. Offline `--image` sessions remain read-only. By default, live writes target only private, non-executable writable mappings (`rw-p`), excluding executable (`rwxp`) and shared (`rw-s`) regions unless `WritePolicy::AllWritable` is explicitly requested via the library API. Entry text writes (`Utf8` / `Utf16`) reject embedded NULs, require the encoded length to fit within the watch's byte length, and zero-pad unused trailing bytes to the full fixed slot so shorter strings never leave stale tail characters. `{"op":"watch","entry":0}` returns `address`, `value` (formatted for display), and `editable` (the lossless input string for `write` and `freeze`, preserving full fixed-point precision on whole-number displays and stripping trailing NUL padding on fixed-width strings). You can also try this example from the source directory with a fresh output filename.
 
 ```sh
 cheat-star --session --image tests/fixtures/bytes.json <<'JSON'
@@ -692,7 +692,7 @@ By default, numbers start at addresses aligned to their storage width. If a numb
 
 ### Memory and limits
 
-The scanner runs on a worker thread and searches readable writable mappings, including shared and executable pages. It skips device paths under `/dev/`. Only processes owned by the current user are listed. Linux may deny a read even when the game is visible. Use only with games you are authorized to inspect. No process memory is modified.
+The scanner runs on a worker thread and searches readable writable mappings, including shared and executable pages. It skips device paths under `/dev/`. Only processes owned by the current user are listed. Linux may deny a read even when the game is visible. Use only with games you are authorized to inspect. Sessions attach read-only by default and scanning never modifies process memory; live writes and value freezing require explicit opt-in (the desktop **Enable writes** toggle or CLI `--allow-write` with `--pid` or `--launch`) and are restricted by default to private non-executable `rw-p` mappings.
 
 The snapshot limit defaults to 512 MiB and can be set up to 4096 MiB. **Unknown initial value** counts eligible mappings. Above the selected limit the Linux scanner uses pagemap to skip private anonymous pages that are neither present nor swapped. It keeps eligible shared and file-backed mappings in full, reports skipped bytes and applies the limit to the retained ranges. **Between** counts pages containing matches when building a page snapshot. A narrow interval can therefore work even in a game with large mappings. The limit covers candidate data per snapshot. The current search, history, overlapping bytes and bookkeeping require additional RAM. The scanner shares unchanged and zero-filled pages when possible. A running game can change its mappings or values during a scan.
 
@@ -728,10 +728,10 @@ cargo test --locked --release --no-default-features --test linux_child
 Cargo builds [cheat-star-fixture](tests/fixtures/scan_target.rs) from the source archive. The AppImage excludes the helper. Each live test starts a new child, checks the PID, pointer size and hexadecimal field addresses in its first JSON line and waits for one reply per command. No delays or game files are required.
 
 - `READ field` returns the decimal value of a numeric field. `SET field value`, `INC field value` and `DEC field value` update that field inside the child. For `INC` and `DEC`, the defaults are `score` and 1.
-- `REPOINT` switches the two-step chain between `score` and `reserve`. `TOUCH` increments `score`. `QUIT` exits after acknowledgement. EOF also stops the child.
+- `REPOINT` switches the two-step chain between `score` and `reserve`. `TOUCH` increments `score`. `DECAY` starts a background thread that decrements `score` and `reserve` every ~5 ms until `STOP_DECAY` or `QUIT`. `QUIT` exits after acknowledgement. EOF also stops the child.
 - Successful commands other than `READ` return `OK`. Unknown fields, malformed inputs, overflow and non-finite results return `ERR`.
 
-The parent opens the child in read-only mode. A restrictive CI environment can still deny access to `/proc`. That fails the test explicitly. Tests for the game-specific profile remain opt-in.
+Sessions open targets in read-only mode by default, while live write and freeze tests explicitly opt in to writable access (restricted by default to private non-executable `rw-p` mappings, matching the desktop **Enable writes** toggle and CLI `--launch --allow-write` / `--pid --allow-write`). A restrictive CI environment can still deny access to `/proc`. That fails the test explicitly. Tests for the game-specific profile remain opt-in.
 
 ## Dominions 6 live monitor
 

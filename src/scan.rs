@@ -1,7 +1,7 @@
-//! Read-only value scans of same-user Linux games.
+//! Value scans and explicit opt-in memory access for same-user Linux games.
 use anyhow::{Context, Result, ensure};
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::ErrorKind,
     ops::Range,
     os::unix::fs::MetadataExt,
@@ -10,6 +10,12 @@ use std::{
 
 const BLOCK: usize = 256 * 1024;
 const MAX_HITS: usize = 1_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessMode {
+    ReadOnly,
+    ReadWrite,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Process {
@@ -99,13 +105,33 @@ impl Process {
     }
 
     pub fn attach(&self) -> Result<Session> {
+        self.attach_mode(AccessMode::ReadOnly)
+    }
+
+    pub fn attach_writable(&self) -> Result<Session> {
+        self.attach_mode(AccessMode::ReadWrite)
+    }
+
+    pub fn attach_writable_with_policy(&self, policy: WritePolicy) -> Result<Session> {
+        Ok(self.attach_writable()?.with_write_policy(policy))
+    }
+
+    pub fn attach_mode(&self, mode: AccessMode) -> Result<Session> {
         self.check()?;
-        let memory = File::open(format!("/proc/{}/mem", self.pid))
+        let mut options = OpenOptions::new();
+        options.read(true);
+        if mode == AccessMode::ReadWrite {
+            options.write(true);
+        }
+        let memory = options
+            .open(format!("/proc/{}/mem", self.pid))
             .map_err(|e| access::classify(e.into()))?;
         self.check()?;
         Ok(Session {
             process: self.clone(),
             memory,
+            mode,
+            write_policy: WritePolicy::default(),
             watch_maps: Default::default(),
         })
     }
@@ -113,14 +139,20 @@ impl Process {
 
 mod access;
 mod chains;
+mod freeze;
+mod launch;
 pub use access::AccessError;
 pub use chains::Chain;
+pub use freeze::{FreezeStatus, Freezer};
+pub use launch::Launched;
 mod pagemap;
 mod query;
 pub use offline::Request;
 pub use query::{Match, Matches};
 mod source;
 use source::Source;
+mod write;
+pub use write::{MAX_WRITE, WritePolicy};
 mod baseline;
 pub mod memory;
 pub(crate) mod offline;
@@ -277,6 +309,15 @@ fn mappings(maps: &str, inspect: bool) -> Vec<Range<u64>> {
         .map(|r| r.span)
         .collect()
 }
+pub(super) fn writable_ranges(maps: &str, policy: WritePolicy) -> Vec<Range<u64>> {
+    readable(maps)
+        .filter(|r| match policy {
+            WritePolicy::PrivateData => r.permissions == "rw-p",
+            WritePolicy::AllWritable => r.flags & 2 != 0,
+        })
+        .map(|r| r.span)
+        .collect()
+}
 
 #[derive(Clone, Debug)]
 pub struct Region {
@@ -344,11 +385,30 @@ pub struct Session {
     process: Process,
     // Pin the original address space across filters, including after PID reuse.
     memory: File,
+    mode: AccessMode,
+    write_policy: WritePolicy,
     watch_maps: std::sync::Mutex<Option<std::sync::Arc<resolve::WatchMaps>>>,
 }
 impl Session {
     pub fn process(&self) -> &Process {
         &self.process
+    }
+
+    pub fn mode(&self) -> AccessMode {
+        self.mode
+    }
+
+    pub fn is_writable(&self) -> bool {
+        self.mode == AccessMode::ReadWrite
+    }
+
+    pub fn write_policy(&self) -> WritePolicy {
+        self.write_policy
+    }
+
+    pub fn with_write_policy(mut self, policy: WritePolicy) -> Self {
+        self.write_policy = policy;
+        self
     }
 
     /// Only direct, user-selected values inside eligible game data mappings.

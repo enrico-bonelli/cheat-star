@@ -32,6 +32,54 @@ pub fn tr(s: &str) -> &str {
         }
         "No readable mappings" => "Nessuna regione leggibile",
         "No writable regions" => "Nessuna regione scrivibile",
+        "Session is read-only. Enable writes explicitly." => {
+            "Sessione in sola lettura. Abilita esplicitamente le scritture."
+        }
+        "Permission denied reading game memory" => "Accesso alla memoria negato",
+        "Game no longer available" => "Processo terminato",
+        "Process changed. Select the game again." => {
+            "Il processo è cambiato. Selezionalo di nuovo."
+        }
+        "Scan cancelled" => "Scansione annullata",
+        "Writable" => "Scrivibile",
+        "Attaching…" => "Collegamento…",
+        "Enable writes" => "Abilita scritture",
+        "Switch to read-only" => "Torna a sola lettura",
+        "Re-attach read-only and stop active freezes" => {
+            "Ricollega in sola lettura e interrompi i blocchi attivi"
+        }
+        "Re-attach with write access to edit or freeze live values" => {
+            "Ricollega in scrittura per modificare o bloccare i valori attivi"
+        }
+        "Unfreeze all" => "Sblocca tutto",
+        "Write" => "Scrivi",
+        "Freeze" => "Blocca",
+        "Unfreeze" => "Sblocca",
+        "New value" => "Nuovo valore",
+        "Enable writes on the connected process first" => {
+            "Abilita prima le scritture sul processo collegato"
+        }
+        "Enter a value first" => "Inserisci prima un valore",
+        "Enter or watch a value first" => "Inserisci o monitora prima un valore",
+        "Byte" => "Byte",
+        "Write byte" => "Scrivi byte",
+        "Write value" => "Scrivi valore",
+        "Typed value" => "Valore tipizzato",
+        "Expected hexadecimal byte" => "Inserisci un byte esadecimale",
+        "Expected hexadecimal byte pairs" => "Inserisci coppie di cifre esadecimali",
+        "Expected at least one byte" => "Inserisci almeno un byte",
+        "Hexadecimal input requires an integer record" => {
+            "L’input esadecimale richiede un tipo intero"
+        }
+        "Invalid hexadecimal value" => "Valore esadecimale non valido",
+        "Hexadecimal value exceeds record width" => {
+            "Il valore esadecimale supera la dimensione della voce"
+        }
+        "Text value cannot contain embedded NUL" => {
+            "Il testo non può contenere caratteri NUL interni"
+        }
+        "Freeze limit reached" => "Limite di valori bloccati raggiunto",
+        "Freezer is stopped" => "Blocco valori interrotto",
         "No populated pages" => "Nessuna pagina presente o in swap",
         "Offline scan work limit exceeded" => "Limite di lavoro della ricerca superato",
         "Offline scan exceeds 16384 results" => "La ricerca supera 16384 risultati",
@@ -436,6 +484,7 @@ pub fn tr(s: &str) -> &str {
         "Clear history" => "Svuota cronologia",
         "Select a game first" => "Seleziona prima un gioco",
         "Scan already running" => "Scansione già in corso",
+        "Switching process access mode" => "Cambio modalità di accesso in corso",
         "Use the same type and alignment for Next scan" => {
             "Mantieni tipo e allineamento per la scansione successiva"
         }
@@ -653,6 +702,21 @@ mod tests {
             assert_eq!(
                 diagnostic("4 bytes · unsigned · symbol or module base"),
                 "4 byte · senza segno · simbolo o modulo base"
+            );
+            let partial = anyhow::Error::new(cheat_star::scan::AccessError::Closed).context(
+                cheat_star::scan::AccessError::PartialWrite {
+                    address: 0x1000,
+                    written: 3,
+                    total: 8,
+                },
+            );
+            assert_eq!(
+                engine(&partial),
+                "Scrittura parziale a 1000: scritti 3 di 8 byte"
+            );
+            assert_eq!(
+                diagnostic(&format!("{partial:#}")),
+                "Scrittura parziale a 1000: scritti 3 di 8 byte: Processo terminato"
             );
             assert_eq!(
                 with_language(Language::English, || tr("Open table")),

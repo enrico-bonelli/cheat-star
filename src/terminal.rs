@@ -3,19 +3,65 @@
 use anyhow::{Context, Result, ensure};
 use cheat_star::{
     Table,
-    scan::{Filter, Kind, Matches, MemoryImage, Process, Progress, Request, Session, Snapshot},
+    scan::{
+        AccessError, AccessMode, Filter, Freezer, Kind, Launched, Matches, MemoryImage, Process,
+        Progress, Request, Session, Snapshot,
+    },
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    ffi::OsString,
     io::{self, BufRead, Read, Write},
     path::PathBuf,
+    sync::Arc,
 };
+
+pub enum Start {
+    Image(PathBuf),
+    Pid {
+        pid: u32,
+        allow_write: bool,
+    },
+    Launch {
+        program: OsString,
+        args: Vec<OsString>,
+        allow_write: bool,
+    },
+}
+
+enum OwnedChild {
+    Launched(Launched),
+    #[cfg(test)]
+    FailStop(&'static str),
+}
+
+impl OwnedChild {
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Launched(child) => Some(child.pid()),
+            #[cfg(test)]
+            Self::FailStop(_) => None,
+        }
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        match self {
+            Self::Launched(child) => child.stop(),
+            #[cfg(test)]
+            Self::FailStop(message) => anyhow::bail!("{message}"),
+        }
+    }
+}
 
 enum Target {
     Image(MemoryImage),
-    Linux(Session),
+    Linux {
+        session: Arc<Session>,
+        launched: Option<OwnedChild>,
+    },
 }
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
@@ -56,60 +102,151 @@ enum Command {
     Watch {
         entry: usize,
     },
+    Write {
+        address: Option<u64>,
+        kind: Option<Kind>,
+        value: Option<String>,
+        hex: Option<String>,
+        entry: Option<usize>,
+    },
+    Freeze {
+        entry: usize,
+        value: String,
+    },
+    Unfreeze {
+        entry: Option<usize>,
+    },
     Save {
         path: PathBuf,
     },
     Disconnect,
     Quit,
 }
+
 #[derive(Default)]
 struct State {
+    allow_write: bool,
     target: Option<Target>,
+    freezer: Option<Freezer>,
     table: Option<Table>,
     snapshot: Option<Snapshot>,
     matches: Option<Matches>,
 }
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Some(freezer) = self.freezer.take() {
+            freezer.stop();
+        }
+        let _ = self.reset(None);
+    }
+}
+
+fn parse_hex_bytes(input: &str) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    for word in input.split_ascii_whitespace() {
+        ensure!(
+            word.len().is_multiple_of(2) && word.bytes().all(|c| c.is_ascii_hexdigit()),
+            "Expected hexadecimal byte pairs"
+        );
+        for i in (0..word.len()).step_by(2) {
+            data.push(u8::from_str_radix(&word[i..i + 2], 16)?);
+        }
+    }
+    ensure!(!data.is_empty(), "Expected at least one byte");
+    Ok(data)
+}
+
 impl State {
-    fn reset(&mut self, target: Option<Target>) {
+    fn access_mode(&self) -> AccessMode {
+        if self.allow_write {
+            AccessMode::ReadWrite
+        } else {
+            AccessMode::ReadOnly
+        }
+    }
+
+    fn reset(&mut self, target: Option<Target>) -> Result<()> {
+        if let Some(Target::Linux {
+            launched: Some(child),
+            ..
+        }) = &mut self.target
+        {
+            child.stop()?;
+        }
+        if let Some(freezer) = self.freezer.take() {
+            freezer.stop();
+        }
         self.target = target;
         self.snapshot = None;
         self.matches = None;
+        Ok(())
     }
+
     fn run(&mut self, cmd: Command) -> Result<Value> {
         use Command::*;
         let progress = Progress::default();
         let data = self.target.as_ref();
         let target = || data.context("Disconnected");
         let context = match data {
-            Some(Target::Linux(_)) => "linux",
+            Some(Target::Linux { .. }) => "linux",
             Some(Target::Image(_)) => "image",
             None => "disconnected",
         };
         let scan = |before, filter| match target()? {
-            Target::Linux(s) => s.run(before, filter, &progress),
+            Target::Linux { session, .. } => session.run(before, filter, &progress),
             Target::Image(m) => m.scan(before, filter, &progress, 512),
         };
         let document = || self.table.as_ref().context("No open table");
         let snapshot = match cmd {
             Connect { pid, image } => {
+                let mode = self.access_mode();
                 let fresh = match (pid, image) {
-                    (Some(pid), None) => Target::Linux(Process::by_pid(pid)?.attach()?),
+                    (Some(pid), None) => {
+                        let session = Arc::new(Process::by_pid(pid)?.attach_mode(mode)?);
+                        let preserved = match &mut self.target {
+                            Some(Target::Linux { launched, .. })
+                                if launched.as_ref().is_some_and(|l| l.pid() == Some(pid)) =>
+                            {
+                                launched.take()
+                            }
+                            _ => None,
+                        };
+                        Target::Linux {
+                            session,
+                            launched: preserved,
+                        }
+                    }
                     (None, Some(path)) => Target::Image(MemoryImage::open(&path)?),
                     _ => anyhow::bail!("Supply exactly one pid or image"),
                 };
-                self.reset(Some(fresh));
+                self.reset(Some(fresh))?;
                 return self.run(Status);
             }
             Status => {
-                let pid = if let Some(Target::Linux(s)) = data {
-                    s.process().check()?;
-                    Some(s.process().pid)
+                let (pid, writable) = if let Some(Target::Linux { session, .. }) = data {
+                    session.process().check()?;
+                    (Some(session.process().pid), session.is_writable())
                 } else {
-                    None
+                    (None, false)
                 };
-                return Ok(
-                    json!({"context":context,"pid":pid,"entries":self.table.as_ref().map(|t|t.entries.len()),"changed":self.table.as_ref().is_some_and(Table::changed),"snapshot":self.snapshot.is_some(),"query":self.matches.is_some()}),
-                );
+                let freeze_status = self
+                    .freezer
+                    .as_ref()
+                    .map(Freezer::status)
+                    .unwrap_or_default();
+                return Ok(json!({
+                    "context": context,
+                    "pid": pid,
+                    "writable": writable,
+                    "frozen": freeze_status.active,
+                    "freeze_fatal": freeze_status.fatal,
+                    "freeze_errors": freeze_status.errors,
+                    "entries": self.table.as_ref().map(|t| t.entries.len()),
+                    "changed": self.table.as_ref().is_some_and(Table::changed),
+                    "snapshot": self.snapshot.is_some(),
+                    "query": self.matches.is_some(),
+                }));
             }
             Chains {
                 roots,
@@ -132,6 +269,9 @@ impl State {
                 );
                 let t = Table::open(&path)?;
                 let n = t.entries.len();
+                if let Some(freezer) = &self.freezer {
+                    freezer.clear();
+                }
                 self.table = Some(t);
                 return Ok(json!({"entries":n}));
             }
@@ -174,7 +314,7 @@ impl State {
                 };
                 let hits = match target()? {
                     Target::Image(m) => m.query(request, before, &progress)?,
-                    Target::Linux(s) => s.query(request, before, &progress)?,
+                    Target::Linux { session, .. } => session.query(request, before, &progress)?,
                 };
                 let response = json!({"context":context,"count":hits.rows.len(),"matches":hits.rows.iter().take(256).collect::<Vec<_>>()});
                 self.snapshot = None;
@@ -182,8 +322,8 @@ impl State {
                 return Ok(response);
             }
             Add { row, name } => {
-                if let Target::Linux(s) = target()? {
-                    s.process().check()?;
+                if let Target::Linux { session, .. } = target()? {
+                    session.process().check()?;
                 }
                 let hit = self
                     .snapshot
@@ -201,22 +341,106 @@ impl State {
                 let plan = document()?.watch(entry)?;
                 let reading = match target()? {
                     Target::Image(m) => m.observe(&[&plan], &Default::default()),
-                    Target::Linux(s) => s.observe(&[&plan], &Default::default())?,
+                    Target::Linux { session, .. } => {
+                        session.observe(&[&plan], &Default::default())?
+                    }
                 }
                 .remove(0)?;
-                return Ok(
-                    json!({"context":context,"address":reading.location,"value":reading.value}),
-                );
+                return Ok(json!({
+                    "context": context,
+                    "address": reading.location,
+                    "value": reading.value,
+                    "editable": reading.editable,
+                }));
+            }
+            Write {
+                address,
+                kind,
+                value,
+                hex,
+                entry,
+            } => {
+                let Target::Linux { session, .. } = target()? else {
+                    anyhow::bail!("Offline images are read-only")
+                };
+                ensure!(session.is_writable(), AccessError::ReadOnly);
+                let (written_at, written) = match (address, kind, value, hex, entry) {
+                    (Some(at), Some(kind), Some(value), None, None) => {
+                        (at, session.write_value(at, kind, &value)?)
+                    }
+                    (Some(at), None, None, Some(hex), None) => {
+                        let bytes = parse_hex_bytes(&hex)?;
+                        session.write_bytes(at, &bytes)?;
+                        (at, bytes)
+                    }
+                    (None, None, Some(value), None, Some(entry)) => {
+                        let plan = document()?.watch(entry)?;
+                        session.write_watch(&plan, &Default::default(), &value)?
+                    }
+                    _ => anyhow::bail!(
+                        "Supply address with kind and value, address with hex, or entry with value"
+                    ),
+                };
+                return Ok(json!({
+                    "context": context,
+                    "address": written_at,
+                    "bytes": written.len(),
+                }));
+            }
+            Freeze { entry, value } => {
+                let Target::Linux { session, .. } = target()? else {
+                    anyhow::bail!("Offline images are read-only")
+                };
+                ensure!(session.is_writable(), AccessError::ReadOnly);
+                let plan = document()?.watch(entry)?;
+                let session = session.clone();
+                if self
+                    .freezer
+                    .as_ref()
+                    .is_some_and(|f| f.status().fatal.is_some())
+                    && let Some(old) = self.freezer.take()
+                {
+                    old.stop();
+                }
+                let freezer = match &self.freezer {
+                    Some(f) => f,
+                    None => self
+                        .freezer
+                        .insert(Freezer::new(session, Freezer::DEFAULT_INTERVAL)?),
+                };
+                freezer.set(entry, plan, value.clone())?;
+                return Ok(json!({
+                    "entry": entry,
+                    "frozen": freezer.len(),
+                    "value": value,
+                }));
+            }
+            Unfreeze { entry } => {
+                let frozen = if let Some(freezer) = &self.freezer {
+                    match entry {
+                        Some(id) => {
+                            freezer.remove(id);
+                        }
+                        None => freezer.clear(),
+                    }
+                    freezer.len()
+                } else {
+                    0
+                };
+                return Ok(json!({"frozen": frozen}));
             }
             Save { path } => {
                 self.table = Some(document()?.save_copy(&path)?);
                 return Ok(json!({"saved":true}));
             }
             Disconnect => {
-                self.reset(None);
+                self.reset(None)?;
                 return Ok(json!({"context":"disconnected"}));
             }
-            Quit => return Ok(json!({"quit":true})),
+            Quit => {
+                self.reset(None)?;
+                return Ok(json!({"quit":true}));
+            }
         };
         let rows: Vec<_> = snapshot
             .hits()
@@ -234,17 +458,52 @@ impl State {
         Ok(answer)
     }
 }
-pub fn session(mode: &str, arg: PathBuf) -> Result<()> {
-    let target = match mode {
-        "--image" => Target::Image(MemoryImage::open(&arg)?),
-        "--pid" => Target::Linux(
-            Process::by_pid(arg.to_str().context("Expected PID")?.parse()?)?.attach()?,
-        ),
-        _ => anyhow::bail!("Expected --pid PID or --image IMAGE.json"),
+
+pub fn session(start: Start) -> Result<()> {
+    let (allow_write, target) = match start {
+        Start::Image(path) => (false, Target::Image(MemoryImage::open(&path)?)),
+        Start::Pid { pid, allow_write } => {
+            let mode = if allow_write {
+                AccessMode::ReadWrite
+            } else {
+                AccessMode::ReadOnly
+            };
+            (
+                allow_write,
+                Target::Linux {
+                    session: Arc::new(Process::by_pid(pid)?.attach_mode(mode)?),
+                    launched: None,
+                },
+            )
+        }
+        Start::Launch {
+            program,
+            args,
+            allow_write,
+        } => {
+            let mode = if allow_write {
+                AccessMode::ReadWrite
+            } else {
+                AccessMode::ReadOnly
+            };
+            let launched = Launched::command(&program, &args)?;
+            let session = Arc::new(launched.attach_mode(mode)?);
+            (
+                allow_write,
+                Target::Linux {
+                    session,
+                    launched: Some(OwnedChild::Launched(launched)),
+                },
+            )
+        }
     };
     let mut state = State {
+        allow_write,
         target: Some(target),
-        ..Default::default()
+        freezer: None,
+        table: None,
+        snapshot: None,
+        matches: None,
     };
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
@@ -258,15 +517,14 @@ pub fn session(mode: &str, arg: PathBuf) -> Result<()> {
         let done = matches!(cmd, Ok(Command::Quit));
         let result = cmd.map_err(anyhow::Error::from).and_then(|c| state.run(c));
         let reply = result.unwrap_or_else(|e| {
-            use cheat_star::scan::AccessError;
             let code = e
                 .downcast_ref::<AccessError>()
                 .map(AccessError::code)
                 .unwrap_or("request");
-            if let Some(Target::Linux(session)) = &state.target
+            if let Some(Target::Linux { session, .. }) = &state.target
                 && session.process().check().is_err()
             {
-                state.reset(None);
+                let _ = state.reset(None);
             }
             json!({"error":format!("{e:#}"),"code":code})
         });
@@ -276,5 +534,104 @@ pub fn session(mode: &str, arg: PathBuf) -> Result<()> {
             break;
         }
     }
+    state.reset(None)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failing_state(message: &'static str) -> (State, Launched) {
+        let child = Launched::command("cat", &[]).unwrap();
+        let session = Arc::new(child.attach().unwrap());
+        let mut state = State {
+            allow_write: false,
+            target: Some(Target::Linux {
+                session,
+                launched: Some(OwnedChild::FailStop(message)),
+            }),
+            freezer: None,
+            table: None,
+            snapshot: None,
+            matches: None,
+        };
+        state
+            .run(Command::First {
+                kind: Kind::I32,
+                value: None,
+                high: None,
+            })
+            .unwrap();
+        assert!(state.snapshot.is_some());
+        (state, child)
+    }
+
+    #[test]
+    fn disconnect_quit_and_connect_propagate_child_stop_errors_while_drop_ignores_them() {
+        let (mut state, mut child) = failing_state("stop failed on disconnect");
+        let pid = child.pid();
+        let before_count = state.snapshot.as_ref().unwrap().count();
+        let err = state.run(Command::Disconnect).unwrap_err();
+        assert!(format!("{err:#}").contains("stop failed on disconnect"));
+        assert!(matches!(
+            &state.target,
+            Some(Target::Linux { session, launched: Some(_) }) if session.process().pid == pid
+        ));
+        assert_eq!(
+            state.snapshot.as_ref().map(Snapshot::count),
+            Some(before_count)
+        );
+        let status = state.run(Command::Status).unwrap();
+        assert_eq!(status["context"], "linux");
+        assert_eq!(status["pid"], pid);
+        assert_eq!(status["snapshot"], true);
+        drop(state);
+        child.stop().unwrap();
+
+        let (mut state, mut child) = failing_state("stop failed on quit");
+        let pid = child.pid();
+        let before_count = state.snapshot.as_ref().unwrap().count();
+        let err = state.run(Command::Quit).unwrap_err();
+        assert!(format!("{err:#}").contains("stop failed on quit"));
+        assert!(matches!(
+            &state.target,
+            Some(Target::Linux { session, launched: Some(_) }) if session.process().pid == pid
+        ));
+        assert_eq!(
+            state.snapshot.as_ref().map(Snapshot::count),
+            Some(before_count)
+        );
+        drop(state);
+        child.stop().unwrap();
+
+        let (mut state, mut child) = failing_state("stop failed on connect");
+        let pid = child.pid();
+        let before_count = state.snapshot.as_ref().unwrap().count();
+        let err = state
+            .run(Command::Connect {
+                pid: None,
+                image: Some(PathBuf::from("tests/fixtures/bytes.json")),
+            })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("stop failed on connect"));
+        assert!(matches!(
+            &state.target,
+            Some(Target::Linux { session, launched: Some(_) }) if session.process().pid == pid
+        ));
+        assert_eq!(
+            state.snapshot.as_ref().map(Snapshot::count),
+            Some(before_count)
+        );
+        let status = state.run(Command::Status).unwrap();
+        assert_eq!(status["context"], "linux");
+        assert_eq!(status["pid"], pid);
+        assert_eq!(status["snapshot"], true);
+        drop(state);
+        child.stop().unwrap();
+
+        let (state, mut child) = failing_state("stop failed on drop");
+        drop(state);
+        child.stop().unwrap();
+    }
 }

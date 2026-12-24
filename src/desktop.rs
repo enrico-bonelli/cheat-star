@@ -27,6 +27,7 @@ use eframe::egui::{
 
 const EXAMPLE: &str = include_str!("../examples/tour.CT");
 const ACCENT: Color32 = Color32::from_rgb(93, 224, 192);
+const AMBER: Color32 = Color32::from_rgb(255, 190, 94);
 const MUTED: Color32 = Color32::from_rgb(152, 167, 187);
 const SURFACE: Color32 = Color32::from_rgb(26, 33, 45);
 const INK: Color32 = Color32::from_rgb(17, 23, 33);
@@ -268,11 +269,17 @@ impl App {
         };
         match doc.table.save_copy(&path) {
             Ok(table) => {
+                let old_keys: Vec<_> = doc
+                    .table
+                    .entries
+                    .iter()
+                    .map(cheat_star::Entry::key)
+                    .collect();
                 self.settings.remember(&path);
                 doc.path = Some(path);
                 doc.table = table;
                 doc.organization = Default::default();
-                doc.watches.revalidate(&doc.table);
+                doc.watches.rekey(&old_keys, &doc.table);
                 self.error = None;
             }
             Err(err) => {
@@ -555,7 +562,12 @@ impl App {
                 if active {
                     doc.organization.shortcuts(&ctx);
                 }
-                doc.draw(&mut panes.table, find, &self.live, active);
+                doc.draw(
+                    &mut panes.table,
+                    find,
+                    &self.live,
+                    active && !self.scanner.viewer.is_open(),
+                );
                 if let Some(command) = doc.organization.pending.take() {
                     if let Err(err) = doc.execute_command(command) {
                         self.error = Some(i18n::engine(&err));

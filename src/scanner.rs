@@ -3,11 +3,13 @@ mod controls;
 mod flow;
 mod keyboard;
 mod range;
-use super::{ACCENT, INK, MUTED, watch};
+use super::{ACCENT, AMBER, INK, MUTED, watch};
 use crate::desktop::i18n::tr;
 use anyhow::{Context, Result};
 use cheat_star::Record;
-use cheat_star::scan::{Filter, Kind, Process, Progress, ScanOptions, Session, Snapshot};
+use cheat_star::scan::{
+    AccessMode, Filter, Kind, Process, Progress, ScanOptions, Session, Snapshot,
+};
 use eframe::egui::{self, Button, Color32, RichText, ScrollArea, TextEdit, Ui, vec2};
 use std::collections::{BTreeSet, VecDeque};
 use std::{
@@ -180,6 +182,8 @@ pub(super) struct Scanner {
     last_check: Option<Instant>,
     checking: super::sampling::Pending<()>,
     estimating: super::sampling::Pending<u64>,
+    attaching: super::sampling::Pending<Session>,
+    switching: Option<(Process, AccessMode)>,
     games: Vec<Process>,
     search: String,
     selected: Option<Process>,
@@ -239,7 +243,7 @@ impl Scanner {
     }
 
     pub fn busy(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.switching.is_some()
     }
 
     pub fn transferred(&mut self, single: Option<usize>) {
@@ -264,6 +268,8 @@ impl Scanner {
         self.last_check = None;
         self.checking.invalidate();
         self.estimating.invalidate();
+        self.attaching.invalidate();
+        self.switching = None;
         self.session = None;
         self.viewer = Default::default();
         self.results = None;
@@ -361,6 +367,10 @@ impl Scanner {
         let process = self.selected.as_ref().context(tr("Select a game first"))?;
         anyhow::ensure!(self.job.is_none(), tr("Scan already running"));
         anyhow::ensure!(
+            self.switching.is_none(),
+            tr("Switching process access mode")
+        );
+        anyhow::ensure!(
             first || self.can_refine(),
             tr("Use the same type and alignment for Next scan")
         );
@@ -423,8 +433,39 @@ impl Scanner {
         Ok(())
     }
 
+    fn poll_attach(&mut self, ctx: &egui::Context) {
+        let Some((process, mode)) = self.switching.clone() else {
+            return;
+        };
+        let Some(result) = self
+            .attaching
+            .poll(ctx, || move || process.attach_mode(mode))
+        else {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        };
+        self.switching = None;
+        match result {
+            Ok(reattached) => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.process() == reattached.process())
+                {
+                    self.checking.invalidate();
+                    self.last_check = None;
+                    self.session = Some(Arc::new(reattached));
+                    self.error = None;
+                }
+            }
+            Err(err) => self.error = Some(crate::desktop::i18n::engine(&err)),
+        }
+    }
+
     pub fn poll(&mut self, ui: &Ui) {
+        self.poll_attach(ui.ctx());
         if self.job.is_none()
+            && self.switching.is_none()
             && let Some(session) = &self.session
         {
             let interval = Duration::from_secs(1);
@@ -619,13 +660,52 @@ impl Scanner {
             .id_salt("scanner-options")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let writable = self.session.as_ref().is_some_and(|s| s.is_writable());
                 ui.horizontal(|ui| {
                     ui.heading(tr("Value scanner"));
                     if self.history.is_empty() || ui.available_width() > 188. {
-                        ui.colored_label(ACCENT, tr("Read only"));
+                        if writable {
+                            ui.colored_label(AMBER, tr("Writable"));
+                        } else {
+                            ui.colored_label(ACCENT, tr("Read only"));
+                        }
                     }
                     self.history_menu(ui);
                 });
+                if let Some(session) = self.session.as_ref().cloned() {
+                    ui.horizontal_wrapped(|ui| {
+                        let switching = self.switching.is_some();
+                        let label = if switching {
+                            tr("Attaching…")
+                        } else if writable {
+                            tr("Switch to read-only")
+                        } else {
+                            tr("Enable writes")
+                        };
+                        let hint = if writable {
+                            tr("Re-attach read-only and stop active freezes")
+                        } else {
+                            tr("Re-attach with write access to edit or freeze live values")
+                        };
+                        if ui
+                            .add_enabled(!self.busy(), Button::new(label))
+                            .on_hover_text(hint)
+                            .clicked()
+                        {
+                            let next_mode = if writable {
+                                AccessMode::ReadOnly
+                            } else {
+                                AccessMode::ReadWrite
+                            };
+                            self.switching = Some((session.process().clone(), next_mode));
+                            self.attaching.invalidate();
+                            self.poll_attach(ui.ctx());
+                        }
+                        if switching {
+                            ui.spinner();
+                        }
+                    });
+                }
                 self.controls(ui);
                 if ui
                     .add_enabled(!self.busy(), Button::new(tr("Range scan")))

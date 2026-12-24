@@ -50,24 +50,6 @@ pub(super) fn encode(
 }
 
 pub(super) fn hex(kind: Kind, input: &str) -> Result<Vec<u8>> {
-    if matches!(kind, Kind::F32 | Kind::F64) || kind.fixed_decimals().is_some() {
-        return Err(Error::runtime(
-            "Hexadecimal input requires an integer record",
-        ));
-    }
-    let raw = input.trim();
-    let hex = raw
-        .strip_prefix("0x")
-        .or_else(|| raw.strip_prefix("0X"))
-        .or_else(|| raw.strip_prefix('$'))
-        .unwrap_or(raw);
-    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::runtime("Invalid hexadecimal value"));
-    }
-    let n = u64::from_str_radix(hex, 16).map_err(Error::external)?;
-    let width = kind.width();
-    if width < 8 && n >= 1u64 << (width * 8) {
-        return Err(Error::runtime("Hexadecimal value exceeds record width"));
-    }
-    Ok(n.to_le_bytes()[..width].to_vec())
+    kind.encode_hex(input)
+        .map_err(|err| Error::runtime(err.to_string()))
 }

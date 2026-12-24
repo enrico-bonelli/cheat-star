@@ -1,8 +1,9 @@
 use crate::desktop::i18n::tr;
-use crate::desktop::{ACCENT, MUTED, primary};
+use crate::desktop::{ACCENT, AMBER, MUTED, primary};
+use anyhow::{Context, ensure};
 use cheat_star::{
     Address, Record, Table,
-    scan::{Kind, Reading, Session, Watch},
+    scan::{AccessError, Freezer, Kind, Process, Reading, Session, Watch},
 };
 use eframe::egui::{self, Color32, Ui};
 use std::{
@@ -23,7 +24,13 @@ struct Item {
 pub struct Watches {
     pending: super::sampling::Pending<Vec<anyhow::Result<Reading>>>,
     session: Weak<Session>,
+    process: Option<Process>,
     items: BTreeMap<usize, Item>,
+    freezer: Option<Freezer>,
+    freeze_error: Option<String>,
+    edit_key: Option<usize>,
+    edit_value: String,
+    write_error: Option<String>,
     symbols: BTreeMap<String, u64>,
     symbol_input: (String, String),
     last: Option<Instant>,
@@ -34,10 +41,25 @@ impl Watches {
     pub fn bind(&mut self, session: Option<&Arc<Session>>) {
         let next = session.map(Arc::downgrade).unwrap_or_default();
         if !self.session.ptr_eq(&next) {
-            *self = Self {
-                session: next,
-                ..Default::default()
-            };
+            if let Some(freezer) = self.freezer.take() {
+                freezer.stop();
+            }
+            self.freeze_error = None;
+            self.write_error = None;
+            let same_process =
+                self.process.is_some() && self.process.as_ref() == session.map(|s| s.process());
+            if same_process {
+                self.session = next;
+                self.pending.invalidate();
+                self.last = None;
+                self.error = None;
+            } else {
+                *self = Self {
+                    session: next,
+                    process: session.map(|s| s.process().clone()),
+                    ..Default::default()
+                };
+            }
         }
     }
 
@@ -61,7 +83,7 @@ impl Watches {
     }
 
     pub fn remap(&mut self, old_keys: &[usize], table: &Table) {
-        if self.items.is_empty() {
+        if self.items.is_empty() && self.freezer.is_none() {
             return;
         }
         let mut by_key: BTreeMap<_, _> = std::mem::take(&mut self.items)
@@ -72,6 +94,28 @@ impl Watches {
             if let Some(item) = by_key.remove(&entry.key()) {
                 self.items.insert(i, item);
             }
+        }
+        if let Some(edit_key) = self.edit_key
+            && !table.entries.iter().any(|e| e.key() == edit_key)
+        {
+            self.edit_key = None;
+        }
+        self.revalidate(table);
+    }
+
+    /// Re-key frozen entries and inspector edit state when a table is re-parsed
+    /// in place (e.g. `save_copy`), preserving row positions across fresh entry keys.
+    pub fn rekey(&mut self, old_keys: &[usize], table: &Table) {
+        let key_map: BTreeMap<usize, usize> = old_keys
+            .iter()
+            .copied()
+            .zip(table.entries.iter().map(cheat_star::Entry::key))
+            .collect();
+        if let Some(freezer) = &self.freezer {
+            freezer.remap(&key_map);
+        }
+        if let Some(edit_key) = self.edit_key {
+            self.edit_key = key_map.get(&edit_key).copied();
         }
         self.revalidate(table);
     }
@@ -100,12 +144,81 @@ impl Watches {
         self.items.contains_key(&index)
     }
 
+    pub fn is_frozen(&self, key: usize) -> bool {
+        self.freezer.as_ref().is_some_and(|f| f.contains(key))
+    }
+
+    pub fn frozen_value(&self, key: usize) -> Option<String> {
+        self.freezer.as_ref().and_then(|f| f.value(key))
+    }
+
+    pub fn frozen_count(&self) -> usize {
+        self.freezer.as_ref().map_or(0, Freezer::len)
+    }
+
+    pub fn freeze(&mut self, key: usize, plan: Watch, value: String) -> anyhow::Result<()> {
+        let session = self.session.upgrade().context("Disconnected")?;
+        ensure!(session.is_writable(), AccessError::ReadOnly);
+        if self
+            .freezer
+            .as_ref()
+            .is_some_and(|f| f.status().fatal.is_some())
+            && let Some(old) = self.freezer.take()
+        {
+            old.stop();
+        }
+        let freezer = match &self.freezer {
+            Some(f) => f,
+            None => {
+                let f = Freezer::new(session, Freezer::DEFAULT_INTERVAL)?;
+                f.set_symbols(self.symbols.clone());
+                self.freezer.insert(f)
+            }
+        };
+        freezer.set(key, plan, value)?;
+        self.freeze_error = None;
+        self.pending.invalidate();
+        self.last = None;
+        Ok(())
+    }
+
+    pub fn unfreeze(&mut self, key: usize) {
+        if let Some(freezer) = &self.freezer {
+            freezer.remove(key);
+        }
+    }
+
+    pub fn unfreeze_all(&mut self) {
+        if let Some(freezer) = self.freezer.take() {
+            freezer.stop();
+        }
+        self.freeze_error = None;
+    }
+
+    pub fn write_live(&mut self, key: usize, plan: &Watch, value: &str) -> anyhow::Result<()> {
+        let session = self.session.upgrade().context("Disconnected")?;
+        if let Some(freezer) = &self.freezer
+            && freezer.contains(key)
+        {
+            freezer.set(key, plan.clone(), value.to_owned())?;
+        } else {
+            session.write_watch(plan, &self.symbols, value)?;
+        }
+        self.pending.invalidate();
+        self.last = None;
+        Ok(())
+    }
+
     pub fn reading(&self, index: usize) -> Option<&Reading> {
         self.items.get(&index)?.reading.as_ref()?.as_ref().ok()
     }
 
     pub fn value(&self, index: usize) -> Option<&str> {
         self.reading(index).map(|r| r.value.as_str())
+    }
+
+    pub fn editable(&self, index: usize) -> Option<&str> {
+        self.reading(index).map(|r| r.editable.as_str())
     }
 
     pub fn status_text(&self, index: usize) -> Option<&'static str> {
@@ -121,9 +234,33 @@ impl Watches {
         // A parent edit can invalidate multiple relative descendants.
         self.items
             .retain(|i, item| table.watch(*i).is_ok_and(|plan| plan == item.plan));
+        if let Some(freezer) = &self.freezer {
+            let valid: BTreeMap<usize, Watch> = table
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, entry)| table.watch(i).ok().map(|plan| (entry.key(), plan)))
+                .collect();
+            freezer.retain(|key, plan| valid.get(&key).is_some_and(|p| p == plan));
+        }
     }
 
     pub fn tick(&mut self, ui: &Ui) {
+        if let Some(freezer) = &self.freezer {
+            let status = freezer.status();
+            if let Some(fatal) = status.fatal {
+                if let Some(old) = self.freezer.take() {
+                    old.stop();
+                }
+                let err = crate::desktop::i18n::diagnostic(&fatal);
+                self.freeze_error = Some(localized_format!(
+                    "Freezing stopped. {err}",
+                    "Blocco valori interrotto. {err}"
+                ));
+            } else if status.active > 0 {
+                ui.ctx().request_repaint_after(INTERVAL);
+            }
+        }
         let Some(session) = self.session.upgrade() else {
             return;
         };
@@ -155,6 +292,7 @@ impl Watches {
             }
             Err(err) => {
                 self.items.clear();
+                self.unfreeze_all();
                 let err = crate::desktop::i18n::engine(&err);
                 self.error = Some(localized_format!(
                     "Monitoring stopped. {err:#}",
@@ -179,16 +317,30 @@ impl Watches {
                     self.items.len()
                 ),
             );
+            let frozen = self.frozen_count();
+            if frozen > 0 {
+                ui.colored_label(
+                    AMBER,
+                    localized_format!("{frozen} frozen", "{frozen} bloccati"),
+                );
+                if ui.small_button(tr("Unfreeze all")).clicked() {
+                    self.unfreeze_all();
+                }
+            }
             if self.items.len() == LIMIT {
                 ui.small(tr(
                     "Watch limit reached. Other entries are saved without monitoring.",
                 ));
             }
-            if !self.items.is_empty() && ui.small_button(tr("Stop all")).clicked() {
+            if (!self.items.is_empty() || frozen > 0) && ui.small_button(tr("Stop all")).clicked() {
                 self.items.clear();
+                self.unfreeze_all();
                 self.pending.invalidate();
                 self.last = None;
             }
+        }
+        if let Some(err) = &self.freeze_error {
+            ui.colored_label(Color32::LIGHT_RED, err);
         }
     }
 
@@ -217,8 +369,38 @@ impl Watches {
         true
     }
 
-    pub fn menu(&mut self, ui: &mut Ui, index: usize, address: Watch) {
-        if self.session.upgrade().is_some() && self.toggle_button(ui, index, address) {
+    pub fn menu(&mut self, ui: &mut Ui, index: usize, key: usize, address: Watch) {
+        let Some(session) = self.session.upgrade() else {
+            return;
+        };
+        if self.toggle_button(ui, index, address.clone()) {
+            ui.close();
+            return;
+        }
+        let writable = session.is_writable();
+        let frozen = self.is_frozen(key);
+        let label = if frozen { tr("Unfreeze") } else { tr("Freeze") };
+        let candidate = self.editable(index).map(str::to_owned);
+        let enabled = writable && (frozen || candidate.is_some());
+        let hint = if !writable {
+            tr("Enable writes on the connected process first")
+        } else {
+            tr("Enter or watch a value first")
+        };
+        if ui
+            .add_enabled(enabled, egui::Button::new(label))
+            .on_disabled_hover_text(hint)
+            .clicked()
+        {
+            if frozen {
+                self.unfreeze(key);
+            } else if let Some(val) = candidate {
+                if let Err(err) = self.freeze(key, address, val) {
+                    self.write_error = Some(crate::desktop::i18n::engine(&err));
+                } else {
+                    self.write_error = None;
+                }
+            }
             ui.close();
         }
     }
@@ -272,17 +454,22 @@ impl Watches {
             {
                 item.reading = None;
             }
+            if let Some(freezer) = &self.freezer {
+                freezer.set_symbols(self.symbols.clone());
+            }
             self.pending.invalidate();
             self.last = None;
             ui.ctx().request_repaint();
         }
     }
 
-    pub fn controls(&mut self, ui: &mut Ui, index: usize, address: Watch) {
-        if self.session.upgrade().is_some() {
+    pub fn controls(&mut self, ui: &mut Ui, index: usize, key: usize, address: Watch) {
+        if let Some(session) = self.session.upgrade() {
             let symbol = address.symbol().map(str::to_owned);
+            let writable = session.is_writable();
+            let frozen = self.is_frozen(key);
             ui.horizontal(|ui| {
-                self.toggle_button(ui, index, address);
+                self.toggle_button(ui, index, address.clone());
                 if let Some(value) = self.value(index) {
                     ui.add(
                         egui::Label::new(
@@ -290,13 +477,112 @@ impl Watches {
                                 "Live value    {value}",
                                 "Valore attuale    {value}"
                             ))
-                            .color(ACCENT),
+                            .color(if frozen {
+                                AMBER
+                            } else {
+                                ACCENT
+                            }),
                         )
                         .truncate(),
                     )
                     .on_hover_text(value);
                 }
             });
+            if self.edit_key != Some(key) {
+                self.edit_key = Some(key);
+                self.edit_value = self
+                    .frozen_value(key)
+                    .or_else(|| self.editable(index).map(str::to_owned))
+                    .unwrap_or_default();
+                self.write_error = None;
+            }
+            let disabled_hint = tr("Enable writes on the connected process first");
+            ui.horizontal_wrapped(|ui| {
+                let edit_id = ui.make_persistent_id(("live-value-edit", key));
+                let input = ui
+                    .add_enabled(
+                        writable,
+                        egui::TextEdit::singleline(&mut self.edit_value)
+                            .id(edit_id)
+                            .desired_width(108.)
+                            .hint_text(tr("New value")),
+                    )
+                    .on_disabled_hover_text(disabled_hint);
+                let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let can_write = writable && !self.edit_value.is_empty();
+                let write_hint = if !writable {
+                    disabled_hint
+                } else {
+                    tr("Enter a value first")
+                };
+                let write_btn = ui
+                    .add_enabled(can_write, egui::Button::new(tr("Write")))
+                    .on_disabled_hover_text(write_hint);
+                if can_write && (write_btn.clicked() || enter) {
+                    let val = self.edit_value.clone();
+                    match self.write_live(key, &address, &val) {
+                        Ok(()) => {
+                            self.write_error = None;
+                            ui.ctx().request_repaint();
+                        }
+                        Err(err) => self.write_error = Some(crate::desktop::i18n::engine(&err)),
+                    }
+                }
+                let candidate = if !self.edit_value.is_empty() {
+                    Some(self.edit_value.clone())
+                } else {
+                    self.editable(index).map(str::to_owned)
+                };
+                let freeze_label = if frozen { tr("Unfreeze") } else { tr("Freeze") };
+                let freeze_hint = if !writable {
+                    disabled_hint
+                } else {
+                    tr("Enter or watch a value first")
+                };
+                let freeze_btn = ui
+                    .add_enabled(
+                        writable && (frozen || candidate.is_some()),
+                        egui::Button::new(freeze_label),
+                    )
+                    .on_disabled_hover_text(freeze_hint);
+                if writable && freeze_btn.clicked() {
+                    if frozen {
+                        self.unfreeze(key);
+                        self.write_error = None;
+                        ui.ctx().request_repaint();
+                    } else if let Some(val) = candidate {
+                        if !self.contains(index) {
+                            self.add(index, address.clone());
+                        }
+                        match self.freeze(key, address.clone(), val.clone()) {
+                            Ok(()) => {
+                                self.edit_value = val;
+                                self.write_error = None;
+                                ui.ctx().request_repaint();
+                            }
+                            Err(err) => {
+                                self.write_error = Some(crate::desktop::i18n::engine(&err));
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(val) = self.frozen_value(key) {
+                ui.colored_label(
+                    AMBER,
+                    localized_format!("Frozen    {val}", "Bloccato    {val}"),
+                );
+                if let Some(err) = self
+                    .freezer
+                    .as_ref()
+                    .and_then(|f| f.status().errors.get(&key).cloned())
+                {
+                    ui.colored_label(Color32::LIGHT_RED, crate::desktop::i18n::diagnostic(&err));
+                }
+            }
+            if let Some(err) = &self.write_error {
+                ui.colored_label(Color32::LIGHT_RED, err);
+            }
             if let Some(item) = self.items.get(&index) {
                 match &item.reading {
                     Some(Ok(r)) => {

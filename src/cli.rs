@@ -54,16 +54,76 @@ pub fn dispatch() -> Action {
         ""
     };
     let usage = format!(
-        "Usage: cheat-star {desktop}--session (--pid PID | --image IMAGE.json) | --capabilities TABLE.CT [--memory IMAGE.json] | --check-table TABLE.CT | --check-aa TABLE.CT [--memory IMAGE.json] | --check-mixed TABLE.CT [--local-data] | --check-hotkeys TABLE.CT | --check-lua TABLE.CT | --audit-lua TABLE.CT... | --run-lua TABLE.CT [ID[@ENTRY]] [--memory IMAGE.json [--simulate-writes]] [--allow-record ID[@ENTRY]]... [--local-data ID[@ENTRY]]... [--allow-hotkey ID[@ENTRY]]... [--advance-ms N] [--responses INPUT.json] | --compare-tables BEFORE.CT AFTER.CT | --version | --help\nCHEAT_STAR_LUA_TIMEOUT sets the watchdog in seconds (1..3600, default 5)"
+        "Usage: cheat-star {desktop}--session (--pid PID [--allow-write] | --image IMAGE.json | --launch [--allow-write] -- PROGRAM [ARGS...]) | --capabilities TABLE.CT [--memory IMAGE.json] | --check-table TABLE.CT | --check-aa TABLE.CT [--memory IMAGE.json] | --check-mixed TABLE.CT [--local-data] | --check-hotkeys TABLE.CT | --check-lua TABLE.CT | --audit-lua TABLE.CT... | --run-lua TABLE.CT [ID[@ENTRY]] [--memory IMAGE.json [--simulate-writes]] [--allow-record ID[@ENTRY]]... [--local-data ID[@ENTRY]]... [--allow-hotkey ID[@ENTRY]]... [--advance-ms N] [--responses INPUT.json] | --compare-tables BEFORE.CT AFTER.CT | --version | --help\nCHEAT_STAR_LUA_TIMEOUT sets the watchdog in seconds (1..3600, default 5)"
     );
     let path = match first.as_deref().and_then(|arg| arg.to_str()) {
-        Some("--session") if args.len() == 2 => {
-            let mode = args.next().unwrap();
-            if let Err(e) =
-                crate::terminal::session(&mode.to_string_lossy(), args.next().unwrap().into())
-            {
+        Some("--session") => {
+            let mut mode = None;
+            let mut target_arg: Option<std::ffi::OsString> = None;
+            let mut allow_write = false;
+            let mut launch_cmd: Option<(std::ffi::OsString, Vec<std::ffi::OsString>)> = None;
+            while let Some(arg) = args.next() {
+                if arg == "--allow-write" && !allow_write {
+                    allow_write = true;
+                } else if (arg == "--pid" || arg == "--image") && mode.is_none() {
+                    let Some(val) = args.next() else {
+                        eprintln!("{usage}");
+                        std::process::exit(2);
+                    };
+                    mode = Some(if arg == "--pid" { "pid" } else { "image" });
+                    target_arg = Some(val);
+                } else if arg == "--launch" && mode.is_none() {
+                    mode = Some("launch");
+                } else if arg == "--" && mode == Some("launch") && launch_cmd.is_none() {
+                    let Some(program) = args.next() else {
+                        eprintln!("{usage}");
+                        std::process::exit(2);
+                    };
+                    launch_cmd = Some((program, args.collect()));
+                    break;
+                } else {
+                    eprintln!("{usage}");
+                    std::process::exit(2);
+                }
+            }
+            let start = match mode {
+                Some("image") => {
+                    if allow_write {
+                        eprintln!("--allow-write cannot be used with --image");
+                        std::process::exit(2);
+                    }
+                    crate::terminal::Start::Image(PathBuf::from(target_arg.unwrap()))
+                }
+                Some("pid") => {
+                    let pid = target_arg
+                        .unwrap()
+                        .to_str()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or_else(|| {
+                            eprintln!("Expected PID");
+                            std::process::exit(1);
+                        });
+                    crate::terminal::Start::Pid { pid, allow_write }
+                }
+                Some("launch") => {
+                    let Some((program, program_args)) = launch_cmd else {
+                        eprintln!("{usage}");
+                        std::process::exit(2);
+                    };
+                    crate::terminal::Start::Launch {
+                        program,
+                        args: program_args,
+                        allow_write,
+                    }
+                }
+                _ => {
+                    eprintln!("{usage}");
+                    std::process::exit(2);
+                }
+            };
+            if let Err(e) = crate::terminal::session(start) {
                 eprintln!("{e:#}");
-                std::process::exit(1)
+                std::process::exit(1);
             }
             return Action::Done;
         }

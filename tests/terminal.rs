@@ -1,8 +1,59 @@
 use serde_json::{Value, json};
 use std::{
-    io::Write,
-    process::{Command, Stdio},
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
+
+struct Interactive {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Interactive {
+    fn start(mut command: Command) -> Self {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn call(&mut self, request: Value) -> Value {
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{request}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        assert_ne!(
+            self.stdout.read_line(&mut line).unwrap(),
+            0,
+            "unexpected EOF from session"
+        );
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn finish(mut self) {
+        drop(self.stdin.take());
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "session exited with {status}");
+    }
+}
+
+impl Drop for Interactive {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 fn replay(mut command: Command, requests: Vec<Value>) -> Vec<Value> {
     let mut child = command
@@ -59,7 +110,10 @@ fn failed_commands_preserve_snapshot_document_and_original() {
         assert!(r[i]["error"].is_string(), "{r:?}");
     }
     assert_eq!(r[0]["rows"], r[2]["rows"]);
-    assert_eq!(r[4], json!({"context":"image","address":4100,"value":"40"}));
+    assert_eq!(
+        r[4],
+        json!({"context":"image","address":4100,"value":"40","editable":"40"})
+    );
     assert_eq!(r[6]["matches"][0]["address"], 4096);
     assert_eq!(r[9]["saved"], true);
     assert_eq!(r[11]["entries"], 1);
@@ -182,4 +236,644 @@ fn address_group_and_unresolved_reader_have_distinct_statuses() {
     assert_eq!(rows[2]["resolution"], "blocked");
     assert_eq!(rows[3]["family"], "lua");
     assert_eq!(rows[3]["activation"], "not_tested");
+}
+
+#[test]
+fn cli_launch_defaults_to_read_only_and_rejects_writes() {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    cmd.args([
+        "--session",
+        "--launch",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut session = Interactive::start(cmd);
+    let status = session.call(json!({"op":"status"}));
+    assert_eq!(status["context"], "linux");
+    assert_eq!(status["writable"], false);
+    let child_pid = status["pid"].as_u64().unwrap() as u32;
+
+    let first = session.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    assert!(first["count"].as_u64().unwrap() >= 1);
+    let addr = first["rows"][0]["address"].as_u64().unwrap();
+    let added = session.call(json!({"op":"add","row":0,"name":"Score"}));
+    assert_eq!(added["entry"], 0);
+
+    let err_val = session.call(json!({"op":"write","address":addr,"kind":"I32","value":"999"}));
+    assert_eq!(err_val["code"], "read_only");
+    let err_hex = session.call(json!({"op":"write","address":addr,"hex":"E7 03 00 00"}));
+    assert_eq!(err_hex["code"], "read_only");
+    let err_entry = session.call(json!({"op":"write","entry":0,"value":"999"}));
+    assert_eq!(err_entry["code"], "read_only");
+
+    assert_eq!(session.call(json!({"op":"quit"})), json!({"quit":true}));
+    session.finish();
+    assert!(
+        cheat_star::scan::Process::by_pid(child_pid).is_err(),
+        "launched child {child_pid} must be reaped after quit"
+    );
+}
+
+#[test]
+fn cli_launch_allow_write_modifies_address_hex_and_entry_and_reaps_child() {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    cmd.args([
+        "--session",
+        "--launch",
+        "--allow-write",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut session = Interactive::start(cmd);
+    let status = session.call(json!({"op":"status"}));
+    assert_eq!(status["context"], "linux");
+    assert_eq!(status["writable"], true);
+    let child_pid = status["pid"].as_u64().unwrap() as u32;
+
+    let first = session.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    assert!(first["count"].as_u64().unwrap() >= 1);
+    let addr = first["rows"][0]["address"].as_u64().unwrap();
+    let added = session.call(json!({"op":"add","row":0,"name":"Score"}));
+    assert_eq!(added["entry"], 0);
+
+    let wrote = session.call(json!({"op":"write","address":addr,"kind":"I32","value":"123456"}));
+    assert_eq!(
+        wrote,
+        json!({"context":"linux","address":addr,"bytes":4}),
+        "{wrote}"
+    );
+    let next = session.call(json!({"op":"next","filter":"exact","value":"123456"}));
+    assert_eq!(next["rows"][0]["address"], addr);
+    assert_eq!(next["rows"][0]["value"], "123456");
+    assert_eq!(
+        session.call(json!({"op":"watch","entry":0})),
+        json!({"context":"linux","address":addr,"value":"123456","editable":"123456"})
+    );
+
+    let wrote_hex = session.call(json!({"op":"write","address":addr,"hex":"2A 00 00 00"}));
+    assert_eq!(
+        wrote_hex,
+        json!({"context":"linux","address":addr,"bytes":4})
+    );
+    assert_eq!(
+        session.call(json!({"op":"watch","entry":0})),
+        json!({"context":"linux","address":addr,"value":"42","editable":"42"})
+    );
+
+    for bad_hex in ["", "ABC", "GG"] {
+        let err = session.call(json!({"op":"write","address":addr,"hex":bad_hex}));
+        assert!(err["error"].is_string(), "{bad_hex}: {err}");
+        assert_eq!(err["code"], "request", "{bad_hex}: {err}");
+    }
+    assert_eq!(
+        session.call(json!({"op":"watch","entry":0})),
+        json!({"context":"linux","address":addr,"value":"42","editable":"42"})
+    );
+
+    let wrote_entry = session.call(json!({"op":"write","entry":0,"value":"7777"}));
+    assert_eq!(
+        wrote_entry,
+        json!({"context":"linux","address":addr,"bytes":4})
+    );
+    let next2 = session.call(json!({"op":"next","filter":"exact","value":"7777"}));
+    assert_eq!(next2["rows"][0]["address"], addr);
+    assert_eq!(
+        session.call(json!({"op":"watch","entry":0})),
+        json!({"context":"linux","address":addr,"value":"7777","editable":"7777"})
+    );
+
+    assert_eq!(session.call(json!({"op":"quit"})), json!({"quit":true}));
+    session.finish();
+    assert!(
+        cheat_star::scan::Process::by_pid(child_pid).is_err(),
+        "launched child {child_pid} must be reaped after quit"
+    );
+}
+
+#[test]
+fn cli_pid_allow_write_and_image_allow_write_rejection() {
+    let mut command = Command::new("python3");
+    command.args([
+        "-c",
+        r#"
+import os, subprocess, sys
+child = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+assert child.stdout.readline()
+os.set_inheritable(child.stdin.fileno(), True)
+os.execv(sys.argv[2], [sys.argv[2], "--session", "--pid", str(child.pid), "--allow-write"])
+"#,
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+        env!("CARGO_BIN_EXE_cheat-star"),
+    ]);
+    let mut session = Interactive::start(command);
+    let status = session.call(json!({"op":"status"}));
+    assert_eq!(status["context"], "linux");
+    assert_eq!(status["writable"], true);
+    let first = session.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let addr = first["rows"][0]["address"].as_u64().unwrap();
+    session.call(json!({"op":"add","row":0,"name":"Score"}));
+    let wrote = session.call(json!({"op":"write","entry":0,"value":"5555"}));
+    assert_eq!(wrote, json!({"context":"linux","address":addr,"bytes":4}));
+    assert_eq!(
+        session.call(json!({"op":"watch","entry":0})),
+        json!({"context":"linux","address":addr,"value":"5555","editable":"5555"})
+    );
+    assert_eq!(session.call(json!({"op":"quit"})), json!({"quit":true}));
+    session.finish();
+
+    let rejected = Command::new(env!("CARGO_BIN_EXE_cheat-star"))
+        .args([
+            "--session",
+            "--image",
+            "tests/fixtures/bytes.json",
+            "--allow-write",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("--allow-write"),
+        "{}",
+        String::from_utf8_lossy(&rejected.stderr)
+    );
+
+    let mut image_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    image_cmd.args(["--session", "--image", "tests/fixtures/bytes.json"]);
+    let r = replay(
+        image_cmd,
+        vec![
+            json!({"op":"status"}),
+            json!({"op":"write","address":4100,"kind":"I32","value":"99"}),
+            json!({"op":"quit"}),
+        ],
+    );
+    assert_eq!(r[0]["writable"], false);
+    assert!(r[1]["error"].is_string());
+    assert_eq!(r[1]["code"], "request");
+}
+
+#[test]
+fn cli_launch_argument_edges_and_teardown_on_disconnect_and_eof() {
+    for bad_args in [
+        &["--session", "--launch"][..],
+        &[
+            "--session",
+            "--launch",
+            env!("CARGO_BIN_EXE_cheat-star-fixture"),
+        ][..],
+        &["--session", "--launch", "--"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cheat-star"))
+            .args(bad_args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{bad_args:?}");
+    }
+
+    // Flags after `--` are passed verbatim to the child and do not enable writes.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    cmd.args([
+        "--session",
+        "--launch",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+        "--allow-write",
+        "--flag",
+    ]);
+    let mut session = Interactive::start(cmd);
+    let status = session.call(json!({"op":"status"}));
+    assert_eq!(status["context"], "linux");
+    assert_eq!(status["writable"], false);
+    let child_pid = status["pid"].as_u64().unwrap() as u32;
+    let cmdline = std::fs::read(format!("/proc/{child_pid}/cmdline")).unwrap();
+    let argv: Vec<_> = cmdline
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    assert_eq!(
+        argv,
+        vec![
+            env!("CARGO_BIN_EXE_cheat-star-fixture"),
+            "--allow-write",
+            "--flag"
+        ]
+    );
+    // Reaped immediately on disconnect while session stays alive.
+    assert_eq!(
+        session.call(json!({"op":"disconnect"})),
+        json!({"context":"disconnected"})
+    );
+    assert!(
+        cheat_star::scan::Process::by_pid(child_pid).is_err(),
+        "launched child {child_pid} must be reaped after disconnect"
+    );
+    assert_eq!(session.call(json!({"op":"quit"})), json!({"quit":true}));
+    session.finish();
+
+    // Reaped cleanly on stdin EOF without explicit quit.
+    let mut eof_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    eof_cmd.args([
+        "--session",
+        "--launch",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut eof_session = Interactive::start(eof_cmd);
+    let eof_status = eof_session.call(json!({"op":"status"}));
+    let eof_pid = eof_status["pid"].as_u64().unwrap() as u32;
+    eof_session.finish();
+    assert!(
+        cheat_star::scan::Process::by_pid(eof_pid).is_err(),
+        "launched child {eof_pid} must be reaped on stdin EOF"
+    );
+}
+
+#[test]
+fn cli_freeze_requires_writable_session_and_freezes_and_unfreezes_entries() {
+    // 1. Read-only --launch rejects freeze with code "read_only".
+    let mut ro_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    ro_cmd.args([
+        "--session",
+        "--launch",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut ro = Interactive::start(ro_cmd);
+    let ro_status = ro.call(json!({"op":"status"}));
+    assert_eq!(ro_status["writable"], false);
+    assert_eq!(ro_status["frozen"], 0);
+    let first = ro.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    assert!(first["count"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        ro.call(json!({"op":"add","row":0,"name":"Score"}))["entry"],
+        0
+    );
+    let err = ro.call(json!({"op":"freeze","entry":0,"value":"777"}));
+    assert_eq!(err["code"], "read_only", "{err}");
+    assert_eq!(ro.call(json!({"op":"quit"})), json!({"quit":true}));
+    ro.finish();
+
+    // 2. Offline --image rejects freeze clearly.
+    let mut img_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    img_cmd.args(["--session", "--image", "tests/fixtures/bytes.json"]);
+    let img_replies = replay(
+        img_cmd,
+        vec![
+            json!({"op":"first","kind":"I32","value":"40"}),
+            json!({"op":"add","row":0,"name":"Score"}),
+            json!({"op":"freeze","entry":0,"value":"99"}),
+            json!({"op":"status"}),
+            json!({"op":"quit"}),
+        ],
+    );
+    assert_eq!(img_replies[2]["code"], "request");
+    assert_eq!(img_replies[3]["frozen"], 0);
+
+    // 3. Writable --launch --allow-write freezes, updates status, unfreezes, and cleans up.
+    let mut rw_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    rw_cmd.args([
+        "--session",
+        "--launch",
+        "--allow-write",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut rw = Interactive::start(rw_cmd);
+    let st0 = rw.call(json!({"op":"status"}));
+    assert_eq!(st0["writable"], true);
+    assert_eq!(st0["frozen"], 0);
+    let child_pid = st0["pid"].as_u64().unwrap() as u32;
+
+    let first = rw.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let addr = first["rows"][0]["address"].as_u64().unwrap();
+    assert_eq!(
+        rw.call(json!({"op":"add","row":0,"name":"Score"}))["entry"],
+        0
+    );
+
+    // Invalid entry index and invalid value fail cleanly without creating frozen items.
+    let bad_entry = rw.call(json!({"op":"freeze","entry":99,"value":"777"}));
+    assert_eq!(bad_entry["code"], "request", "{bad_entry}");
+    assert_eq!(rw.call(json!({"op":"status"}))["frozen"], 0);
+    let bad_value = rw.call(json!({"op":"freeze","entry":0,"value":"not-a-number"}));
+    assert_eq!(bad_value["code"], "request", "{bad_value}");
+    assert_eq!(rw.call(json!({"op":"status"}))["frozen"], 0);
+
+    let frz = rw.call(json!({"op":"freeze","entry":0,"value":"777"}));
+    assert_eq!(frz, json!({"entry":0,"frozen":1,"value":"777"}));
+    assert_eq!(rw.call(json!({"op":"status"}))["frozen"], 1);
+    assert_eq!(
+        rw.call(json!({"op":"watch","entry":0})),
+        json!({"context":"linux","address":addr,"value":"777","editable":"777"})
+    );
+
+    let unfrz_one = rw.call(json!({"op":"unfreeze","entry":0}));
+    assert_eq!(unfrz_one, json!({"frozen":0}));
+    assert_eq!(rw.call(json!({"op":"status"}))["frozen"], 0);
+
+    let frz2 = rw.call(json!({"op":"freeze","entry":0,"value":"888"}));
+    assert_eq!(frz2, json!({"entry":0,"frozen":1,"value":"888"}));
+    let unfrz_all = rw.call(json!({"op":"unfreeze"}));
+    assert_eq!(unfrz_all, json!({"frozen":0}));
+    assert_eq!(
+        rw.call(json!({"op":"watch","entry":0})),
+        json!({"context":"linux","address":addr,"value":"888","editable":"888"})
+    );
+
+    // Disconnect while frozen clears freezer, resets status.frozen to 0, and reaps child.
+    assert_eq!(
+        rw.call(json!({"op":"freeze","entry":0,"value":"999"}))["frozen"],
+        1
+    );
+    assert_eq!(
+        rw.call(json!({"op":"disconnect"})),
+        json!({"context":"disconnected"})
+    );
+    assert_eq!(rw.call(json!({"op":"status"}))["frozen"], 0);
+    assert!(
+        cheat_star::scan::Process::by_pid(child_pid).is_err(),
+        "launched child {child_pid} must be reaped after disconnect"
+    );
+    assert_eq!(rw.call(json!({"op":"quit"})), json!({"quit":true}));
+    rw.finish();
+
+    // Quit while frozen also stops freezer and reaps child cleanly.
+    let mut quit_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    quit_cmd.args([
+        "--session",
+        "--launch",
+        "--allow-write",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut q = Interactive::start(quit_cmd);
+    let q_pid = q.call(json!({"op":"status"}))["pid"].as_u64().unwrap() as u32;
+    q.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    q.call(json!({"op":"add","row":0,"name":"Score"}));
+    assert_eq!(
+        q.call(json!({"op":"freeze","entry":0,"value":"999"}))["frozen"],
+        1
+    );
+    assert_eq!(q.call(json!({"op":"quit"})), json!({"quit":true}));
+    q.finish();
+    assert!(
+        cheat_star::scan::Process::by_pid(q_pid).is_err(),
+        "launched child {q_pid} must be reaped after quit"
+    );
+}
+
+#[test]
+fn cli_launch_reconnect_to_same_pid_preserves_launched_child() {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    cmd.args([
+        "--session",
+        "--launch",
+        "--allow-write",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut session = Interactive::start(cmd);
+    let st0 = session.call(json!({"op":"status"}));
+    assert_eq!(st0["context"], "linux");
+    assert_eq!(st0["writable"], true);
+    let child_pid = st0["pid"].as_u64().unwrap() as u32;
+
+    // Reconnecting to the same launched child PID must NOT kill it.
+    let reconnected = session.call(json!({"op":"connect","pid":child_pid}));
+    assert_eq!(reconnected["context"], "linux", "{reconnected}");
+    assert_eq!(reconnected["pid"], child_pid, "{reconnected}");
+    assert_eq!(reconnected["writable"], true, "{reconnected}");
+
+    // Follow-up status and scan confirm the child is still alive and responsive.
+    let st1 = session.call(json!({"op":"status"}));
+    assert_eq!(st1["context"], "linux", "{st1}");
+    assert_eq!(st1["pid"], child_pid, "{st1}");
+    let first = session.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    assert!(first["count"].as_u64().unwrap() >= 1, "{first}");
+
+    // Ownership is preserved so quit still cleanly reaps the child.
+    assert_eq!(session.call(json!({"op":"quit"})), json!({"quit":true}));
+    session.finish();
+    assert!(
+        cheat_star::scan::Process::by_pid(child_pid).is_err(),
+        "launched child {child_pid} must be reaped after quit"
+    );
+}
+
+#[test]
+fn cli_status_exposes_freeze_fatal_and_per_entry_freeze_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let ct_path = dir.path().join("ptr.CT");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    cmd.args([
+        "--session",
+        "--launch",
+        "--allow-write",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut session = Interactive::start(cmd);
+
+    // Baseline status includes freeze_fatal: null and freeze_errors: {}.
+    let st0 = session.call(json!({"op":"status"}));
+    assert_eq!(st0["freeze_fatal"], Value::Null, "{st0}");
+    assert_eq!(st0["freeze_errors"], json!({}), "{st0}");
+
+    // Locate score (I32 = 713942875) and u64 (18000000000000000003) in the live fixture.
+    let score_scan = session.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let score_addr = score_scan["rows"][0]["address"].as_u64().unwrap();
+    let ptr_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let ptr_addr = loop {
+        let ptr_scan =
+            session.call(json!({"op":"first","kind":"U64","value":"18000000000000000003"}));
+        if let Some(addr) = ptr_scan["rows"][0]["address"].as_u64() {
+            break addr;
+        }
+        assert!(
+            std::time::Instant::now() < ptr_deadline,
+            "fixture heap sample did not initialize in time: {ptr_scan}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+
+    // Point u64 at score_addr and open a CT with entry 0 = [ptr_addr] (4 Bytes).
+    let w = session.call(json!({
+        "op": "write",
+        "address": ptr_addr,
+        "kind": "U64",
+        "value": score_addr.to_string(),
+    }));
+    assert_eq!(w["bytes"], 8, "{w}");
+    std::fs::write(
+        &ct_path,
+        format!(
+            "<CheatTable><CheatEntries><CheatEntry><ID>1</ID><VariableType>4 Bytes</VariableType><Address>[{ptr_addr:X}]</Address></CheatEntry></CheatEntries></CheatTable>"
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        session.call(json!({"op":"open","path":ct_path}))["entries"],
+        1
+    );
+
+    // Freeze entry 0 at 777; initially no freeze errors.
+    assert_eq!(
+        session.call(json!({"op":"freeze","entry":0,"value":"777"}))["frozen"],
+        1
+    );
+    let st1 = session.call(json!({"op":"status"}));
+    assert_eq!(st1["frozen"], 1);
+    assert_eq!(st1["freeze_fatal"], Value::Null);
+    assert_eq!(st1["freeze_errors"], json!({}));
+
+    // Zero the pointer so the freezer hits a per-entry Null pointer error.
+    let z = session.call(json!({
+        "op": "write",
+        "address": ptr_addr,
+        "kind": "U64",
+        "value": "0",
+    }));
+    assert_eq!(z["bytes"], 8, "{z}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let st = session.call(json!({"op":"status"}));
+        if let Some(msg) = st["freeze_errors"]["0"].as_str() {
+            assert!(msg.contains("Null pointer"), "{st}");
+            assert_eq!(st["freeze_fatal"], Value::Null, "{st}");
+            assert_eq!(st["frozen"], 1, "{st}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected freeze_errors[0] in status: {st}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+
+    // Restoring the pointer clears freeze_errors on the next freeze tick.
+    session.call(json!({
+        "op": "write",
+        "address": ptr_addr,
+        "kind": "U64",
+        "value": score_addr.to_string(),
+    }));
+    let clear_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let st = session.call(json!({"op":"status"}));
+        if st["freeze_errors"] == json!({}) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < clear_deadline,
+            "expected freeze_errors to clear: {st}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+
+    assert_eq!(session.call(json!({"op":"quit"})), json!({"quit":true}));
+    session.finish();
+}
+
+#[test]
+fn cli_launch_connect_away_stops_and_reaps_launched_child() {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    cmd.args([
+        "--session",
+        "--launch",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut session = Interactive::start(cmd);
+    let st0 = session.call(json!({"op":"status"}));
+    assert_eq!(st0["context"], "linux");
+    let child_pid = st0["pid"].as_u64().unwrap() as u32;
+
+    let switched = session.call(json!({"op":"connect","image":"tests/fixtures/bytes.json"}));
+    assert_eq!(switched["context"], "image", "{switched}");
+    assert!(
+        cheat_star::scan::Process::by_pid(child_pid).is_err(),
+        "launched child {child_pid} must be reaped when connecting to another target"
+    );
+
+    assert_eq!(session.call(json!({"op":"quit"})), json!({"quit":true}));
+    session.finish();
+}
+
+#[test]
+fn cli_watch_exposes_editable_for_whole_fixed_point_and_nul_padded_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let image_path = dir.path().join("editable.json");
+    let ct_path = dir.path().join("editable.CT");
+
+    // 0x1000: 1_234_567_i64 (12.34567 at x100000 scale) = 87 D6 12 00 00 00 00 00
+    // 0x1010: UTF-8 "Hi" zero-padded to 8 bytes
+    // 0x1020: UTF-16LE "Hi" zero-padded to 4 code units (8 bytes)
+    std::fs::write(
+        &image_path,
+        json!({
+            "pointer_size": 8,
+            "segments": [
+                {"address": "1000", "bytes": "87 D6 12 00 00 00 00 00"},
+                {"address": "1010", "bytes": "48 69 00 00 00 00 00 00"},
+                {"address": "1020", "bytes": "48 00 69 00 00 00 00 00"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &ct_path,
+        r#"<CheatTable><CheatEntries>
+            <CheatEntry>
+                <ID>1</ID>
+                <VariableType>Custom</VariableType>
+                <CustomType>CK3 Whole Number</CustomType>
+                <Address>1000</Address>
+            </CheatEntry>
+            <CheatEntry>
+                <ID>2</ID>
+                <VariableType>String</VariableType>
+                <Length>8</Length>
+                <Unicode>0</Unicode>
+                <Address>1010</Address>
+            </CheatEntry>
+            <CheatEntry>
+                <ID>3</ID>
+                <VariableType>String</VariableType>
+                <Length>4</Length>
+                <Unicode>1</Unicode>
+                <Address>1020</Address>
+            </CheatEntry>
+        </CheatEntries></CheatTable>"#,
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    cmd.args(["--session", "--image"]).arg(&image_path);
+    let r = replay(
+        cmd,
+        vec![
+            json!({"op":"open","path":ct_path}),
+            json!({"op":"watch","entry":0}),
+            json!({"op":"watch","entry":1}),
+            json!({"op":"watch","entry":2}),
+            json!({"op":"quit"}),
+        ],
+    );
+    assert_eq!(r[0]["entries"], 3);
+    assert_eq!(
+        r[1],
+        json!({"context":"image","address":0x1000,"value":"12","editable":"12.34567"})
+    );
+    assert_eq!(
+        r[2],
+        json!({"context":"image","address":0x1010,"value":"Hi\0\0\0\0\0\0","editable":"Hi"})
+    );
+    assert_eq!(
+        r[3],
+        json!({"context":"image","address":0x1020,"value":"Hi\0\0","editable":"Hi"})
+    );
+    assert_eq!(r[4], json!({"quit":true}));
 }

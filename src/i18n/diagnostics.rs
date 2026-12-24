@@ -36,6 +36,7 @@ pub fn diagnostic(message: &str) -> String {
             "Definizione mancante o troppo lunga per ",
         ),
         ("Null pointer at ", "Puntatore nullo a "),
+        ("Partial write at ", "Scrittura parziale a "),
         (
             "Outside readable game data at ",
             "Indirizzo non disponibile · ",
@@ -45,6 +46,12 @@ pub fn diagnostic(message: &str) -> String {
         if let Some(rest) = message.strip_prefix(prefix) {
             return format!("{translated}{}", tr(rest));
         }
+    }
+    if let Some((written, total)) = message
+        .strip_suffix(" bytes written")
+        .and_then(|s| s.split_once(" of "))
+    {
+        return format!("scritti {written} di {total} byte");
     }
     if let Some(n) = message.strip_suffix(" nested entries") {
         return format!("{n} voci annidate");
@@ -94,6 +101,12 @@ pub fn engine(error: &anyhow::Error) -> String {
             Missing(at) => format!("Indirizzo non disponibile · {at:X}"),
             Ambiguous(name) => format!("Modulo ambiguo · {name}"),
             Cancelled => "Scansione annullata".into(),
+            ReadOnly => "Sessione in sola lettura. Abilita esplicitamente le scritture.".into(),
+            PartialWrite {
+                address,
+                written,
+                total,
+            } => format!("Scrittura parziale a {address:X}: scritti {written} di {total} byte"),
         };
     }
     diagnostic(&format!("{error:#}"))

@@ -321,6 +321,9 @@ impl Editor {
         } else {
             name.to_owned()
         };
+        let entry_key = entry.key();
+        let frozen_val = self.watches.frozen_value(entry_key);
+        let frozen = frozen_val.is_some();
         let profile = live
             .resource(entry)
             .filter(|_| !self.watches.contains(index));
@@ -362,15 +365,28 @@ impl Editor {
             FontId::proportional(12.),
             MUTED,
         );
-        draw(
-            columns.value,
-            rect.right(),
+        let value_display = if let Some(ref fval) = frozen_val {
+            let shown = current.as_deref().unwrap_or(fval.as_str());
+            format!("[F] {shown}")
+        } else {
             current
                 .as_deref()
                 .or_else(|| self.watches.status_text(index))
-                .unwrap_or("—"),
+                .unwrap_or("—")
+                .to_owned()
+        };
+        draw(
+            columns.value,
+            rect.right(),
+            &value_display,
             FontId::monospace(12.),
-            if current.is_some() { ACCENT } else { MUTED },
+            if frozen {
+                AMBER
+            } else if current.is_some() {
+                ACCENT
+            } else {
+                MUTED
+            },
         );
 
         if response.clicked() || response.secondary_clicked() {
@@ -430,7 +446,7 @@ impl Editor {
             if profile.is_none()
                 && let Ok(addr) = self.table.watch(index)
             {
-                self.watches.menu(ui, index, addr);
+                self.watches.menu(ui, index, entry_key, addr);
             }
             ui.separator();
             self.organization.actions(ui, &self.table, self.selected);
@@ -442,6 +458,12 @@ impl Editor {
             }
             if let Some(value) = current {
                 ui.label(value);
+            }
+            if let Some(fval) = frozen_val {
+                ui.colored_label(
+                    AMBER,
+                    localized_format!("Frozen: {fval}", "Bloccato: {fval}"),
+                );
             }
         });
     }
@@ -531,17 +553,21 @@ impl Editor {
             self.organization.remember_value(i, entry.clone());
             entry.revert();
         }
-        if entry.kind == "Group" && entry.address.value.is_empty() {
-            ui.colored_label(
-                MUTED,
-                localized_format!("{} nested entries", "{} voci annidate", entry.end - i - 1),
-            );
-            return;
-        }
+        let entry_key = entry.key();
+        let is_empty_group = entry.kind == "Group" && entry.address.value.is_empty();
+        let nested_count = entry.end - i - 1;
         let has_address = !entry.address.value.trim().is_empty() && entry.script.is_none();
         if changed_address || reverted {
             self.watches.remove(i);
+            self.watches.unfreeze(entry_key);
             self.watches.revalidate(&self.table);
+        }
+        if is_empty_group {
+            ui.colored_label(
+                MUTED,
+                localized_format!("{} nested entries", "{} voci annidate", nested_count),
+            );
+            return;
         }
         let target = self.watches.memory_target(&self.table, i, live);
         if let Some((value, at)) = live.resource(&self.table.entries[i])
@@ -572,7 +598,7 @@ impl Editor {
                     ui.small(tr(address.kind.name()));
                 }
                 if self.report.is_none() {
-                    self.watches.controls(ui, i, address);
+                    self.watches.controls(ui, i, entry_key, address);
                 }
                 if target.is_some() && ui.button(tr("Browse memory")).clicked() {
                     self.browse = target;

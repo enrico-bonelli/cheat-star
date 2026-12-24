@@ -514,3 +514,68 @@ fn wait_page(ctx: &egui::Context, app: &mut crate::desktop::App) {
     }
     panic!("memory page timeout")
 }
+
+#[test]
+fn mode_switch_marks_scanner_busy_and_blocks_scan_start() {
+    let mut child = cheat_star::scan::Launched::command("cat", &[]).unwrap();
+    let process = child.process().clone();
+    let rw_session = Arc::new(child.attach_writable().unwrap());
+
+    let ctx = egui::Context::default();
+    crate::desktop::style(&ctx);
+    let mut scanner = Scanner::default();
+    scanner.select(Some(process.clone()));
+    scanner.session = Some(rw_session);
+    scanner.value = "123".into();
+
+    assert!(!scanner.busy());
+    assert!(scanner.session.as_ref().unwrap().is_writable());
+
+    // Begin a pending return to Read-Only without polling it to completion yet.
+    scanner.switching = Some((process.clone(), AccessMode::ReadOnly));
+    assert!(scanner.busy());
+
+    // Direct start() must fail and must NOT cancel the pending switch.
+    assert!(scanner.start(true).is_err());
+    assert!(scanner.job.is_none());
+    assert_eq!(
+        scanner.switching,
+        Some((process.clone(), AccessMode::ReadOnly))
+    );
+
+    // F5 keyboard shortcut while switching must also be ignored without cancelling switching.
+    let f5 = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::F5,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    ctx.run_ui(f5, |ui| {
+        scanner.shortcuts(ui.ctx());
+    })
+    .textures_delta
+    .clear();
+    assert!(scanner.job.is_none());
+    assert_eq!(
+        scanner.switching,
+        Some((process.clone(), AccessMode::ReadOnly))
+    );
+    assert!(scanner.busy());
+
+    // Polling completes the pending return to Read-Only.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while scanner.switching.is_some() {
+        assert!(Instant::now() < deadline, "mode switch did not complete");
+        render(&mut scanner, &ctx);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!scanner.busy());
+    assert!(!scanner.session.as_ref().unwrap().is_writable());
+
+    scanner.select(None);
+    child.stop().unwrap();
+}

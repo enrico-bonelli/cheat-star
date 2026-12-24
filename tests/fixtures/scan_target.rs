@@ -5,7 +5,12 @@ use serde_json::json;
 use std::{
     hint::black_box,
     io::{self, BufRead, Write},
-    sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::SeqCst},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
 };
 
 static SCORE: AtomicI32 = AtomicI32::new(713_942_875);
@@ -48,12 +53,45 @@ struct Samples {
     odd: Odd,
     middle: AtomicUsize,
     root: usize,
+    decay: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+}
+
+impl Drop for Samples {
+    fn drop(&mut self) {
+        self.stop_decay();
+    }
 }
 
 impl Samples {
+    fn stop_decay(&mut self) {
+        if let Some((stop, handle)) = self.decay.take() {
+            stop.store(true, SeqCst);
+            let _ = handle.join();
+        }
+    }
+
     fn request(&mut self, line: &str) -> Option<String> {
         let words: Vec<_> = line.split_ascii_whitespace().collect();
         let (op, field, arg) = match words.as_slice() {
+            ["DECAY"] => {
+                if self.decay.is_none() {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let flag = stop.clone();
+                    let handle = thread::spawn(move || {
+                        while !flag.load(SeqCst) {
+                            SCORE.fetch_sub(1, SeqCst);
+                            RESERVE.fetch_sub(1, SeqCst);
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    });
+                    self.decay = Some((stop, handle));
+                }
+                return Some("OK".into());
+            }
+            ["STOP_DECAY"] => {
+                self.stop_decay();
+                return Some("OK".into());
+            }
             ["REPOINT"] => {
                 let next = if self.middle.load(SeqCst) == addr(&SCORE) {
                     addr(&RESERVE)
@@ -123,6 +161,22 @@ impl Samples {
                 let old = i32::from_le_bytes(self.odd.0[1..].try_into().ok()?);
                 self.odd.0[1..].copy_from_slice(&integer!(old).to_le_bytes());
             }
+            "utf8" if op == "READ" => {
+                let end = self
+                    .utf8
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(self.utf8.len());
+                return Some(String::from_utf8_lossy(&self.utf8[..end]).into_owned());
+            }
+            "utf16" if op == "READ" => {
+                let end = self
+                    .utf16
+                    .iter()
+                    .position(|&u| u == 0)
+                    .unwrap_or(self.utf16.len());
+                return Some(String::from_utf16_lossy(&self.utf16[..end]));
+            }
             _ => return None,
         }
         Some("OK".into())
@@ -162,6 +216,7 @@ fn main() -> io::Result<()> {
         odd: Odd([0xAC, 0x78, 0x56, 0x34, 0x12]),
         middle: AtomicUsize::new(addr(&SCORE)),
         root: 0,
+        decay: None,
     });
     s.root = addr(&s.middle);
     let fields: std::collections::BTreeMap<_, _> = [
@@ -201,6 +256,7 @@ fn main() -> io::Result<()> {
     for line in io::stdin().lock().lines() {
         let line = line?;
         if line.trim() == "QUIT" {
+            s.stop_decay();
             writeln!(out, "OK")?;
             out.flush()?;
             break;

@@ -650,3 +650,501 @@ fn pending_edits_survive_failed_open_and_close_request() {
     assert!(matches!(app.pending, Some(Pending::Close)));
     assert!(app.doc.unwrap().table.changed());
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn writable_toggle_live_edit_and_freeze_in_headless_gui() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Command, Stdio},
+        sync::atomic::{AtomicI32, Ordering::SeqCst},
+        time::Duration,
+    };
+
+    if std::env::var_os("CHEAT_STAR_GUI_FREEZE_FIXTURE").is_some() {
+        let score = AtomicI32::new(123_456);
+        println!("\nready {}", score.as_ptr() as usize);
+        let mut out = std::io::stdout().lock();
+        for line in std::io::stdin().lock().lines() {
+            let line = line.unwrap();
+            match line.trim() {
+                "READ" => {
+                    writeln!(out, "{}", score.load(SeqCst)).unwrap();
+                    out.flush().unwrap();
+                }
+                "QUIT" => {
+                    writeln!(out, "OK").unwrap();
+                    out.flush().unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        std::hint::black_box(&score);
+        return;
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "desktop::tests::writable_toggle_live_edit_and_freeze_in_headless_gui",
+            "--nocapture",
+        ])
+        .env("CHEAT_STAR_GUI_FREEZE_FIXTURE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let address = lines
+        .by_ref()
+        .map(Result::unwrap)
+        .find_map(|s| s.strip_prefix("ready ").and_then(|v| v.parse::<u64>().ok()))
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut child_read = || {
+        writeln!(stdin, "READ").unwrap();
+        stdin.flush().unwrap();
+        lines.next().unwrap().unwrap()
+    };
+
+    let ctx = Context::default();
+    style(&ctx);
+    let mut app = App::default();
+    let process = cheat_star::scan::Process::by_pid(child.id()).unwrap();
+    app.scanner.session = Some(std::sync::Arc::new(process.attach().unwrap()));
+    app.transfer(vec![Record {
+        description: "Score".into(),
+        address: cheat_star::Address {
+            location: address,
+            kind: Kind::I32,
+            bytes: 4,
+        },
+    }]);
+
+    // Wait for initial read-only watch sample.
+    for _ in 0..200 {
+        frame(&ctx, &mut app, vec![]);
+        if app.doc.as_ref().unwrap().watches.value(0) == Some("123456") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.doc.as_ref().unwrap().watches.value(0), Some("123456"));
+    assert!(!app.scanner.session.as_ref().unwrap().is_writable());
+
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(label(&out, "Read only").is_some());
+    assert!(label(&out, "Enable writes").is_some());
+
+    // Explicitly switch to writable mode via Scanner button (async attach).
+    click(&ctx, &mut app, "Enable writes");
+    for _ in 0..200 {
+        frame(&ctx, &mut app, vec![]);
+        if app
+            .scanner
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_writable())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(app.scanner.session.as_ref().unwrap().is_writable());
+    assert!(label(&out, "Writable").is_some());
+    assert!(label(&out, "Switch to read-only").is_some());
+
+    // Give the table & inspector full height in the 760x480 test viewport.
+    click(&ctx, &mut app, "Scanner");
+    frame(&ctx, &mut app, vec![]);
+
+    // Live write from Inspector input + Write button updates child memory and refreshes watch.
+    let key = app.doc.as_ref().unwrap().table.entries[0].key();
+    click(&ctx, &mut app, "New value");
+    frame(&ctx, &mut app, vec![Event::Text("654321".into())]);
+    click(&ctx, &mut app, "Write");
+    assert_eq!(child_read(), "654321");
+    for _ in 0..200 {
+        frame(&ctx, &mut app, vec![]);
+        if app.doc.as_ref().unwrap().watches.value(0) == Some("654321") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.doc.as_ref().unwrap().watches.value(0), Some("654321"));
+
+    // Freeze via Inspector button, verify frozen badge & status bar controls.
+    click(&ctx, &mut app, "Freeze");
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(app.doc.as_ref().unwrap().watches.is_frozen(key));
+    assert_eq!(app.doc.as_ref().unwrap().watches.frozen_count(), 1);
+    assert!(label(&out, "1 frozen").is_some());
+    assert!(label(&out, "Unfreeze all").is_some());
+    assert!(label(&out, "Unfreeze").is_some());
+    assert!(label(&out, "[F] 654321").is_some());
+
+    // Unfreeze via button clears frozen entry.
+    click(&ctx, &mut app, "Unfreeze");
+    frame(&ctx, &mut app, vec![]);
+    assert!(!app.doc.as_ref().unwrap().watches.is_frozen(key));
+    assert_eq!(app.doc.as_ref().unwrap().watches.frozen_count(), 0);
+
+    // Re-freeze, then switching back to read-only automatically stops Freezer.
+    click(&ctx, &mut app, "Freeze");
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.doc.as_ref().unwrap().watches.frozen_count(), 1);
+    click(&ctx, &mut app, "Scanner");
+    frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, "Switch to read-only");
+    for _ in 0..200 {
+        frame(&ctx, &mut app, vec![]);
+        if app
+            .scanner
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.is_writable())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    frame(&ctx, &mut app, vec![]);
+    assert!(!app.scanner.session.as_ref().unwrap().is_writable());
+    assert_eq!(app.doc.as_ref().unwrap().watches.frozen_count(), 0);
+    assert!(app.doc.as_ref().unwrap().watches.contains(0));
+
+    writeln!(stdin, "QUIT").unwrap();
+    stdin.flush().unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "OK");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn hex_and_whole_watches_preserve_semantics_in_gui_edit_and_freeze() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Command, Stdio},
+        sync::atomic::{AtomicI32, AtomicI64, Ordering::SeqCst},
+        time::Duration,
+    };
+
+    if std::env::var_os("CHEAT_STAR_GUI_HEX_WHOLE_FIXTURE").is_some() {
+        let hex_val = AtomicI32::new(40);
+        let fp_val = AtomicI64::new(1_234_567); // 12.34567
+        println!(
+            "\nready {} {}",
+            hex_val.as_ptr() as usize,
+            fp_val.as_ptr() as usize
+        );
+        let mut out = std::io::stdout().lock();
+        for line in std::io::stdin().lock().lines() {
+            let line = line.unwrap();
+            match line.trim() {
+                "READ" => {
+                    writeln!(out, "{} {}", hex_val.load(SeqCst), fp_val.load(SeqCst)).unwrap();
+                    out.flush().unwrap();
+                }
+                "QUIT" => {
+                    writeln!(out, "OK").unwrap();
+                    out.flush().unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        std::hint::black_box((&hex_val, &fp_val));
+        return;
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "desktop::tests::hex_and_whole_watches_preserve_semantics_in_gui_edit_and_freeze",
+            "--nocapture",
+        ])
+        .env("CHEAT_STAR_GUI_HEX_WHOLE_FIXTURE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let (hex_addr, fp_addr) = lines
+        .by_ref()
+        .map(Result::unwrap)
+        .find_map(|s| {
+            let rest = s.strip_prefix("ready ")?;
+            let (a, b) = rest.split_once(' ')?;
+            Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
+        })
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut child_read = || {
+        writeln!(stdin, "READ").unwrap();
+        stdin.flush().unwrap();
+        lines.next().unwrap().unwrap()
+    };
+
+    let xml = format!(
+        r#"<CheatTable><CheatEntries>
+  <CheatEntry><ID>1</ID><Description>"HexNum"</Description><VariableType>4 Bytes</VariableType><ShowAsHex>1</ShowAsHex><Address>{hex_addr:X}</Address></CheatEntry>
+  <CheatEntry><ID>2</ID><Description>"WholeFp"</Description><VariableType>Custom</VariableType><CustomType>CK3 Whole Number</CustomType><Address>{fp_addr:X}</Address></CheatEntry>
+</CheatEntries></CheatTable>"#
+    );
+
+    let ctx = Context::default();
+    style(&ctx);
+    let mut app = App::default();
+    app.scanner.hidden = true;
+    let process = cheat_star::scan::Process::by_pid(child.id()).unwrap();
+    app.scanner.session = Some(std::sync::Arc::new(process.attach_writable().unwrap()));
+    let mut editor = Editor::new(Table::parse(xml).unwrap(), None);
+    let w0 = editor.table.watch(0).unwrap();
+    let w1 = editor.table.watch(1).unwrap();
+    editor.watches.bind(app.scanner.session.as_ref());
+    editor.watches.add(0, w0);
+    editor.watches.add(1, w1);
+    app.doc = Some(editor);
+
+    // Wait for both watch samples.
+    for _ in 0..200 {
+        frame(&ctx, &mut app, vec![]);
+        let w = &app.doc.as_ref().unwrap().watches;
+        if w.value(0) == Some("00000028") && w.value(1) == Some("12") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    {
+        let w = &app.doc.as_ref().unwrap().watches;
+        assert_eq!(w.value(0), Some("00000028"));
+        assert_eq!(w.editable(0), Some("00000028"));
+        assert_eq!(w.value(1), Some("12"));
+        assert_eq!(w.editable(1), Some("12.34567"));
+    }
+
+    // Freeze entry 0 (HexNum) directly using default editable value ("00000028" -> 40, NOT decimal 28).
+    click(&ctx, &mut app, "HexNum");
+    frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, "Freeze");
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(child_read(), "40 1234567");
+
+    // Select entry 1 (WholeFp) and click Freeze directly: must preserve 12.34567 (NOT truncate to 12).
+    click(&ctx, &mut app, "WholeFp");
+    frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, "Freeze");
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(child_read(), "40 1234567");
+
+    // write_live on already-frozen entry updates frozen value cleanly in a single write.
+    {
+        let doc = app.doc.as_mut().unwrap();
+        let k0 = doc.table.entries[0].key();
+        let plan0 = doc.table.watch(0).unwrap();
+        doc.watches.write_live(k0, &plan0, "FF").unwrap();
+        assert_eq!(doc.watches.frozen_value(k0).as_deref(), Some("FF"));
+    }
+    assert_eq!(child_read(), "255 1234567");
+
+    writeln!(stdin, "QUIT").unwrap();
+    stdin.flush().unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "OK");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn frozen_entry_hygiene_across_reorder_delete_group_edit_and_save_copy() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Command, Stdio},
+        sync::atomic::{AtomicI32, Ordering::SeqCst},
+    };
+
+    if std::env::var_os("CHEAT_STAR_GUI_HYGIENE_FIXTURE").is_some() {
+        let pair = [AtomicI32::new(100), AtomicI32::new(200)];
+        println!("\nready {}", pair[0].as_ptr() as usize);
+        let mut out = std::io::stdout().lock();
+        for line in std::io::stdin().lock().lines() {
+            let line = line.unwrap();
+            match line.trim() {
+                "READ" => {
+                    writeln!(out, "{} {}", pair[0].load(SeqCst), pair[1].load(SeqCst)).unwrap();
+                    out.flush().unwrap();
+                }
+                "QUIT" => {
+                    writeln!(out, "OK").unwrap();
+                    out.flush().unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        std::hint::black_box(&pair);
+        return;
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "desktop::tests::frozen_entry_hygiene_across_reorder_delete_group_edit_and_save_copy",
+            "--nocapture",
+        ])
+        .env("CHEAT_STAR_GUI_HYGIENE_FIXTURE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let base = lines
+        .by_ref()
+        .map(Result::unwrap)
+        .find_map(|s| s.strip_prefix("ready ").and_then(|v| v.parse::<u64>().ok()))
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+
+    // Row 0: Group with base address `{base:X}`
+    // Row 1: relative child `+4` (points to pair[1])
+    // Row 2: direct duplicate 1 (`{base:X}`)
+    // Row 3: direct duplicate 2 (`{base:X}` — identical Watch to Row 2)
+    let xml = format!(
+        r#"<CheatTable><CheatEntries>
+  <CheatEntry>
+    <ID>1</ID><Description>"Parent"</Description><GroupHeader>1</GroupHeader><Address>{base:X}</Address>
+    <CheatEntries>
+      <CheatEntry><ID>2</ID><Description>"RelChild"</Description><VariableType>4 Bytes</VariableType><Address>+4</Address></CheatEntry>
+    </CheatEntries>
+  </CheatEntry>
+  <CheatEntry><ID>3</ID><Description>"DupA"</Description><VariableType>4 Bytes</VariableType><Address>{base:X}</Address></CheatEntry>
+  <CheatEntry><ID>4</ID><Description>"DupB"</Description><VariableType>4 Bytes</VariableType><Address>{base:X}</Address></CheatEntry>
+</CheatEntries></CheatTable>"#
+    );
+
+    let ctx = Context::default();
+    style(&ctx);
+    let mut app = App::default();
+    app.scanner.hidden = true;
+    let process = cheat_star::scan::Process::by_pid(child.id()).unwrap();
+    app.scanner.session = Some(std::sync::Arc::new(process.attach_writable().unwrap()));
+    app.doc = Some(Editor::new(Table::parse(xml).unwrap(), None));
+    frame(&ctx, &mut app, vec![]);
+
+    // Freeze RelChild (row 1) and DupB (row 3), leaving DupA (row 2) unfrozen.
+    {
+        let doc = app.doc.as_mut().unwrap();
+        let k1 = doc.table.entries[1].key();
+        let w1 = doc.table.watch(1).unwrap();
+        doc.watches.add(1, w1.clone());
+        doc.watches.freeze(k1, w1, "222".into()).unwrap();
+
+        let k3 = doc.table.entries[3].key();
+        let w3 = doc.table.watch(3).unwrap();
+        doc.watches.add(3, w3.clone());
+        doc.watches.freeze(k3, w3, "333".into()).unwrap();
+    }
+
+    // 1. Reorder: move DupB (row 3) up above DupA (row 2).
+    // Now row 2 is DupB (old key 3, frozen) and row 3 is DupA (old key 2, unfrozen).
+    {
+        let doc = app.doc.as_mut().unwrap();
+        doc.selected = Some(3);
+        doc.execute_command(organize::Command::Arrange(cheat_star::Arrange::Up))
+            .unwrap();
+        assert_eq!(doc.table.entries[2].description.value, "DupB");
+        assert_eq!(doc.table.entries[3].description.value, "DupA");
+        assert!(doc.watches.is_frozen(doc.table.entries[2].key()));
+        assert!(!doc.watches.is_frozen(doc.table.entries[3].key()));
+        assert_eq!(doc.watches.frozen_count(), 2);
+    }
+
+    // 2. Save copy re-parses the XML and renumbers all entry keys to 0..4.
+    // DupB (now at row 2, new key 2) must stay frozen and DupA (row 3, new key 3) must NOT gain a freeze!
+    let dir = tempfile::tempdir().unwrap();
+    app.save_to(dir.path().join("saved.CT"));
+    assert!(app.error.is_none(), "{:?}", app.error);
+    {
+        let doc = app.doc.as_ref().unwrap();
+        assert_eq!(doc.table.entries[1].key(), 1);
+        assert_eq!(doc.table.entries[2].key(), 2);
+        assert_eq!(doc.table.entries[3].key(), 3);
+        assert_eq!(doc.table.entries[2].description.value, "DupB");
+        assert_eq!(doc.table.entries[3].description.value, "DupA");
+        assert!(doc.watches.is_frozen(doc.table.entries[1].key()));
+        assert_eq!(
+            doc.watches
+                .frozen_value(doc.table.entries[1].key())
+                .as_deref(),
+            Some("222")
+        );
+        assert!(doc.watches.is_frozen(doc.table.entries[2].key()));
+        assert_eq!(
+            doc.watches
+                .frozen_value(doc.table.entries[2].key())
+                .as_deref(),
+            Some("333")
+        );
+        assert!(!doc.watches.is_frozen(doc.table.entries[3].key()));
+        assert_eq!(doc.watches.frozen_count(), 2);
+    }
+
+    // 3. Clearing the parent Group's base address in the Inspector invalidates
+    // the watched & frozen relative child (row 1) despite the Group early return.
+    frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, "Parent");
+    frame(&ctx, &mut app, vec![]);
+    let parent_addr = format!("{base:X}");
+    click(&ctx, &mut app, &parent_addr);
+    shortcut(&ctx, &mut app, Key::A, Modifiers::COMMAND);
+    shortcut(&ctx, &mut app, Key::Backspace, Modifiers::NONE);
+    frame(&ctx, &mut app, vec![]);
+    {
+        let doc = app.doc.as_ref().unwrap();
+        assert!(doc.table.entries[0].address.value.is_empty());
+        assert!(!doc.watches.contains(1));
+        assert!(!doc.watches.is_frozen(doc.table.entries[1].key()));
+        assert!(doc.watches.is_frozen(doc.table.entries[2].key()));
+        assert_eq!(doc.watches.frozen_count(), 1);
+    }
+
+    // 4. Editing a direct frozen entry's address in the Inspector unfreezes it.
+    click(&ctx, &mut app, "DupB");
+    frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, &parent_addr);
+    frame(&ctx, &mut app, vec![Event::Text("0".into())]);
+    frame(&ctx, &mut app, vec![]);
+    {
+        let doc = app.doc.as_ref().unwrap();
+        assert!(!doc.watches.is_frozen(doc.table.entries[2].key()));
+        assert_eq!(doc.watches.frozen_count(), 0);
+    }
+
+    // 5. Removing a newly added frozen entry clears its freeze.
+    app.transfer(vec![Record {
+        description: "TempFrozen".into(),
+        address: cheat_star::Address {
+            location: base,
+            kind: Kind::I32,
+            bytes: 4,
+        },
+    }]);
+    frame(&ctx, &mut app, vec![]);
+    {
+        let doc = app.doc.as_mut().unwrap();
+        let last = doc.table.entries.len() - 1;
+        let key = doc.table.entries[last].key();
+        let plan = doc.table.watch(last).unwrap();
+        doc.watches.freeze(key, plan, "444".into()).unwrap();
+        assert_eq!(doc.watches.frozen_count(), 1);
+    }
+    click(&ctx, &mut app, "Remove new entry");
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.doc.as_ref().unwrap().watches.frozen_count(), 0);
+
+    writeln!(stdin, "QUIT").unwrap();
+    stdin.flush().unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "OK");
+    assert!(child.wait().unwrap().success());
+}

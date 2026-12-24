@@ -7,6 +7,12 @@ pub enum AccessError {
     Missing(u64),
     Ambiguous(String),
     Cancelled,
+    ReadOnly,
+    PartialWrite {
+        address: u64,
+        written: usize,
+        total: usize,
+    },
 }
 impl fmt::Display for AccessError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -17,6 +23,15 @@ impl fmt::Display for AccessError {
             Self::Missing(at) => write!(f, "Outside readable game data at {at:X}"),
             Self::Ambiguous(name) => write!(f, "Ambiguous module ‘{name}’"),
             Self::Cancelled => write!(f, "Scan cancelled"),
+            Self::ReadOnly => write!(f, "Session is read-only. Enable writes explicitly."),
+            Self::PartialWrite {
+                address,
+                written,
+                total,
+            } => write!(
+                f,
+                "Partial write at {address:X}: {written} of {total} bytes written"
+            ),
         }
     }
 }
@@ -51,6 +66,8 @@ impl AccessError {
             Self::Missing(_) => "missing",
             Self::Ambiguous(_) => "ambiguous",
             Self::Cancelled => "cancelled",
+            Self::ReadOnly => "read_only",
+            Self::PartialWrite { .. } => "partial_write",
         }
     }
 }
@@ -66,5 +83,16 @@ mod tests {
             let error = classify(std::io::Error::from(kind).into());
             assert_eq!(error.downcast_ref::<AccessError>().unwrap().code(), code);
         }
+        assert_eq!(AccessError::ReadOnly.code(), "read_only");
+        let partial = AccessError::PartialWrite {
+            address: 0x1000,
+            written: 4,
+            total: 8,
+        };
+        assert_eq!(partial.code(), "partial_write");
+        assert_eq!(
+            partial.to_string(),
+            "Partial write at 1000: 4 of 8 bytes written"
+        );
     }
 }

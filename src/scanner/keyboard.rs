@@ -10,6 +10,13 @@ impl Scanner {
             }
             return;
         }
+        if self.switching.is_some() {
+            if pressed(Modifiers::NONE, Key::Escape) {
+                self.attaching.invalidate();
+                self.switching = None;
+            }
+            return;
+        }
         if pressed(Modifiers::COMMAND, Key::R) {
             self.range = Some(Default::default());
         } else if pressed(Modifiers::COMMAND, Key::K) {

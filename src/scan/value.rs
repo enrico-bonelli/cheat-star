@@ -71,6 +71,44 @@ impl Kind {
         matches!(self, Self::Utf8 | Self::Utf16)
     }
 
+    pub(crate) fn is_integer(self) -> bool {
+        matches!(
+            self,
+            Self::I8
+                | Self::U8
+                | Self::I16
+                | Self::U16
+                | Self::I32
+                | Self::U32
+                | Self::I64
+                | Self::U64
+        )
+    }
+
+    pub(crate) fn encode_hex(self, input: &str) -> Result<Vec<u8>> {
+        ensure!(
+            self.is_integer(),
+            "Hexadecimal input requires an integer record"
+        );
+        let raw = input.trim();
+        let hex = raw
+            .strip_prefix("0x")
+            .or_else(|| raw.strip_prefix("0X"))
+            .or_else(|| raw.strip_prefix('$'))
+            .unwrap_or(raw);
+        ensure!(
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid hexadecimal value"
+        );
+        let n = u64::from_str_radix(hex, 16).context("Hexadecimal value exceeds record width")?;
+        let width = self.width();
+        ensure!(
+            width == 8 || n < 1u64 << (width * 8),
+            "Hexadecimal value exceeds record width"
+        );
+        Ok(n.to_le_bytes()[..width].to_vec())
+    }
+
     pub(crate) fn width(self) -> usize {
         match self {
             Self::I8 | Self::U8 => 1,

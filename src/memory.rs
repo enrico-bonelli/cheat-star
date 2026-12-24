@@ -1,6 +1,7 @@
-//! Floating, read-only memory viewer owned by a single scanner session.
+//! Floating memory viewer owned by a single scanner session.
 use crate::desktop::i18n::tr;
 use crate::desktop::{ACCENT, INK, MUTED, SURFACE, TEXT, kind_picker, primary};
+use anyhow::{Result, ensure};
 use cheat_star::{
     Address, Record,
     scan::{
@@ -16,6 +17,19 @@ const STEP: u64 = VIEW_BYTES as u64;
 const LAST_PAGE: u64 = (u64::MAX - STEP) & !0xf;
 const CHANGED: Color32 = Color32::from_rgb(255, 190, 94);
 
+fn parse_hex_byte(input: &str) -> Result<u8> {
+    let trimmed = input.trim();
+    let digits = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    ensure!(
+        (1..=2).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Expected hexadecimal byte"
+    );
+    Ok(u8::from_str_radix(digits, 16)?)
+}
+
 #[derive(Default)]
 pub struct Viewer {
     open: bool,
@@ -29,9 +43,18 @@ pub struct Viewer {
     previous: Option<MemoryPage>,
     last: Option<Instant>,
     error: Option<String>,
+    edit_at: Option<u64>,
+    edit_kind: Kind,
+    edit_byte: String,
+    edit_value: String,
+    focus_edit: bool,
 }
 
 impl Viewer {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     pub fn open(&mut self) {
         self.open = true;
         self.last = None;
@@ -121,7 +144,11 @@ impl Viewer {
     fn toolbar(&mut self, ui: &mut Ui, session: &Session) {
         ui.horizontal(|ui| {
             let p = session.process();
-            ui.colored_label(ACCENT, tr("Read only"));
+            if session.is_writable() {
+                ui.colored_label(CHANGED, tr("Writable"));
+            } else {
+                ui.colored_label(ACCENT, tr("Read only"));
+            }
             ui.label(format!("{} · PID {}", p.name, p.pid));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(tr("Refresh")).clicked() {
@@ -179,7 +206,7 @@ impl Viewer {
         });
     }
 
-    fn contents(&mut self, ui: &mut Ui) -> Option<Record> {
+    fn contents(&mut self, ui: &mut Ui, session: &Session) -> Option<Record> {
         let (Some(page), Some(at)) = (&self.page, self.selected) else {
             if self.error.is_none() {
                 ui.label(tr("Enter a hexadecimal address or right-click a scan result or table row and choose Browse memory."));
@@ -205,6 +232,7 @@ impl Viewer {
         };
         let mut add = None;
         let mut available = false;
+        let mut preview_text = None;
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("{at:016X}"))
@@ -214,6 +242,7 @@ impl Viewer {
             kind_picker(ui, "interpret", &mut self.kind, 174.);
             let preview = page.preview(at, self.kind);
             available = preview.is_some();
+            preview_text = preview.as_ref().map(|(s, _)| s.clone());
             let value = preview.as_ref().map(|(s, _)| s.as_str());
             let label = match value {
                 None => tr("Unavailable").to_owned(),
@@ -253,8 +282,71 @@ impl Viewer {
                 });
             }
         });
+        let selected_byte = page.byte(at);
+        if session.is_writable()
+            && let Some(byte) = selected_byte
+        {
+            if self.edit_at != Some(at) || self.edit_kind != self.kind {
+                self.edit_at = Some(at);
+                self.edit_kind = self.kind;
+                self.edit_byte = format!("{byte:02X}");
+                self.edit_value = preview_text.unwrap_or_default();
+            }
+            if ui
+                .ctx()
+                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F2))
+            {
+                self.focus_edit = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label(tr("Byte"));
+                let byte_field = ui.add(
+                    egui::TextEdit::singleline(&mut self.edit_byte)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(48.)
+                        .hint_text("FF"),
+                );
+                if std::mem::take(&mut self.focus_edit) {
+                    crate::desktop::focus_text(&byte_field, &self.edit_byte);
+                }
+                let byte_enter = byte_field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if ui.button(tr("Write byte")).clicked() || byte_enter {
+                    match parse_hex_byte(&self.edit_byte)
+                        .and_then(|val| session.write_bytes(at, &[val]))
+                    {
+                        Ok(()) => {
+                            self.error = None;
+                            self.pending.invalidate();
+                            self.last = None;
+                            ui.ctx().request_repaint();
+                        }
+                        Err(err) => self.error = Some(crate::desktop::i18n::engine(&err)),
+                    }
+                }
+                ui.separator();
+                ui.label(tr("Value"));
+                let val_field = ui.add(
+                    egui::TextEdit::singleline(&mut self.edit_value)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(150.)
+                        .hint_text(tr("Typed value")),
+                );
+                let val_enter = val_field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if ui.button(tr("Write value")).clicked() || val_enter {
+                    match session.write_value(at, self.kind, &self.edit_value) {
+                        Ok(_) => {
+                            self.error = None;
+                            self.pending.invalidate();
+                            self.last = None;
+                            ui.ctx().request_repaint();
+                        }
+                        Err(err) => self.error = Some(crate::desktop::i18n::engine(&err)),
+                    }
+                }
+            });
+        }
         if self.error.is_none() {
-            let hint = if page.byte(at).is_none() {
+            let hint = if selected_byte.is_none() {
                 tr("Selected byte unavailable. Choose a readable mapping.")
             } else if !available {
                 tr(
@@ -279,7 +371,7 @@ impl Viewer {
         let mut open = true;
         let mut add = None;
         egui::Window::new(tr("Memory viewer"))
-            .default_pos(ctx.content_rect().center() - vec2(349., 215.))
+            .default_pos(ctx.content_rect().center() - vec2(349., 226.))
             .fade_in(false)
             .fade_out(false)
             .frame(egui::Frame::window(&ctx.global_style()).fill(SURFACE))
@@ -314,7 +406,7 @@ impl Viewer {
                     }
                 }
                 self.refresh(ctx, session);
-                add = self.contents(ui);
+                add = self.contents(ui, session);
                 if let Some(err) = &self.error {
                     ui.colored_label(Color32::LIGHT_RED, err);
                 }
@@ -325,6 +417,10 @@ impl Viewer {
             self.page = None;
             self.previous = None;
             self.error = None;
+            self.edit_at = None;
+            self.edit_byte.clear();
+            self.edit_value.clear();
+            self.focus_edit = false;
         }
         add
     }
@@ -484,6 +580,171 @@ mod tests {
         viewer.jump(u64::MAX);
         assert!(viewer.error.is_some());
         assert_eq!(viewer.selected, previous);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn viewer_live_hex_and_value_edit_requires_writable_session() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            process::{Command, Stdio},
+            sync::atomic::{AtomicI32, Ordering::SeqCst},
+        };
+
+        #[repr(align(4096))]
+        struct RoPage([u8; 4096]);
+        static RO: RoPage = RoPage([0x55; 4096]);
+
+        if std::env::var_os("CHEAT_STAR_VIEWER_EDIT_FIXTURE").is_some() {
+            let value = AtomicI32::new(0x1122_3344);
+            println!(
+                "\nready {} {}",
+                value.as_ptr() as usize,
+                std::ptr::from_ref(&RO.0).cast::<()>() as usize
+            );
+            let mut out = std::io::stdout().lock();
+            for line in std::io::stdin().lock().lines() {
+                let line = line.unwrap();
+                match line.trim() {
+                    "READ" => {
+                        writeln!(out, "{}", value.load(SeqCst)).unwrap();
+                        out.flush().unwrap();
+                    }
+                    "QUIT" => {
+                        writeln!(out, "OK").unwrap();
+                        out.flush().unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            std::hint::black_box((&value, &RO));
+            return;
+        }
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "desktop::memory::tests::viewer_live_hex_and_value_edit_requires_writable_session",
+                "--nocapture",
+            ])
+            .env("CHEAT_STAR_VIEWER_EDIT_FIXTURE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let (addr, ro_addr) = lines
+            .by_ref()
+            .map(Result::unwrap)
+            .find_map(|s| {
+                let rest = s.strip_prefix("ready ")?;
+                let (a, b) = rest.split_once(' ')?;
+                Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))
+            })
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut child_read = || {
+            writeln!(stdin, "READ").unwrap();
+            stdin.flush().unwrap();
+            lines.next().unwrap().unwrap().parse::<i32>().unwrap()
+        };
+
+        let process = cheat_star::scan::Process::by_pid(child.id()).unwrap();
+        let ro_session = std::sync::Arc::new(process.attach().unwrap());
+        let rw_session = std::sync::Arc::new(process.attach_writable().unwrap());
+
+        let ctx = Context::default();
+        crate::desktop::style(&ctx);
+        let run_frame =
+            |viewer: &mut Viewer, session: &std::sync::Arc<Session>, events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(760., 480.),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |_| {
+                    assert!(viewer.draw(&ctx, session).is_none());
+                });
+                out.textures_delta.clear();
+                out
+            };
+        let wait_loaded = |viewer: &mut Viewer, session: &std::sync::Arc<Session>| {
+            for _ in 0..200 {
+                let out = run_frame(viewer, session, vec![]);
+                if viewer
+                    .page
+                    .as_ref()
+                    .is_some_and(|p| p.start() == viewer.start)
+                {
+                    return out;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("viewer page load timeout")
+        };
+        let click_label = |viewer: &mut Viewer, session: &std::sync::Arc<Session>, text: &str| {
+            let out = run_frame(viewer, session, vec![]);
+            let pos = crate::desktop::tests::label(&out, text)
+                .unwrap_or_else(|| panic!("missing {text}"));
+            for pressed in [true, false] {
+                run_frame(
+                    viewer,
+                    session,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+
+        let mut viewer = Viewer::default();
+        viewer.browse(addr, Kind::I32);
+
+        // Read-only session shows "Read only" and hides edit buttons.
+        let out_ro = wait_loaded(&mut viewer, &ro_session);
+        assert!(crate::desktop::tests::label(&out_ro, "Read only").is_some());
+        assert!(crate::desktop::tests::label(&out_ro, "Write byte").is_none());
+        assert!(crate::desktop::tests::label(&out_ro, "Write value").is_none());
+
+        // Writable session shows "Writable" and inline edit controls.
+        let out_rw = run_frame(&mut viewer, &rw_session, vec![]);
+        assert!(crate::desktop::tests::label(&out_rw, "Writable").is_some());
+        assert!(crate::desktop::tests::label(&out_rw, "Write byte").is_some());
+        assert!(crate::desktop::tests::label(&out_rw, "Write value").is_some());
+
+        // Write lowest byte 0x2A via Write byte.
+        viewer.edit_byte = "0x2A".into();
+        click_label(&mut viewer, &rw_session, "Write byte");
+        assert!(viewer.error.is_none(), "{:?}", viewer.error);
+        assert_eq!(child_read(), 0x1122_332A);
+
+        // Write full i32 value via Write value.
+        viewer.edit_value = "987654".into();
+        click_label(&mut viewer, &rw_session, "Write value");
+        assert!(viewer.error.is_none(), "{:?}", viewer.error);
+        assert_eq!(child_read(), 987_654);
+
+        // Writing to a read-only mapping surfaces an error cleanly.
+        viewer.browse(ro_addr, Kind::U8);
+        wait_loaded(&mut viewer, &rw_session);
+        viewer.edit_byte = "99".into();
+        click_label(&mut viewer, &rw_session, "Write byte");
+        assert!(viewer.error.is_some());
+
+        writeln!(stdin, "QUIT").unwrap();
+        stdin.flush().unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "OK");
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]

@@ -224,7 +224,7 @@ impl Scanner {
         });
         let can_refine = self.can_refine();
         ui.horizontal_wrapped(|ui| {
-            let enabled = self.selected.is_some();
+            let enabled = self.selected.is_some() && !self.busy();
             let action = |title: &'static str, primary: bool| {
                 if primary {
                     Button::new(RichText::new(tr(title)).color(INK).strong()).fill(ACCENT)
@@ -237,14 +237,16 @@ impl Scanner {
                 .on_hover_text(tr(
                     "Start over with an exact value, inclusive interval or unknown value",
                 ))
-                .on_disabled_hover_text(if compare {
+                .on_disabled_hover_text(if self.switching.is_some() {
+                    tr("Switching process access mode")
+                } else if compare {
                     tr("Choose Exact, Between or Unknown to start over.")
                 } else {
                     tr("Select a game first")
                 })
                 .clicked();
             let next = ui
-                .add_enabled(can_refine, action("Next scan", can_refine))
+                .add_enabled(!self.busy() && can_refine, action("Next scan", can_refine))
                 .on_hover_text(tr("Filter the previous results"))
                 .clicked();
             if enabled
@@ -255,7 +257,7 @@ impl Scanner {
             }
             if ui
                 .add_enabled(
-                    !self.history.is_empty() && self.job.is_none(),
+                    !self.history.is_empty() && !self.busy(),
                     Button::new(tr("Undo")),
                 )
                 .clicked()

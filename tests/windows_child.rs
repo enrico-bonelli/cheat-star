@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 use cheat_star::{
     Table,
-    scan::{Process, Progress, Request},
+    scan::{AccessError, AccessMode, Kind, Process, Progress, Request},
 };
 use std::{
     fs,
@@ -84,9 +84,47 @@ fn replay(mut cmd: Command) {
             );
         }
     }
+    assert_eq!(
+        session
+            .write_value(score, Kind::U32, "999")
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::ReadOnly)
+    );
+    let writable = processes[0].attach_writable().unwrap();
+    assert_eq!(writable.mode(), AccessMode::ReadWrite);
+    assert!(writable.is_writable());
+    writable.write_value(score, Kind::U32, "999").unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"i").unwrap();
+    assert_eq!(read(), 1000);
+    let reading = writable
+        .observe(&[&watch], &Default::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!((reading.location, reading.value), (score, "1000".into()));
+    let (written_at, _) = writable
+        .write_watch(&watch, &Default::default(), "1234")
+        .unwrap();
+    assert_eq!(written_at, score);
+    child.stdin.as_mut().unwrap().write_all(b"+").unwrap();
+    assert_eq!(read(), 1236);
+    let reading = writable
+        .observe(&[&watch], &Default::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!((reading.location, reading.value), (score, "1236".into()));
     child.stdin.take().unwrap().write_all(b"q").unwrap();
     assert!(child.wait().unwrap().success());
     assert!(session.observe(&[&watch], &Default::default()).is_err());
+    assert_eq!(
+        writable
+            .write_value(score, Kind::U32, "1")
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::Closed)
+    );
 }
 #[test]
 #[ignore = "packaging/windows-check.sh wine"]

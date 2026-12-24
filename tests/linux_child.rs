@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 use cheat_star::{
     Address, Table,
-    scan::{Filter, Kind, MemoryImage, Process, Progress, ScanOptions, Session, Snapshot, Watch},
+    scan::{
+        AccessError, AccessMode, Filter, Freezer, Kind, Launched, MAX_WRITE, MemoryImage, Process,
+        Progress, ScanOptions, Session, Snapshot, Watch, WritePolicy,
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -1107,4 +1110,671 @@ if sys.stdin.readline().strip() == 'QUIT':
         row(&hits, region.span.start);
     }
     target.quit();
+}
+
+#[test]
+fn launched_default_attach_is_read_only_and_exiting_child_fails_fast() {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star-fixture"));
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut launched = Launched::spawn(&mut cmd).unwrap();
+    let mut output = BufReader::new(launched.child_mut().stdout.take().unwrap());
+    let mut hello = String::new();
+    output.read_line(&mut hello).unwrap();
+    let info: Value = serde_json::from_str(&hello).unwrap();
+    let score = u64::from_str_radix(
+        info["fields"]["score"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("0x")
+            .unwrap(),
+        16,
+    )
+    .unwrap();
+    assert_eq!(launched.pid(), launched.process().pid);
+    assert_eq!(launched.pid(), info["pid"].as_u64().unwrap() as u32);
+    assert!(launched.try_wait().unwrap().is_none());
+
+    let session = launched.attach().unwrap();
+    assert_eq!(session.mode(), AccessMode::ReadOnly);
+    assert!(!session.is_writable());
+    assert_eq!(
+        session
+            .write_bytes(score, &999i32.to_le_bytes())
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::ReadOnly)
+    );
+    assert_eq!(
+        session
+            .write_value(score, Kind::I32, "999")
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::ReadOnly)
+    );
+    let plan = watch(&format!("{score:X}"));
+    assert_eq!(
+        session
+            .write_watch(&plan, &Default::default(), "999")
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::ReadOnly)
+    );
+
+    launched.stop().unwrap();
+    assert!(launched.try_wait().unwrap().is_some());
+
+    let mut missing = Command::new("/nonexistent/cheat-star-missing-binary");
+    let started = std::time::Instant::now();
+    assert!(Launched::spawn(&mut missing).is_err());
+    assert!(started.elapsed() < std::time::Duration::from_millis(400));
+
+    let mut short_lived = Command::new("sh");
+    short_lived
+        .args(["-c", "exit 0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let started = std::time::Instant::now();
+    match Launched::spawn(&mut short_lived) {
+        Err(_) => assert!(started.elapsed() < std::time::Duration::from_millis(400)),
+        Ok(mut short) => {
+            assert!(short.child_mut().wait().unwrap().success());
+            assert_eq!(
+                short.attach().err().unwrap().downcast_ref::<AccessError>(),
+                Some(&AccessError::Closed)
+            );
+        }
+    }
+}
+
+#[test]
+fn writable_session_modifies_live_scalars_text_and_pointer_chain() {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star-fixture"));
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut launched = Launched::spawn(&mut cmd).unwrap();
+    let mut output = BufReader::new(launched.child_mut().stdout.take().unwrap());
+    let mut read_line = || {
+        let mut line = String::new();
+        assert_ne!(output.read_line(&mut line).unwrap(), 0, "unexpected EOF");
+        line.trim_end().to_owned()
+    };
+    let hello: Value = serde_json::from_str(&read_line()).unwrap();
+    let mut fields = BTreeMap::new();
+    for (name, raw) in hello["fields"].as_object().unwrap() {
+        let addr =
+            u64::from_str_radix(raw.as_str().unwrap().strip_prefix("0x").unwrap(), 16).unwrap();
+        fields.insert(name.clone(), addr);
+    }
+    let session = launched.attach_writable().unwrap();
+    assert_eq!(session.mode(), AccessMode::ReadWrite);
+    assert!(session.is_writable());
+    let mut stdin = launched.child_mut().stdin.take().unwrap();
+    let mut send = |req: &str| {
+        writeln!(stdin, "{req}").unwrap();
+        read_line()
+    };
+
+    // Scalar integer write (no stdin SET): child observes written value directly.
+    let written = session
+        .write_value(fields["score"], Kind::I32, "987654")
+        .unwrap();
+    assert_eq!(written, 987_654i32.to_le_bytes());
+    assert_eq!(send("READ score"), "987654");
+    assert_eq!(send("INC"), "OK");
+    assert_eq!(send("READ score"), "987655");
+
+    // Float and double writes.
+    session
+        .write_value(fields["f32"], Kind::F32, "42.5")
+        .unwrap();
+    session
+        .write_value(fields["f64"], Kind::F64, "-99.25")
+        .unwrap();
+    assert_eq!(send("READ f32"), "42.5");
+    assert_eq!(send("READ f64"), "-99.25");
+
+    // UTF-8 and UTF-16LE text writes (NUL-terminated within existing buffers).
+    session
+        .write_value(fields["utf8"], Kind::Utf8, "Star-7\0")
+        .unwrap();
+    session
+        .write_value(fields["utf16"], Kind::Utf16, "Hi-★\0")
+        .unwrap();
+    assert_eq!(send("READ utf8"), "Star-7");
+    assert_eq!(send("READ utf16"), "Hi-★");
+
+    // write_watch rejects text whose encoded length exceeds watch.bytes.
+    let short_utf8 = Table::parse(format!(
+        "<CheatTable><CheatEntries><CheatEntry><ID>42</ID><VariableType>String</VariableType><Length>4</Length><Address>{:X}</Address></CheatEntry></CheatEntries></CheatTable>",
+        fields["utf8"]
+    ))
+    .unwrap()
+    .watch(0)
+    .unwrap();
+    assert!(
+        session
+            .write_watch(&short_utf8, &Default::default(), "12345")
+            .is_err()
+    );
+    assert_eq!(send("READ utf8"), "Star-7");
+
+    // Pointer-chain writes via write_watch across REPOINT (signed 4-byte watch).
+    let chain = Table::parse(format!(
+        "<CheatTable><CheatEntries><CheatEntry><ID>41</ID><VariableType>4 Bytes</VariableType><ShowAsSigned>1</ShowAsSigned><Address>[[{:X}]]</Address></CheatEntry></CheatEntries></CheatTable>",
+        fields["root"]
+    ))
+    .unwrap()
+    .watch(0)
+    .unwrap();
+    let (at_score, bytes_score) = session
+        .write_watch(&chain, &Default::default(), "-54321")
+        .unwrap();
+    assert_eq!(at_score, fields["score"]);
+    assert_eq!(bytes_score, (-54_321i32).to_le_bytes());
+    assert_eq!(send("READ score"), "-54321");
+
+    assert_eq!(send("REPOINT"), "OK");
+    let (at_reserve, bytes_reserve) = session
+        .write_watch(&chain, &Default::default(), "24680")
+        .unwrap();
+    assert_eq!(at_reserve, fields["reserve"]);
+    assert_eq!(bytes_reserve, 24_680i32.to_le_bytes());
+    assert_eq!(send("READ reserve"), "24680");
+    assert_eq!(send("READ score"), "-54321");
+
+    // Boundary and permission checks.
+    assert!(session.write_bytes(fields["score"], &[]).is_err());
+    assert!(
+        session
+            .write_bytes(fields["score"], &vec![0u8; MAX_WRITE + 1])
+            .is_err()
+    );
+    assert!(session.write_bytes(u64::MAX, &[1]).is_err());
+    assert_eq!(
+        session
+            .write_bytes(0x1000, &[1, 2, 3, 4])
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::Missing(0x1000))
+    );
+    assert_eq!(
+        session
+            .write_bytes(fields["readonly"], &[0x99, 0x99, 0x99, 0x99])
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::Missing(fields["readonly"]))
+    );
+    assert_eq!(
+        session
+            .memory_page(fields["readonly"])
+            .unwrap()
+            .byte(fields["readonly"]),
+        Some(0x56)
+    );
+
+    // Writing into an executable r-xp mapping fails with AccessError::Missing.
+    let regions = session.readable_regions().unwrap();
+    let code_region = regions
+        .iter()
+        .find(|r| r.permissions == "r-xp" && r.name.ends_with("cheat-star-fixture"))
+        .unwrap();
+    assert_eq!(
+        session
+            .write_bytes(code_region.span.start, &[0x90, 0x90, 0x90, 0x90])
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::Missing(code_region.span.start))
+    );
+
+    // Writing across the end boundary of a writable mapping fails with AccessError::Missing.
+    let rw_region = regions
+        .iter()
+        .find(|r| r.permissions.starts_with("rw") && r.span.contains(&fields["score"]))
+        .unwrap();
+    let boundary = rw_region.span.end - 2;
+    assert_eq!(
+        session
+            .write_bytes(boundary, &[1, 2, 3, 4])
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::Missing(boundary))
+    );
+
+    // Writing after child exit fails with AccessError::Closed.
+    assert_eq!(send("QUIT"), "OK");
+    assert!(launched.child_mut().wait().unwrap().success());
+    assert_eq!(
+        session
+            .write_value(fields["score"], Kind::I32, "1")
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::Closed)
+    );
+}
+
+#[test]
+fn freezer_requires_writable_session_and_tracks_moving_chain_under_decay() {
+    use std::{sync::Arc, time::Duration};
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star-fixture"));
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut launched = Launched::spawn(&mut cmd).unwrap();
+    let mut output = BufReader::new(launched.child_mut().stdout.take().unwrap());
+    let mut read_line = || {
+        let mut line = String::new();
+        assert_ne!(output.read_line(&mut line).unwrap(), 0, "unexpected EOF");
+        line.trim_end().to_owned()
+    };
+    let hello: Value = serde_json::from_str(&read_line()).unwrap();
+    let mut fields = BTreeMap::new();
+    for (name, raw) in hello["fields"].as_object().unwrap() {
+        let addr =
+            u64::from_str_radix(raw.as_str().unwrap().strip_prefix("0x").unwrap(), 16).unwrap();
+        fields.insert(name.clone(), addr);
+    }
+
+    // Read-only sessions must reject Freezer::new with AccessError::ReadOnly.
+    let ro = Arc::new(launched.attach().unwrap());
+    assert_eq!(
+        Freezer::new(ro, Duration::from_millis(15))
+            .err()
+            .unwrap()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::ReadOnly)
+    );
+
+    let rw = Arc::new(launched.attach_writable().unwrap());
+    let freezer = Freezer::new(rw, Duration::from_millis(15)).unwrap();
+    assert!(freezer.is_empty());
+
+    let mut stdin = launched.child_mut().stdin.take().unwrap();
+    let mut send = |req: &str| {
+        writeln!(stdin, "{req}").unwrap();
+        read_line()
+    };
+
+    let chain = Table::parse(format!(
+        "<CheatTable><CheatEntries><CheatEntry><ID>41</ID><VariableType>4 Bytes</VariableType><ShowAsSigned>1</ShowAsSigned><Address>[[{:X}]]</Address></CheatEntry></CheatEntries></CheatTable>",
+        fields["root"]
+    ))
+    .unwrap()
+    .watch(0)
+    .unwrap();
+
+    // Invalid value fails synchronously without inserting a frozen entry.
+    assert!(
+        freezer
+            .set(1, chain.clone(), "not-a-number".into())
+            .is_err()
+    );
+    assert!(freezer.is_empty());
+
+    // Freeze [[root]] at 777 under active DECAY (~5 ms decrement).
+    freezer.set(1, chain.clone(), "777".into()).unwrap();
+    assert!(freezer.contains(1));
+    assert_eq!(freezer.value(1).as_deref(), Some("777"));
+    assert_eq!(freezer.len(), 1);
+    assert_eq!(send("DECAY"), "OK");
+    std::thread::sleep(Duration::from_millis(120));
+
+    // Mid-decay REPOINT switches [[root]] from score to reserve.
+    assert_eq!(send("REPOINT"), "OK");
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(send("STOP_DECAY"), "OK");
+    // Allow at least two freeze ticks after decay stops so the frozen target settles cleanly.
+    std::thread::sleep(Duration::from_millis(45));
+    assert_eq!(send("READ reserve"), "777");
+
+    // REPOINT back to score and confirm freezer immediately restores score to 777.
+    assert_eq!(send("REPOINT"), "OK");
+    std::thread::sleep(Duration::from_millis(45));
+    assert_eq!(send("READ score"), "777");
+    let status = freezer.status();
+    assert_eq!(status.active, 1);
+    assert!(
+        status.writes > 2,
+        "expected multiple freeze writes: {status:?}"
+    );
+    assert!(status.fatal.is_none());
+
+    // Unfreezing allows DECAY to drop score below 777.
+    assert!(freezer.remove(1));
+    assert!(!freezer.contains(1));
+    assert!(freezer.is_empty());
+    assert_eq!(send("DECAY"), "OK");
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(send("STOP_DECAY"), "OK");
+    let after_decay: i32 = send("READ score").parse().unwrap();
+    assert!(
+        after_decay < 777,
+        "expected score to drop after unfreeze, got {after_decay}"
+    );
+
+    // Transient per-entry error (unbound symbol) does not halt other frozen entries,
+    // and recovers automatically once symbols are restored.
+    let sym_watch = Table::parse(
+        "<CheatTable><CheatEntries><CheatEntry><ID>42</ID><VariableType>4 Bytes</VariableType><ShowAsSigned>1</ShowAsSigned><Address>my_reserve</Address></CheatEntry></CheatEntries></CheatTable>"
+            .into(),
+    )
+    .unwrap()
+    .watch(0)
+    .unwrap();
+    freezer.set_symbols(BTreeMap::from([("my_reserve".into(), fields["reserve"])]));
+    freezer.set(1, chain.clone(), "777".into()).unwrap();
+    freezer.set(2, sym_watch, "888".into()).unwrap();
+    assert_eq!(freezer.len(), 2);
+    assert_eq!(send("READ reserve"), "888");
+    // Unbind symbol so entry 2 encounters a transient unresolved-symbol error while entry 1 stays active.
+    freezer.set_symbols(BTreeMap::new());
+    let err_deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let st = freezer.status();
+        if st.errors.contains_key(&2) {
+            assert!(st.fatal.is_none());
+            assert_eq!(st.active, 2);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < err_deadline,
+            "expected transient error on entry 2: {st:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Entry 1 is still actively frozen despite entry 2's transient error.
+    assert_eq!(send("SET score 100"), "OK");
+    std::thread::sleep(Duration::from_millis(45));
+    assert_eq!(send("READ score"), "777");
+    // Re-binding the symbol clears the transient error on the next tick.
+    freezer.set_symbols(BTreeMap::from([("my_reserve".into(), fields["reserve"])]));
+    let ok_deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let st = freezer.status();
+        if !st.errors.contains_key(&2) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < ok_deadline,
+            "expected transient error on entry 2 to clear: {st:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    freezer.retain(|id, _| id == 1);
+    assert_eq!(freezer.len(), 1);
+    assert!(freezer.contains(1) && !freezer.contains(2));
+
+    // Send QUIT while frozen: worker must halt cleanly with fatal Closed status.
+    assert_eq!(send("QUIT"), "OK");
+    assert!(launched.child_mut().wait().unwrap().success());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let fatal_status = loop {
+        let st = freezer.status();
+        if st.fatal.is_some() {
+            break st;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "freezer did not report fatal status after child exit: {st:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(fatal_status.active, 0);
+    assert!(
+        fatal_status
+            .fatal
+            .as_deref()
+            .is_some_and(|msg| msg.contains("no longer available")),
+        "{fatal_status:?}"
+    );
+    freezer.stop();
+}
+
+#[test]
+fn write_watch_respects_hex_whole_and_text_zero_padding_live() {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star-fixture"));
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut launched = Launched::spawn(&mut cmd).unwrap();
+    let mut output = BufReader::new(launched.child_mut().stdout.take().unwrap());
+    let mut read_line = || {
+        let mut line = String::new();
+        assert_ne!(output.read_line(&mut line).unwrap(), 0, "unexpected EOF");
+        line.trim_end().to_owned()
+    };
+    let hello: Value = serde_json::from_str(&read_line()).unwrap();
+    let mut fields = BTreeMap::new();
+    for (name, raw) in hello["fields"].as_object().unwrap() {
+        let addr =
+            u64::from_str_radix(raw.as_str().unwrap().strip_prefix("0x").unwrap(), 16).unwrap();
+        fields.insert(name.clone(), addr);
+    }
+    let session = launched.attach_writable().unwrap();
+    let mut stdin = launched.child_mut().stdin.take().unwrap();
+    let mut send = |req: &str| {
+        writeln!(stdin, "{req}").unwrap();
+        read_line()
+    };
+
+    // 1. Hex integer watch: 40 -> "00000028" -> 40, "10" -> 16, "FF" -> 255, I8 "FF" -> -1.
+    let hex_u32 = Table::parse(format!(
+        "<CheatTable><CheatEntries><CheatEntry><ID>1</ID><VariableType>4 Bytes</VariableType><ShowAsHex>1</ShowAsHex><Address>{:X}</Address></CheatEntry></CheatEntries></CheatTable>",
+        fields["score"]
+    ))
+    .unwrap()
+    .watch(0)
+    .unwrap();
+    session
+        .write_watch(&hex_u32, &Default::default(), "28")
+        .unwrap();
+    assert_eq!(send("READ score"), "40");
+    let r = session
+        .observe(&[&hex_u32], &Default::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(r.value, "00000028");
+    assert_eq!(r.editable, "00000028");
+    session
+        .write_watch(&hex_u32, &Default::default(), &r.editable)
+        .unwrap();
+    assert_eq!(send("READ score"), "40");
+
+    session
+        .write_watch(&hex_u32, &Default::default(), "10")
+        .unwrap();
+    assert_eq!(send("READ score"), "16");
+    session
+        .write_watch(&hex_u32, &Default::default(), "FF")
+        .unwrap();
+    assert_eq!(send("READ score"), "255");
+
+    let hex_i8 = Table::parse(format!(
+        "<CheatTable><CheatEntries><CheatEntry><ID>2</ID><VariableType>Byte</VariableType><ShowAsSigned>1</ShowAsSigned><ShowAsHex>1</ShowAsHex><Address>{:X}</Address></CheatEntry></CheatEntries></CheatTable>",
+        fields["i8"]
+    ))
+    .unwrap()
+    .watch(0)
+    .unwrap();
+    session
+        .write_watch(&hex_i8, &Default::default(), "FF")
+        .unwrap();
+    assert_eq!(send("READ i8"), "-1");
+    let r_i8 = session
+        .observe(&[&hex_i8], &Default::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(r_i8.value, "FF");
+    assert_eq!(r_i8.editable, "FF");
+
+    // 2. DisplayMode::Whole fixed-point preserves fractional digits via editable and write_watch.
+    let whole_fp = Table::parse(format!(
+        "<CheatTable><CheatEntries><CheatEntry><ID>3</ID><VariableType>Custom</VariableType><CustomType>CK3 Whole Number</CustomType><Address>{:X}</Address></CheatEntry></CheatEntries></CheatTable>",
+        fields["i64"]
+    ))
+    .unwrap()
+    .watch(0)
+    .unwrap();
+    session
+        .write_watch(&whole_fp, &Default::default(), "12.34567")
+        .unwrap();
+    assert_eq!(send("READ i64"), "1234567");
+    let r_fp = session
+        .observe(&[&whole_fp], &Default::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(r_fp.value, "12");
+    assert_eq!(r_fp.editable, "12.34567");
+    // Re-writing from editable preserves fractional digits instead of truncating to 12.00000.
+    session
+        .write_watch(&whole_fp, &Default::default(), &r_fp.editable)
+        .unwrap();
+    assert_eq!(send("READ i64"), "1234567");
+
+    // 3. Shorter string write zero-pads full fixed slot (no stale tail characters).
+    let utf8_slot = Table::parse(format!(
+        "<CheatTable><CheatEntries><CheatEntry><ID>4</ID><VariableType>String</VariableType><Length>5</Length><Address>{:X}</Address></CheatEntry></CheatEntries></CheatTable>",
+        fields["utf8"]
+    ))
+    .unwrap()
+    .watch(0)
+    .unwrap();
+    session
+        .write_watch(&utf8_slot, &Default::default(), "HELLO")
+        .unwrap();
+    let (_, padded) = session
+        .write_watch(&utf8_slot, &Default::default(), "HI")
+        .unwrap();
+    assert_eq!(padded, b"HI\0\0\0");
+    let page = session.memory_page(fields["utf8"]).unwrap();
+    let raw: Vec<u8> = (0..5)
+        .map(|i| page.byte(fields["utf8"] + i).unwrap())
+        .collect();
+    assert_eq!(raw, b"HI\0\0\0");
+    assert_eq!(send("READ utf8"), "HI");
+    let r_str = session
+        .observe(&[&utf8_slot], &Default::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(r_str.editable, "HI");
+    assert!(
+        session
+            .write_watch(&utf8_slot, &Default::default(), "A\0B")
+            .is_err()
+    );
+
+    // UTF-16LE fixed slot zero-padding.
+    let utf16_slot = Table::parse(format!(
+        "<CheatTable><CheatEntries><CheatEntry><ID>5</ID><VariableType>String</VariableType><Length>4</Length><Unicode>1</Unicode><Address>{:X}</Address></CheatEntry></CheatEntries></CheatTable>",
+        fields["utf16"]
+    ))
+    .unwrap()
+    .watch(0)
+    .unwrap();
+    session
+        .write_watch(&utf16_slot, &Default::default(), "ABCD")
+        .unwrap();
+    let (_, padded16) = session
+        .write_watch(&utf16_slot, &Default::default(), "XY")
+        .unwrap();
+    assert_eq!(padded16, vec![b'X', 0, b'Y', 0, 0, 0, 0, 0]);
+    assert_eq!(send("READ utf16"), "XY");
+
+    assert_eq!(send("QUIT"), "OK");
+    assert!(launched.child_mut().wait().unwrap().success());
+}
+
+#[test]
+fn write_policy_rejects_shared_and_rwx_by_default_and_allows_opt_in() {
+    // Spawn a tiny Python child with an rw-s (MAP_SHARED) mapping and an rwxp mapping.
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&[0x11u8; 4096]).unwrap();
+    file.flush().unwrap();
+    let path = file.path().canonicalize().unwrap();
+    let mut cmd = Command::new("python3");
+    cmd.args([
+        "-I",
+        "-S",
+        "-c",
+        r#"
+import mmap, sys
+f = open(sys.argv[1], "r+b")
+shared = mmap.mmap(f.fileno(), 4096, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+rwx = mmap.mmap(-1, 4096, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+rwx[0:4] = b"\x22\x22\x22\x22"
+print("READY", flush=True)
+if sys.stdin.readline().strip() == "QUIT":
+    print("OK", flush=True)
+"#,
+    ])
+    .arg(&path)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped());
+    let mut launched = Launched::spawn(&mut cmd).unwrap();
+    let mut output = BufReader::new(launched.child_mut().stdout.take().unwrap());
+    let mut ready = String::new();
+    output.read_line(&mut ready).unwrap();
+    assert_eq!(ready.trim(), "READY");
+
+    let default_session = launched.attach_writable().unwrap();
+    assert_eq!(default_session.write_policy(), WritePolicy::PrivateData);
+    let regions = default_session.readable_regions().unwrap();
+    let shared_addr = regions
+        .iter()
+        .find(|r| r.permissions == "rw-s" && r.name == path.to_string_lossy())
+        .expect("missing rw-s region")
+        .span
+        .start;
+    let rwx_addr = regions
+        .iter()
+        .find(|r| r.permissions == "rwxp")
+        .expect("missing rwxp region")
+        .span
+        .start;
+
+    // Default PrivateData policy rejects both rw-s and rwxp writes with Missing.
+    assert_eq!(
+        default_session
+            .write_bytes(shared_addr, &[0xAA, 0xBB])
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::Missing(shared_addr))
+    );
+    assert_eq!(
+        default_session
+            .write_bytes(rwx_addr, &[0xCC, 0xDD])
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::Missing(rwx_addr))
+    );
+
+    // Explicit opt-in via write_bytes_with_policy or attach_writable_with_policy permits them.
+    default_session
+        .write_bytes_with_policy(shared_addr, &[0xAA, 0xBB], WritePolicy::AllWritable)
+        .unwrap();
+    assert_eq!(
+        default_session
+            .memory_page(shared_addr)
+            .unwrap()
+            .byte(shared_addr),
+        Some(0xAA)
+    );
+
+    let all_session = launched
+        .attach_writable_with_policy(WritePolicy::AllWritable)
+        .unwrap();
+    assert_eq!(all_session.write_policy(), WritePolicy::AllWritable);
+    all_session.write_bytes(rwx_addr, &[0xCC, 0xDD]).unwrap();
+    assert_eq!(
+        all_session.memory_page(rwx_addr).unwrap().byte(rwx_addr),
+        Some(0xCC)
+    );
+
+    let mut stdin = launched.child_mut().stdin.take().unwrap();
+    writeln!(stdin, "QUIT").unwrap();
+    let mut ok = String::new();
+    output.read_line(&mut ok).unwrap();
+    assert_eq!(ok.trim(), "OK");
+    assert!(launched.child_mut().wait().unwrap().success());
 }

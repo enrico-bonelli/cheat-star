@@ -34,7 +34,7 @@ pub struct Watch {
     steps: Vec<Step>,
     pub kind: Kind,
     pub bytes: usize,
-    display: DisplayMode,
+    pub(super) display: DisplayMode,
 }
 
 impl From<Address> for Watch {
@@ -78,6 +78,7 @@ impl Watch {
 pub struct Reading {
     pub location: u64,
     pub value: String,
+    pub editable: String,
 }
 
 fn hex(s: &str) -> Result<u64> {
@@ -302,9 +303,25 @@ fn observe_with(
         "Invalid data size"
     );
     read(at, &mut buffer[..size])?;
+    let value = watch.kind.format_as(&buffer[..size], watch.display);
+    let editable = if watch.kind.text() {
+        match value.find('\0') {
+            Some(end) => value[..end].to_owned(),
+            None => value.clone(),
+        }
+    } else {
+        match watch.display {
+            DisplayMode::Hex if watch.kind.is_integer() => value.clone(),
+            DisplayMode::Standard => value.clone(),
+            DisplayMode::Whole | DisplayMode::Hex => {
+                watch.kind.format_as(&buffer[..size], DisplayMode::Standard)
+            }
+        }
+    };
     Ok(Reading {
         location: at,
-        value: watch.kind.format_as(&buffer[..size], watch.display),
+        value,
+        editable,
     })
 }
 
@@ -359,6 +376,44 @@ impl Session {
         let results = watches.iter().map(|w| reader.observe(w)).collect();
         self.process.check()?;
         Ok(results)
+    }
+
+    /// Resolve a watch against fresh `/proc/<pid>/maps`, bypassing the 3-second
+    /// `WatchMaps` cache used by read-only `observe()`.
+    pub(super) fn resolve_watch_fresh(
+        &self,
+        watch: &Watch,
+        symbols: &BTreeMap<String, u64>,
+    ) -> Result<u64> {
+        self.process.check()?;
+        let maps = self.process.maps()?;
+        let ranges = super::mappings(&maps, true);
+        ensure!(!ranges.is_empty(), "No readable mappings");
+        let reader = Reader {
+            memory: &self.memory,
+            ranges: ranges.into(),
+            symbols,
+            modules: if !matches!(watch.base, Base::Literal(_)) {
+                Arc::new(modules(&maps))
+            } else {
+                Arc::default()
+            },
+            width: if watch.steps.contains(&Step::Pointer) {
+                self.pointer_width_in(&maps)
+            } else {
+                None
+            },
+        };
+        let at = location(
+            &watch.base,
+            &watch.steps,
+            reader.symbols,
+            Some(&reader.modules),
+            reader.width,
+            |at, buf| reader.read(at, buf),
+        )?;
+        self.process.check()?;
+        Ok(at)
     }
 }
 
@@ -428,12 +483,8 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn watch_metadata_is_reused_and_expires() {
-        use std::process::{Command, Stdio};
-        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
-        let mut session = crate::scan::Process::by_pid(child.id())
-            .unwrap()
-            .attach()
-            .unwrap();
+        let mut child = crate::scan::Launched::command("cat", &[]).unwrap();
+        let mut session = child.attach().unwrap();
         let cached = session.watch_metadata().unwrap();
         assert!(Arc::ptr_eq(&cached, &session.watch_metadata().unwrap()));
         drop(cached);
@@ -441,7 +492,47 @@ mod tests {
         Arc::get_mut(slot).unwrap().loaded -= WATCH_MAP_TTL;
         let expired = slot.clone();
         assert!(!Arc::ptr_eq(&expired, &session.watch_metadata().unwrap()));
-        assert!(child.wait().unwrap().success());
+        child.stop().unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn resolve_watch_fresh_bypasses_stale_watch_maps_cache() {
+        let mut child = crate::scan::Launched::command("cat", &[]).unwrap();
+        let session = child.attach().unwrap();
+        let rw_start = session
+            .readable_regions()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.permissions == "rw-p")
+            .unwrap()
+            .span
+            .start;
+        // Poison the read-only watch_maps cache with empty ranges and fresh timestamp.
+        *session.watch_maps.lock().unwrap() = Some(Arc::new(WatchMaps {
+            loaded: Instant::now(),
+            maps: String::new(),
+            ranges: Arc::from([]),
+            modules: OnceLock::new(),
+            width: OnceLock::new(),
+        }));
+        let plan = table(&format!("{rw_start:X}")).watch(0).unwrap();
+        // Read-only observe uses the poisoned cache and fails with Missing.
+        assert!(
+            session
+                .observe(&[&plan], &Default::default())
+                .unwrap()
+                .remove(0)
+                .is_err()
+        );
+        // Fresh resolution for writes bypasses watch_maps and resolves cleanly.
+        assert_eq!(
+            session
+                .resolve_watch_fresh(&plan, &Default::default())
+                .unwrap(),
+            rw_start
+        );
+        child.stop().unwrap();
     }
 
     #[test]
@@ -644,6 +735,15 @@ mod tests {
                 expected,
                 "{ty} {custom}"
             );
+            assert_eq!(
+                reader.observe(&plan).unwrap().editable,
+                if custom == "CK3 Percent (4 Bytes)" || ty == "Fixed point 32 (x1000)" {
+                    "-123.5"
+                } else {
+                    "-1.235"
+                },
+                "editable {ty} {custom}"
+            );
             assert_eq!(xml.to_xml().unwrap(), source);
             if !custom.is_empty() {
                 assert!(xml.entries[0].matches(&custom.to_lowercase()));
@@ -659,5 +759,20 @@ mod tests {
                 "F".repeat(size * 2)
             );
         }
+        // Integer ShowAsHex watches keep hex in both value and editable.
+        f.write_all_at(&40u32.to_le_bytes(), 0x1804).unwrap();
+        let hex_u32 = Table::parse(
+            r#"<CheatTable><CheatEntries><CheatEntry>
+              <VariableType>4 Bytes</VariableType><ShowAsHex>1</ShowAsHex>
+              <Address>1100</Address><Offsets><Offset>4</Offset></Offsets>
+            </CheatEntry></CheatEntries></CheatTable>"#
+                .into(),
+        )
+        .unwrap()
+        .watch(0)
+        .unwrap();
+        let reading = reader.observe(&hex_u32).unwrap();
+        assert_eq!(reading.value, "00000028");
+        assert_eq!(reading.editable, "00000028");
     }
 }

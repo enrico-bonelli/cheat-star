@@ -1,5 +1,6 @@
 //! Lossless editing of existing Cheat Engine XML tables.
 //! Keep the input bytes as the source of truth, including unknown extensions.
+#![forbid(unsafe_code)]
 pub mod compare;
 pub mod compat;
 #[cfg(feature = "dom6")]

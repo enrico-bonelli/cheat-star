@@ -27,8 +27,9 @@ void start(void) {
     send((U64)&score);
     send((U64)&root);
     while (ReadFile(GetStdHandle(-10), &command, 1, &length, 0) && length == 1) {
-        if (command == '+') score = 42;
-        else if (command == '-') score = 40;
+        if (command == '+') score += 2;
+        else if (command == '-') score -= 2;
+        else if (command == 'i') score += 1;
         else break;
         send(score);
     }
