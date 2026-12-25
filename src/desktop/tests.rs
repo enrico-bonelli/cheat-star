@@ -269,10 +269,10 @@ fn undo_added_and_removed_rows_and_empty_group() {
     assert_eq!(app.doc.as_ref().unwrap().table.entries.len(), 1);
     shortcut(&ctx, &mut app, Key::Z, Modifiers::COMMAND);
     assert!(!app.doc.as_ref().unwrap().table.changed());
-    app.transfer(vec![Record {
-        description: "Gold".into(),
-        address: cheat_star::Address::parse("CAFE", Kind::I32, 1).unwrap(),
-    }]);
+    app.transfer(vec![Record::direct(
+        "Gold".into(),
+        cheat_star::Address::parse("CAFE", Kind::I32, 1).unwrap(),
+    )]);
     shortcut(&ctx, &mut app, Key::Z, Modifiers::COMMAND);
     assert!(app.doc.unwrap().table.entries.is_empty());
 }
@@ -572,9 +572,11 @@ fn batch_arrives_selected_and_can_be_grouped_and_undone() {
     app.transfer(
         ["1100", "1104", "1108"]
             .into_iter()
-            .map(|hex| Record {
-                description: String::new(),
-                address: cheat_star::Address::parse(hex, Kind::I32, 1).unwrap(),
+            .map(|hex| {
+                Record::direct(
+                    String::new(),
+                    cheat_star::Address::parse(hex, Kind::I32, 1).unwrap(),
+                )
             })
             .collect(),
     );
@@ -713,14 +715,14 @@ fn writable_toggle_live_edit_and_freeze_in_headless_gui() {
     let mut app = App::default();
     let process = cheat_star::scan::Process::by_pid(child.id()).unwrap();
     app.scanner.session = Some(std::sync::Arc::new(process.attach().unwrap()));
-    app.transfer(vec![Record {
-        description: "Score".into(),
-        address: cheat_star::Address {
+    app.transfer(vec![Record::direct(
+        "Score".into(),
+        cheat_star::Address {
             location: address,
             kind: Kind::I32,
             bytes: 4,
         },
-    }]);
+    )]);
 
     // Wait for initial read-only watch sample.
     for _ in 0..200 {
@@ -774,6 +776,39 @@ fn writable_toggle_live_edit_and_freeze_in_headless_gui() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(app.doc.as_ref().unwrap().watches.value(0), Some("654321"));
+
+    // A double-click in the value column edits the value, not the description.
+    let out = frame(&ctx, &mut app, vec![]);
+    let value_pos = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Text(text) if text.galley.text() == "654321" && text.pos.x < 400. => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .next()
+        .unwrap();
+    for _ in 0..2 {
+        click_at(
+            &ctx,
+            &mut app,
+            value_pos,
+            egui::PointerButton::Primary,
+            Modifiers::NONE,
+        );
+    }
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![Event::Text("1001".into())]);
+    assert!(label(&frame(&ctx, &mut app, vec![]), "1001").is_some());
+    assert_eq!(child_read(), "654321");
+    assert_eq!(
+        app.doc.as_ref().unwrap().table.entries[0].description.value,
+        "Score"
+    );
+    shortcut(&ctx, &mut app, Key::A, Modifiers::COMMAND);
+    frame(&ctx, &mut app, vec![Event::Text("654321".into())]);
 
     // Freeze via Inspector button, verify frozen badge & status bar controls.
     click(&ctx, &mut app, "Freeze");
@@ -1122,14 +1157,14 @@ fn frozen_entry_hygiene_across_reorder_delete_group_edit_and_save_copy() {
     }
 
     // 5. Removing a newly added frozen entry clears its freeze.
-    app.transfer(vec![Record {
-        description: "TempFrozen".into(),
-        address: cheat_star::Address {
+    app.transfer(vec![Record::direct(
+        "TempFrozen".into(),
+        cheat_star::Address {
             location: base,
             kind: Kind::I32,
             bytes: 4,
         },
-    }]);
+    )]);
     frame(&ctx, &mut app, vec![]);
     {
         let doc = app.doc.as_mut().unwrap();
@@ -1142,6 +1177,130 @@ fn frozen_entry_hygiene_across_reorder_delete_group_edit_and_save_copy() {
     click(&ctx, &mut app, "Remove new entry");
     frame(&ctx, &mut app, vec![]);
     assert_eq!(app.doc.as_ref().unwrap().watches.frozen_count(), 0);
+
+    writeln!(stdin, "QUIT").unwrap();
+    stdin.flush().unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "OK");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn pointer_scanner_dialog_finds_static_chain_and_adds_to_table() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Command, Stdio},
+        sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst},
+        time::Duration,
+    };
+
+    static GUI_PTR_ROOT: AtomicUsize = AtomicUsize::new(0);
+
+    #[repr(C)]
+    struct GuiInner {
+        pad: [u64; 3],
+        value: AtomicI32,
+    }
+    #[repr(C)]
+    struct GuiOuter {
+        pad: [u64; 4],
+        mid: *mut GuiInner,
+    }
+
+    if std::env::var_os("CHEAT_STAR_GUI_PTR_FIXTURE").is_some() {
+        let inner = Box::new(GuiInner {
+            pad: [0x1111_2222_3333_4444; 3],
+            value: AtomicI32::new(555),
+        });
+        let outer = Box::new(GuiOuter {
+            pad: [0x5555_6666_7777_8888; 4],
+            mid: std::ptr::from_ref(&*inner).cast_mut(),
+        });
+        GUI_PTR_ROOT.store(std::ptr::from_ref(&*outer) as usize, SeqCst);
+        std::hint::black_box(&GUI_PTR_ROOT);
+        let target = std::ptr::from_ref(&inner.value) as usize;
+        println!("\nready {target:x}");
+        let mut out = std::io::stdout().lock();
+        for line in std::io::stdin().lock().lines() {
+            if line.unwrap().trim() == "QUIT" {
+                writeln!(out, "OK").unwrap();
+                out.flush().unwrap();
+                break;
+            }
+        }
+        std::hint::black_box((&*outer, &*inner));
+        return;
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "desktop::tests::pointer_scanner_dialog_finds_static_chain_and_adds_to_table",
+            "--nocapture",
+        ])
+        .env("CHEAT_STAR_GUI_PTR_FIXTURE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let target = lines
+        .by_ref()
+        .map(Result::unwrap)
+        .find_map(|s| {
+            s.strip_prefix("ready ")
+                .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+        })
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+
+    let ctx = Context::default();
+    style(&ctx);
+    let mut app = App::default();
+    let process = cheat_star::scan::Process::by_pid(child.id()).unwrap();
+    let session = std::sync::Arc::new(process.attach().unwrap());
+    app.scanner.session = Some(session.clone());
+    app.scanner.open_pointer_scanner(target, Kind::I32);
+
+    frame(&ctx, &mut app, vec![]);
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(label(&out, "Pointer scanner").is_some());
+    assert!(label(&out, "Scan").is_some());
+
+    click(&ctx, &mut app, "Scan");
+    for _ in 0..400 {
+        let out = frame(&ctx, &mut app, vec![]);
+        if label(&out, "Add to table").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(
+        label(&out, "Add to table").is_some(),
+        "expected pointer scan results with Add to table button"
+    );
+
+    click(&ctx, &mut app, "Add to table");
+    frame(&ctx, &mut app, vec![]);
+
+    let doc = app.doc.as_ref().expect("table created when adding pointer");
+    assert_eq!(doc.table.entries.len(), 1);
+    let entry = &doc.table.entries[0];
+    assert!(
+        !entry.offsets.is_empty(),
+        "expected <Offsets> on pointer entry: {entry:?}"
+    );
+    let xml = doc.table.to_xml().unwrap();
+    assert!(xml.contains("<Offsets><Offset>"), "{xml}");
+    let plan = Table::parse(xml).unwrap().watch(0).unwrap();
+    let reading = session
+        .observe(&[&plan], &Default::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(reading.location, target);
+    assert_eq!(reading.value, "555");
 
     writeln!(stdin, "QUIT").unwrap();
     stdin.flush().unwrap();

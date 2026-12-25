@@ -12,7 +12,7 @@ const MAX_AVAILABLE_READ: usize = 65536;
 /// when two mappings are adjacent. A value must fit in one mapping.
 pub struct MemoryPage {
     start: u64,
-    data: [u8; VIEW_BYTES],
+    data: Vec<u8>,
     readable: Vec<Range<usize>>,
 }
 
@@ -38,9 +38,18 @@ fn contiguously_covered(spans: impl IntoIterator<Item = Range<u64>>, start: u64,
 
 impl Session {
     pub fn memory_page(&self, start: u64) -> Result<MemoryPage> {
+        self.memory_window(start, VIEW_BYTES)
+    }
+
+    /// A single bounded sample for a scrollable window, with gaps left unreadable.
+    pub fn memory_window(&self, start: u64, size: usize) -> Result<MemoryPage> {
+        ensure!(
+            (1..=MAX_AVAILABLE_READ).contains(&size),
+            "Invalid memory window size"
+        );
         self.process.check()?;
         let ranges = super::mappings(&self.process.maps()?, true);
-        let page = MemoryPage::read(&self.memory, &ranges, start)?;
+        let page = MemoryPage::read(&self.memory, &ranges, start, size)?;
         self.process.check()?;
         Ok(page)
     }
@@ -105,11 +114,17 @@ impl MemoryImage {
     /// Preview only bytes present in the image. Keep distinct region
     /// boundaries, including for two adjacent segments.
     pub fn memory_page(&self, start: u64) -> Result<MemoryPage> {
+        self.memory_window(start, VIEW_BYTES)
+    }
+
+    /// The offline counterpart of Session::memory_window.
+    pub fn memory_window(&self, start: u64, size: usize) -> Result<MemoryPage> {
         let first = self
             .regions
             .partition_point(|(range, _, _)| range.end <= start);
         MemoryPage::from_ranges(
             start,
+            size,
             self.regions[first..].iter().map(|(range, _, _)| range),
             |at, buf| {
                 let bytes = self.bytes(at, buf.len())?;
@@ -121,9 +136,9 @@ impl MemoryImage {
 }
 
 impl MemoryPage {
-    fn read(memory: &File, ranges: &[Range<u64>], start: u64) -> Result<Self> {
+    fn read(memory: &File, ranges: &[Range<u64>], start: u64, size: usize) -> Result<Self> {
         let first = ranges.partition_point(|r| r.end <= start);
-        Self::from_ranges(start, ranges[first..].iter(), |at, buf| {
+        Self::from_ranges(start, size, ranges[first..].iter(), |at, buf| {
             let mut used = 0;
             while used < buf.len() {
                 match memory.read_at(&mut buf[used..], at + used as u64) {
@@ -139,15 +154,20 @@ impl MemoryPage {
 
     fn from_ranges<'a>(
         start: u64,
+        size: usize,
         ranges: impl Iterator<Item = &'a Range<u64>>,
         read: impl Fn(u64, &mut [u8]) -> Option<usize>,
     ) -> Result<Self> {
+        ensure!(
+            (1..=MAX_AVAILABLE_READ).contains(&size),
+            "Invalid memory window size"
+        );
         let end = start
-            .checked_add(VIEW_BYTES as u64)
+            .checked_add(size as u64)
             .context("Page exceeds address space")?;
         let mut page = Self {
             start,
-            data: [0; VIEW_BYTES],
+            data: vec![0; size],
             readable: Vec::new(),
         };
         for range in ranges.take_while(|r| r.start < end) {
@@ -165,6 +185,10 @@ impl MemoryPage {
 
     pub fn start(&self) -> u64 {
         self.start
+    }
+
+    pub fn size(&self) -> usize {
+        self.data.len()
     }
 
     fn slice(&self, at: u64) -> Option<&[u8]> {
@@ -212,12 +236,32 @@ mod tests {
     use tempfile::tempfile;
 
     #[test]
+    fn browser_window_respects_size_holes_and_region_boundaries() {
+        let img = MemoryImage::parse(
+            br#"{"pointer_size":8,"segments":[
+          {"address":"1000","bytes":"2A"},{"address":"1001","bytes":"FF"},
+          {"address":"10FFF","bytes":"0B"}]}"#,
+        )
+        .unwrap();
+        let page = img.memory_window(0x1000, 65536).unwrap();
+        assert_eq!(page.size(), 65536);
+        assert!(page.preview(0x1000, Kind::U16).is_none());
+        assert_eq!(page.byte(0x1001), Some(255));
+        assert_eq!(page.byte(0x1002), None);
+        assert_eq!(page.byte(0x10FFF), Some(11));
+        assert_eq!(img.memory_page(0x1000).unwrap().size(), VIEW_BYTES);
+        assert!(img.memory_window(0x1000, 0).is_err());
+        assert!(img.memory_window(0x1000, 65537).is_err());
+        assert!(img.memory_window(u64::MAX - 15, 1024).is_err());
+    }
+
+    #[test]
     fn holes_forbidden_mappings_and_short_reads_are_not_zeroes() {
         let file = tempfile().unwrap();
         file.write_all_at(&[0xAA; 38], 0x1000).unwrap();
         let maps = "1000-1004 rw-p 0 00:00 0\n1004-1008 r--p 0 00:00 0\n1008-100c rwxp 0 00:00 0\n100c-1010 rw-s 0 00:00 0\n1010-1014 rw-p 0 00:00 1 /dev/test\n1018-1020 rw-p 0 00:00 0\n1020-1100 rw-p 0 00:00 0";
         let ranges = regions(maps);
-        let page = MemoryPage::read(&file, &ranges, 0x1000).unwrap();
+        let page = MemoryPage::read(&file, &ranges, 0x1000, VIEW_BYTES).unwrap();
         assert_eq!(page.byte(0xfff), None);
         assert_eq!(page.byte(0x1000), Some(0xAA));
         assert!(page.byte(0x1004).is_none());
@@ -227,7 +271,7 @@ mod tests {
         assert!(page.preview(0x101f, Kind::U16).is_none());
         assert_eq!(page.byte(0x1025), Some(0xAA));
         assert_eq!(page.byte(0x1026), None);
-        assert!(MemoryPage::read(&file, &ranges, u64::MAX - 15).is_err());
+        assert!(MemoryPage::read(&file, &ranges, u64::MAX - 15, VIEW_BYTES).is_err());
     }
 
     #[test]
@@ -238,7 +282,13 @@ mod tests {
             .unwrap();
         file.write_all_at(b"hello\0world", 0x1020).unwrap();
         file.write_all_at(b"A\0B\0\0\0C\0", 0x1030).unwrap();
-        let page = MemoryPage::read(&file, &regions("1000-2000 rw-p 0 00:00 0"), 0x1000).unwrap();
+        let page = MemoryPage::read(
+            &file,
+            &regions("1000-2000 rw-p 0 00:00 0"),
+            0x1000,
+            VIEW_BYTES,
+        )
+        .unwrap();
         assert_eq!(
             page.preview(0x100f, Kind::Fixed32x100000),
             Some(("-1.235".into(), 4))

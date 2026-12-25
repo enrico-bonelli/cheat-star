@@ -521,6 +521,7 @@ impl Table {
         let mut output = Vec::new();
         let mut bytes = 0;
         let mut keyboard = None;
+        let memory_width = backend.as_ref().map(Backend::width).transpose()?;
         let scope_result = lua.scope(|scope| {
             let host = lua.create_table()?;
             host.set("pid", backend.as_ref().map_or(0, Backend::pid))?;
@@ -708,8 +709,37 @@ impl Table {
                     Ok(())
                 })?,
             )?;
+            host.set(
+                "splitDisassembled",
+                scope.create_function(|_, line: String| {
+                    let (mut extra, opcode, bytes, address) =
+                        crate::scan::split_disassembled(&line);
+                    if let (Some(memory), Some(width)) = (&backend, memory_width)
+                        && let Some(value) = lookup::disassembly_extra(
+                            memory,
+                            width,
+                            &address,
+                            &bytes,
+                            &opcode,
+                            |at| {
+                                names.borrow_mut().describe(
+                                    self,
+                                    &offline.borrow(),
+                                    Some(memory),
+                                    at,
+                                    true,
+                                    true,
+                                )
+                            },
+                        )?
+                    {
+                        extra = value;
+                    }
+                    Ok((extra, opcode, bytes, address))
+                })?,
+            )?;
             if let Some(memory) = &backend {
-                host.set("width", memory.width().map_err(Error::external)?)?;
+                host.set("width", memory_width)?;
                 host.set(
                     "scan",
                     scope.create_function(
@@ -777,6 +807,18 @@ impl Table {
                     "moduleSize",
                     scope.create_function(|_, name: String| {
                         memory.module_size(&name).map_err(Error::external)
+                    })?,
+                )?;
+                host.set(
+                    "disassemble",
+                    scope.create_function(|_, at: u64| {
+                        memory.disassemble_one(at).map_err(Error::external)
+                    })?,
+                )?;
+                host.set(
+                    "instructionSize",
+                    scope.create_function(|_, at: u64| {
+                        memory.instruction_size(at).map_err(Error::external)
                     })?,
                 )?;
                 if writable {

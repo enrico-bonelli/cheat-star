@@ -166,6 +166,10 @@ env.getNameFromAddress = function(value, modules, symbols, sections)
   if sections then error('Section names unavailable offline', 2) end
   return host.describe(resolve(value), modules~=false, symbols~=false)
 end
+env.splitDisassembledString = function(line)
+  if type(line) ~= 'string' then error('Expected string', 2) end
+  return host.splitDisassembled(line)
+end
 
 -- Bind reads to the executing block or callback installer. memrec is mutable
 -- and for hooks describes the target, which may be a different record.
@@ -204,6 +208,12 @@ if host.width then
     local at = env.getAddressSafe(address)
     if not at or at <= 0 then return nil end
     return host.text(at, limit or 50, not not wide)
+  end
+  env.disassemble = function(address)
+    return host.disassemble(resolve(address))
+  end
+  env.getInstructionSize = function(address)
+    return host.instructionSize(resolve(address))
   end
 end
 

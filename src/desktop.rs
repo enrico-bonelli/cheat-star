@@ -19,7 +19,9 @@ mod workspace;
 use live::Live;
 use std::path::{Path, PathBuf};
 
-use cheat_star::{Field, Record, Table, scan::Kind};
+#[cfg(test)]
+use cheat_star::Record;
+use cheat_star::{Field, Table, TableRecord, scan::Kind};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, Context, FontId, Frame, Key, Layout, Modifiers, Panel,
     RichText, ScrollArea, Sense, TextEdit, Ui, ViewportCommand, vec2,
@@ -156,7 +158,7 @@ struct App {
 }
 
 impl App {
-    fn transfer(&mut self, records: Vec<Record>) -> bool {
+    fn transfer(&mut self, records: Vec<impl Into<TableRecord>>) -> bool {
         let doc = self
             .doc
             .get_or_insert_with(|| Editor::new(Table::empty(), None));
@@ -305,6 +307,7 @@ impl App {
             self.pending = Some(Pending::Close);
         }
         let active = !self.scanner.range_open()
+            && !self.scanner.pointers_open()
             && !self.settings.open
             && self.project_dialog.is_none()
             && self.library.is_none()
@@ -335,7 +338,7 @@ impl App {
         }
         let mut report = shortcut(Key::I);
         if shortcut(Key::M) && self.scanner.session.is_some() {
-            self.scanner.viewer.open();
+            self.scanner.browse_result();
         }
         if self.home.is_none() {
             Panel::top("files")
@@ -577,6 +580,9 @@ impl App {
                 if let Some((at, kind)) = doc.browse.take() {
                     self.scanner.viewer.browse(at, kind);
                 }
+                if let Some((at, kind)) = doc.find_pointers.take() {
+                    self.scanner.open_pointer_scanner(at, kind);
+                }
                 if std::mem::take(&mut doc.add_requested) {
                     self.draft = Some(watch::Draft::default());
                 }
@@ -627,6 +633,19 @@ impl App {
         {
             self.transfer(vec![record]);
         }
+        if let Some(draft) = self.scanner.viewer.draft.take() {
+            self.draft = Some(draft);
+        }
+        if std::mem::take(&mut self.scanner.viewer.request_writes) {
+            self.scanner
+                .change_access(&ctx, cheat_star::scan::AccessMode::ReadWrite);
+        }
+        if std::mem::take(&mut self.scanner.viewer.wrote) {
+            self.scanner.visible.invalidate();
+            if let Some(doc) = &mut self.doc {
+                doc.watches.refresh();
+            }
+        }
         if self.pending.is_none()
             && let Some(draft) = &mut self.draft
             && let Some(action) = draft.draw(&ctx)
@@ -651,6 +670,11 @@ impl App {
         self.library_ui(&ctx);
         if self.pending.is_none()
             && let Some(record) = self.scanner.range_dialog(&ctx)
+        {
+            self.transfer(vec![record]);
+        }
+        if self.pending.is_none()
+            && let Some(record) = self.scanner.pointer_dialog(&ctx)
         {
             self.transfer(vec![record]);
         }
@@ -706,6 +730,7 @@ struct Editor {
     watches: watch::Watches,
     add_requested: bool,
     browse: Option<(u64, Kind)>,
+    find_pointers: Option<(u64, Kind)>,
     reveal_added: bool,
 }
 

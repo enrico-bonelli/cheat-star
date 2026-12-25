@@ -4,8 +4,9 @@ use anyhow::{Context, Result, ensure};
 use cheat_star::{
     Table,
     scan::{
-        AccessError, AccessMode, Filter, Freezer, Kind, Launched, Matches, MemoryImage, Process,
-        Progress, Request, Session, Snapshot,
+        AccessError, AccessMode, Filter, Freezer, Kind, Launched, Matches, MemoryImage,
+        PointerPath, PointerScanOptions, PointerScanResult, Process, Progress, Request, Session,
+        Snapshot,
     },
 };
 use serde::Deserialize;
@@ -109,11 +110,35 @@ enum Command {
         refine: bool,
     },
     Modules,
+    Disassemble {
+        address: u64,
+        count: Option<usize>,
+    },
     AobModule {
         module: String,
         pattern: String,
         #[serde(default)]
         protection: Option<String>,
+    },
+    PointerScan {
+        target: u64,
+        max_depth: Option<usize>,
+        max_offset: Option<u64>,
+        static_only: Option<bool>,
+        max_results: Option<usize>,
+        max_edges: Option<usize>,
+        max_visits: Option<usize>,
+        unaligned: Option<bool>,
+    },
+    PointerRescan {
+        target: u64,
+    },
+    PointerAdd {
+        index: usize,
+        name: String,
+        kind: Kind,
+        #[serde(default)]
+        bytes: Option<usize>,
     },
     Add {
         row: usize,
@@ -158,6 +183,7 @@ struct State {
     table: Option<Table>,
     snapshot: Option<Snapshot>,
     matches: Option<Matches>,
+    pointers: Option<PointerScanResult>,
 }
 
 impl Drop for State {
@@ -167,6 +193,17 @@ impl Drop for State {
         }
         let _ = self.reset(None);
     }
+}
+
+fn pointer_path_json(path: &PointerPath) -> Value {
+    json!({
+        "module": path.module,
+        "base_offset": path.base_offset,
+        "root": path.root,
+        "offsets": path.offsets,
+        "base": path.base_expression(),
+        "expression": path.expression(),
+    })
 }
 
 fn parse_hex_bytes(input: &str) -> Result<Vec<u8>> {
@@ -207,6 +244,16 @@ impl State {
         self.target = target;
         self.snapshot = None;
         self.matches = None;
+        if cheat_star::scan::is_subreaper().unwrap_or(false) {
+            let exclude: Vec<u32> = match &self.target {
+                Some(Target::Linux {
+                    launched: Some(child),
+                    ..
+                }) => child.pid().into_iter().collect(),
+                _ => Vec::new(),
+            };
+            cheat_star::scan::reap_adopted(&exclude);
+        }
         Ok(())
     }
 
@@ -273,6 +320,10 @@ impl State {
                     "changed": self.table.as_ref().is_some_and(Table::changed),
                     "snapshot": self.snapshot.is_some(),
                     "query": self.matches.is_some(),
+                    "pointers": self.pointers.as_ref().map_or(0, |p| p.paths.len()),
+                    "truncated_edges": self.pointers.as_ref().is_some_and(|p| p.truncated_edges),
+                    "truncated_results": self.pointers.as_ref().is_some_and(|p| p.truncated_results),
+                    "truncated_search": self.pointers.as_ref().is_some_and(|p| p.truncated_search),
                 }));
             }
             Chains {
@@ -355,6 +406,23 @@ impl State {
                 };
                 return Ok(json!({"context": context, "modules": modules}));
             }
+            Disassemble { address, count } => {
+                let count = count.unwrap_or(16);
+                let (bitness, instructions) = match target()? {
+                    Target::Image(m) => (
+                        (m.pointer_width() * 8) as u32,
+                        m.disassemble(address, count)?,
+                    ),
+                    Target::Linux { session, .. } => {
+                        session.disassemble_with_bitness(address, count)?
+                    }
+                };
+                return Ok(json!({
+                    "context": context,
+                    "bitness": bitness,
+                    "instructions": instructions,
+                }));
+            }
             AobModule {
                 module,
                 pattern,
@@ -373,6 +441,101 @@ impl State {
                 self.snapshot = None;
                 self.matches = Some(hits);
                 return Ok(response);
+            }
+            PointerScan {
+                target: at,
+                max_depth,
+                max_offset,
+                static_only,
+                max_results,
+                max_edges,
+                max_visits,
+                unaligned,
+            } => {
+                let defaults = PointerScanOptions::default();
+                let options = PointerScanOptions {
+                    max_depth: max_depth.unwrap_or(defaults.max_depth),
+                    max_offset: max_offset.unwrap_or(defaults.max_offset),
+                    static_only: static_only.unwrap_or(defaults.static_only),
+                    max_results: max_results.unwrap_or(defaults.max_results),
+                    max_edges: max_edges.unwrap_or(defaults.max_edges),
+                    max_visits: max_visits.unwrap_or(defaults.max_visits),
+                    unaligned: unaligned.unwrap_or(defaults.unaligned),
+                    ..defaults
+                };
+                let result = match target()? {
+                    Target::Image(m) => m.scan_pointers(at, &options, &progress)?,
+                    Target::Linux { session, .. } => {
+                        session.scan_pointers(at, &options, &progress)?
+                    }
+                };
+                let rows: Vec<_> = result
+                    .paths
+                    .iter()
+                    .take(256)
+                    .map(pointer_path_json)
+                    .collect();
+                let response = json!({
+                    "context": context,
+                    "target": result.target,
+                    "width": result.width,
+                    "edges_indexed": result.edges_indexed,
+                    "truncated_edges": result.truncated_edges,
+                    "truncated_results": result.truncated_results,
+                    "truncated_search": result.truncated_search,
+                    "count": result.paths.len(),
+                    "paths": rows,
+                });
+                self.pointers = Some(result);
+                return Ok(response);
+            }
+            PointerRescan { target: at } => {
+                let previous = self
+                    .pointers
+                    .as_mut()
+                    .filter(|p| !p.paths.is_empty())
+                    .context("No pointer scan results")?;
+                let survived = match target()? {
+                    Target::Image(m) => m.rescan_pointers(&previous.paths, at, &progress)?,
+                    Target::Linux { session, .. } => {
+                        session.rescan_pointers(&previous.paths, at, &progress)?
+                    }
+                };
+                let rows: Vec<_> = survived.iter().take(256).map(pointer_path_json).collect();
+                let response = json!({
+                    "context": context,
+                    "target": at,
+                    "truncated_edges": previous.truncated_edges,
+                    "truncated_results": previous.truncated_results,
+                    "truncated_search": previous.truncated_search,
+                    "count": survived.len(),
+                    "paths": rows,
+                });
+                previous.paths = survived;
+                previous.target = at;
+                return Ok(response);
+            }
+            PointerAdd {
+                index,
+                name,
+                kind,
+                bytes,
+            } => {
+                if let Target::Linux { session, .. } = target()? {
+                    session.process().check()?;
+                }
+                let path = self
+                    .pointers
+                    .as_ref()
+                    .and_then(|p| p.paths.get(index))
+                    .context("Unknown pointer index")?;
+                let bytes = bytes.unwrap_or_else(|| if kind.text() { 32 } else { kind.width() });
+                let record = path.to_record(name, kind, bytes);
+                let entry = self
+                    .table
+                    .get_or_insert_with(Table::empty)
+                    .append(vec![record])?;
+                return Ok(json!({"entry": entry}));
             }
             Add { row, name } => {
                 if let Target::Linux { session, .. } = target()? {
@@ -526,10 +689,12 @@ impl State {
             }
             Disconnect => {
                 self.reset(None)?;
+                self.pointers = None;
                 return Ok(json!({"context":"disconnected"}));
             }
             Quit => {
                 self.reset(None)?;
+                self.pointers = None;
                 return Ok(json!({"quit":true}));
             }
         };
@@ -595,6 +760,7 @@ pub fn session(start: Start) -> Result<()> {
         table: None,
         snapshot: None,
         matches: None,
+        pointers: None,
     };
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
@@ -647,6 +813,7 @@ mod tests {
             table: None,
             snapshot: None,
             matches: None,
+            pointers: None,
         };
         state
             .run(Command::First {

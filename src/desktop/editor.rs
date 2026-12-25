@@ -34,12 +34,13 @@ impl Editor {
             watches: watch::Watches::default(),
             add_requested: false,
             browse: None,
+            find_pointers: None,
             reveal_added: false,
             rename: false,
         }
     }
 
-    pub(super) fn append(&mut self, records: Vec<Record>) -> anyhow::Result<()> {
+    pub(super) fn append(&mut self, records: Vec<impl Into<TableRecord>>) -> anyhow::Result<()> {
         let before = self.snapshot();
         let start = self.table.append(records)?;
         self.organization.remember(before, None);
@@ -400,7 +401,12 @@ impl Editor {
             {
                 self.collapsed[index] = !self.collapsed[index];
             } else if !group && response.double_clicked() {
-                self.rename = true;
+                let edit_value = response
+                    .interact_pointer_pos()
+                    .is_some_and(|p| p.x >= columns.value)
+                    && self.table.watch(index).is_ok()
+                    && self.watches.request_edit(entry_key);
+                self.rename = !edit_value;
             }
             self.organization.click(
                 &mut self.selected,
@@ -412,11 +418,15 @@ impl Editor {
             self.show_lua = false;
         }
         response.context_menu(|ui| {
-            if let Some(target) = self.watches.memory_target(&self.table, index, live)
-                && ui.button(tr("Browse memory")).clicked()
-            {
-                self.browse = Some(target);
-                ui.close();
+            if let Some(target) = self.watches.memory_target(&self.table, index, live) {
+                if ui.button(tr("Browse memory")).clicked() {
+                    self.browse = Some(target);
+                    ui.close();
+                }
+                if ui.button(tr("Find pointers to address")).clicked() {
+                    self.find_pointers = Some(target);
+                    ui.close();
+                }
             }
             if entry.description.editable() && ui.button(tr("Rename")).clicked() {
                 self.rename = true;

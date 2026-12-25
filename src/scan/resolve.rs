@@ -506,7 +506,7 @@ fn choose_width(widths: impl Iterator<Item = usize>, pid: u32) -> Option<usize> 
     pe.or_else(|| elf_width(pid))
 }
 impl Session {
-    fn pointer_width_in(&self, maps: &str) -> Option<usize> {
+    pub(super) fn pointer_width_in(&self, maps: &str) -> Option<usize> {
         let mut saw_exe = false;
         let mut exe_pe = None;
         for region in super::readable(maps).filter(|r| {

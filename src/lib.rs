@@ -12,7 +12,7 @@ pub use edit::ValueSettings;
 mod tree;
 pub use tree::{Arrange, Outline};
 pub mod scan;
-pub use record::{Address, Record};
+pub use record::{Address, Record, TableRecord};
 use std::{
     collections::BTreeMap,
     fs::File,

@@ -5,8 +5,8 @@ use cheat_star::{
     Address, Table,
     scan::{
         AccessError, AccessMode, Filter, Freezer, Kind, Launched, MAX_WRITE, MemoryImage,
-        ModuleFormat, Process, Progress, Request, ScanOptions, Session, Snapshot, Watch,
-        WritePolicy,
+        ModuleFormat, PointerScanOptions, Process, Progress, Request, ScanOptions, Session,
+        Snapshot, Watch, WritePolicy, enable_subreaper, is_subreaper, reap_adopted,
     },
 };
 use serde_json::{Value, json};
@@ -2318,6 +2318,7 @@ base = ctypes.addressof(ctypes.c_char.from_buffer(buf))
 # AOB straddling page0 -> page1 at boundary - 4 .. boundary + 4
 aob = bytes([0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x17, 0x28])
 buf[ps - 4 : ps + 4] = aob
+buf[2 * ps - 1] = 0xE8  # truncated at the inaccessible page
 # 15-bit bitfield value 0b101_1010_0110_1101 starting at bit 3 of (ps - 1):
 # low byte at ps - 1 has bits 3..7 = lower 5 bits (01101) -> (0b01101 << 3) | 0b000 = 0x68
 # Wait: make sure the AOB doesn't collide; place bitfield at the same boundary!
@@ -2356,6 +2357,19 @@ if sys.stdin.readline().strip() == "QUIT":
     assert_eq!(r1.span.start, boundary);
     assert_ne!(r0.permissions, r1.permissions);
 
+    // A1 (MOV moffs) spans both readable mappings, including the byte after the AOB on x64.
+    let len = 1 + session.pointer_width().unwrap();
+    assert_eq!(session.instruction_size(aob_addr).unwrap(), len);
+    let rows = session.disassemble(aob_addr, 1).unwrap();
+    assert!(rows[0].valid);
+    assert_eq!(rows[0].bytes, session.read_bytes(aob_addr, len).unwrap());
+    assert!(
+        session
+            .disassemble(boundary + ps - 1, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(session.instruction_size(boundary + ps - 1).is_err());
     // Direct read_bytes succeeds across page0 -> page1, fails across page1 -> page2 (---p).
     assert_eq!(
         session.read_bytes(aob_addr, 8).unwrap(),
@@ -2383,6 +2397,11 @@ if sys.stdin.readline().strip() == "QUIT":
     // Lua FirstScan -> FoundList.Value -> NextScan Unchanged for BOTH AOB and Bitfield straddling page0 -> page1.
     let ct = Table::parse(format!(
         r#"<CheatTable><LuaScript><![CDATA[
+assert(getInstructionSize(0x{aob_addr:X}) == {len})
+assert(disassemble(0x{aob_addr:X}):find('A1 B2 C3 D4 E5'))
+if targetIs64Bit() then
+  assert(splitDisassembledString('{aob_addr:X} - 0F B6 05 F9 FF FF FF - movzx eax,byte ptr [rip-7]') == '[A1]')
+end
 -- 1. AOB match straddling rw-p -> r--p boundary
 local ms = createMemScan()
 local fl = createFoundList(ms)
@@ -2551,4 +2570,548 @@ end
     );
 
     t.quit();
+}
+
+#[test]
+fn live_pointer_scan_nonzero_offsets_rebuild_roundtrip_and_cross_restart_aslr() {
+    let mut t1 = Target::start();
+    let session1 = t1.session();
+    let target1 = t1.fields["chain_target"];
+    let chain_root1 = t1.fields["chain_root"];
+    let module1 = session1.module("cheat-star-fixture").unwrap();
+    let expected_rva = chain_root1 - module1.base;
+
+    let opts = PointerScanOptions {
+        max_depth: 3,
+        max_offset: 0x100,
+        static_only: true,
+        ..Default::default()
+    };
+    let result = session1
+        .scan_pointers(target1, &opts, &Progress::default())
+        .unwrap();
+    assert_eq!(result.width, size_of::<usize>());
+    assert!(result.edges_indexed > 0);
+    let found = result
+        .paths
+        .iter()
+        .find(|p| {
+            p.module.as_deref() == Some("cheat-star-fixture")
+                && p.base_offset == expected_rva
+                && p.offsets == [0x20, 0x18]
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "missing static chain rva={expected_rva:#x} in {:?}",
+                result.paths
+            )
+        })
+        .clone();
+    assert_eq!(found.root, chain_root1);
+
+    // Rebuild heap chain in the same process and verify rescan narrows/survives cleanly.
+    let rebuilt_reply = t1.send("REBUILD_CHAIN");
+    let target1_rebuilt = u64::from_str_radix(
+        rebuilt_reply
+            .strip_prefix("chain_target 0x")
+            .expect("chain_target hex reply"),
+        16,
+    )
+    .unwrap();
+    assert_ne!(target1_rebuilt, target1);
+
+    let survived_rebuild = session1
+        .rescan_pointers(&result.paths, target1_rebuilt, &Progress::default())
+        .unwrap();
+    assert!(
+        survived_rebuild.iter().any(|p| p == &found),
+        "static chain should survive REBUILD_CHAIN: {survived_rebuild:?}"
+    );
+
+    // Full .CT XML round-trip: to_record -> Table::append -> save_copy -> open -> watch -> observe & write_watch.
+    let dir = tempfile::tempdir().unwrap();
+    let ct_path = dir.path().join("pointer.CT");
+    let mut table = Table::empty();
+    table
+        .append(vec![found.to_record("Chain value".into(), Kind::I32, 4)])
+        .unwrap();
+    let saved = table.save_copy(&ct_path).unwrap();
+    assert!(!saved.changed());
+    let reopened = Table::open(&ct_path).unwrap();
+    assert_eq!(reopened.entries.len(), 1);
+    assert_eq!(reopened.entries[0].offsets, vec!["18", "20"]);
+    let plan = reopened.watch(0).unwrap();
+
+    // Also verify expression() parses to the exact same Watch plan.
+    let expr = found.expression();
+    let expr_plan = Table::parse(format!(
+        "<CheatTable><CheatEntries><CheatEntry><ID>0</ID><VariableType>4 Bytes</VariableType><ShowAsSigned>1</ShowAsSigned><Address>{expr}</Address></CheatEntry></CheatEntries></CheatTable>"
+    ))
+    .unwrap()
+    .watch(0)
+    .unwrap();
+    assert_eq!(plan, expr_plan);
+
+    let reading = session1
+        .observe(&[&plan], &Default::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(reading.location, target1_rebuilt);
+    assert_eq!(reading.value, "555");
+
+    let writable1 = Process::by_pid(t1.child.id())
+        .unwrap()
+        .attach_writable()
+        .unwrap();
+    let (written_at, written) = writable1
+        .write_watch(&plan, &Default::default(), "888")
+        .unwrap();
+    assert_eq!(written_at, target1_rebuilt);
+    assert_eq!(written.len(), 4);
+    assert_eq!(t1.send("READ chain"), "888");
+
+    // Cross-restart ASLR test: stop child #1, start fresh child #2 with new PID/ASLR/heap,
+    // rescan paths from child #1 against child #2's chain_target.
+    let paths_from_1 = result.paths;
+    t1.quit();
+
+    let t2 = Target::start();
+    let session2 = t2.session();
+    let target2 = t2.fields["chain_target"];
+    let chain_root2 = t2.fields["chain_root"];
+    let survived_restart = session2
+        .rescan_pointers(&paths_from_1, target2, &Progress::default())
+        .unwrap();
+    let rebased = survived_restart
+        .iter()
+        .find(|p| {
+            p.module.as_deref() == Some("cheat-star-fixture")
+                && p.base_offset == expected_rva
+                && p.offsets == [0x20, 0x18]
+        })
+        .unwrap_or_else(|| {
+            panic!("static chain failed cross-restart ASLR rescan: {survived_restart:?}")
+        });
+    assert_eq!(rebased.root, chain_root2);
+
+    // The exact same saved .CT file from child #1 resolves directly in child #2!
+    let reading2 = session2
+        .observe(&[&plan], &Default::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(reading2.location, target2);
+    assert_eq!(reading2.value, "555");
+
+    t2.quit();
+}
+
+#[test]
+fn offline_image_pointer_scanner_handles_cycles_unaligned_and_truncation() {
+    fn hex_words(words: &[u64]) -> String {
+        words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .map(|b| format!("{b:02X}"))
+            .collect()
+    }
+    // 64-bit image with:
+    // - module "app.bin" at 0x10000..0x11000:
+    //   0x10004 (unaligned 4-byte offset!) -> 0x20000
+    //   0x10010 (aligned) -> 0x20000
+    // - 0x20000: offset +0x20 -> 0x30000
+    // - 0x30000: offset +0x18 -> value 777
+    // - cycle: 0x40000 -> 0x40008, 0x40008 -> 0x40000, 0x40010 -> 0x30018
+    let mut mod_seg = [0u8; 0x20];
+    mod_seg[0x04..0x0C].copy_from_slice(&0x20000u64.to_le_bytes());
+    mod_seg[0x10..0x18].copy_from_slice(&0x20000u64.to_le_bytes());
+    let mod_hex: String = mod_seg.iter().map(|b| format!("{b:02X}")).collect();
+
+    let mut outer = [0u64; 6];
+    outer[4] = 0x30000;
+    let mut inner = [0u64; 5];
+    inner[3] = 777;
+
+    let img = MemoryImage::parse(
+        &serde_json::to_vec(&json!({
+            "pointer_size": 8,
+            "modules": [{"name": "app.bin", "base": "10000", "size": "1000"}],
+            "segments": [
+                {"address": "10000", "bytes": mod_hex},
+                {"address": "20000", "bytes": hex_words(&outer)},
+                {"address": "30000", "bytes": hex_words(&inner)},
+                {"address": "40000", "bytes": hex_words(&[0x40008, 0x40000, 0x30018])},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Aligned static scan finds 0x10010, skips 0x10004.
+    let aligned = img
+        .scan_pointers(
+            0x30018,
+            &PointerScanOptions {
+                max_depth: 3,
+                max_offset: 0x100,
+                static_only: true,
+                unaligned: false,
+                ..Default::default()
+            },
+            &Progress::default(),
+        )
+        .unwrap();
+    assert_eq!(aligned.paths.len(), 1);
+    assert_eq!(aligned.paths[0].base_offset, 0x10);
+    assert_eq!(aligned.paths[0].offsets, vec![0x20, 0x18]);
+
+    // Unaligned scan finds both 0x10004 and 0x10010.
+    let unaligned = img
+        .scan_pointers(
+            0x30018,
+            &PointerScanOptions {
+                max_depth: 3,
+                max_offset: 0x100,
+                static_only: true,
+                unaligned: true,
+                ..Default::default()
+            },
+            &Progress::default(),
+        )
+        .unwrap();
+    assert_eq!(unaligned.paths.len(), 2);
+    assert!(unaligned.paths.iter().any(|p| p.base_offset == 0x04));
+    assert!(unaligned.paths.iter().any(|p| p.base_offset == 0x10));
+
+    // Dynamic scan with cycle finishes cleanly without duplicate/infinite loops.
+    let dynamic = img
+        .scan_pointers(
+            0x30018,
+            &PointerScanOptions {
+                max_depth: 4,
+                max_offset: 0x100,
+                static_only: false,
+                ..Default::default()
+            },
+            &Progress::default(),
+        )
+        .unwrap();
+    assert!(
+        dynamic
+            .paths
+            .iter()
+            .any(|p| p.module.is_none() && p.root == 0x20020)
+    );
+    assert!(
+        dynamic
+            .paths
+            .iter()
+            .any(|p| p.module.as_deref() == Some("app.bin"))
+    );
+
+    // Result cap sets truncated_results cleanly.
+    let capped = img
+        .scan_pointers(
+            0x30018,
+            &PointerScanOptions {
+                max_depth: 3,
+                max_offset: 0x100,
+                static_only: true,
+                unaligned: true,
+                max_results: 1,
+                ..Default::default()
+            },
+            &Progress::default(),
+        )
+        .unwrap();
+    assert_eq!(capped.paths.len(), 1);
+    assert!(capped.truncated_results);
+
+    // Rescan against shifted ASLR image keeps only static module paths and updates root.
+    let mut mod_seg2 = [0u8; 0x20];
+    mod_seg2[0x10..0x18].copy_from_slice(&0x60000u64.to_le_bytes());
+    let mod_hex2: String = mod_seg2.iter().map(|b| format!("{b:02X}")).collect();
+    let mut outer2 = [0u64; 6];
+    outer2[4] = 0x70000;
+    let img2 = MemoryImage::parse(
+        &serde_json::to_vec(&json!({
+            "pointer_size": 8,
+            "modules": [{"name": "app.bin", "base": "50000", "size": "1000"}],
+            "segments": [
+                {"address": "50000", "bytes": mod_hex2},
+                {"address": "60000", "bytes": hex_words(&outer2)},
+                {"address": "70000", "bytes": hex_words(&inner)},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let survived = img2
+        .rescan_pointers(&dynamic.paths, 0x70018, &Progress::default())
+        .unwrap();
+    assert_eq!(survived.len(), 1);
+    assert_eq!(survived[0].module.as_deref(), Some("app.bin"));
+    assert_eq!(survived[0].base_offset, 0x10);
+    assert_eq!(survived[0].root, 0x50010);
+    assert_eq!(survived[0].offsets, vec![0x20, 0x18]);
+}
+
+#[test]
+fn live_disassemble_and_lua_disassembler_api() {
+    let t = Target::start();
+    let session = t.session();
+    let code = t.fields["code"];
+
+    let insns = session.disassemble(code, 16).unwrap();
+    assert!(!insns.is_empty());
+    assert_eq!(insns[0].address, code);
+    for pair in insns.windows(2) {
+        assert_eq!(
+            pair[1].address,
+            pair[0].address + pair[0].bytes.len() as u64,
+            "non-contiguous instruction addresses: {pair:?}"
+        );
+    }
+    for insn in &insns {
+        assert!(!insn.bytes.is_empty() && insn.bytes.len() <= 15);
+        assert!(!insn.hex.is_empty());
+        assert!(!insn.text.is_empty());
+    }
+    assert_eq!(
+        session.instruction_size(code).unwrap(),
+        insns[0].bytes.len()
+    );
+    assert!(
+        insns.iter().any(|i| i.branch_target.is_some()
+            && i.symbol
+                .as_deref()
+                .is_some_and(|s| s.contains("cheat-star-fixture"))),
+        "expected a branch/call instruction with fixture symbol in {insns:?}"
+    );
+    assert_eq!(
+        session
+            .disassemble(0, 4)
+            .unwrap_err()
+            .downcast_ref::<AccessError>(),
+        Some(&AccessError::Missing(0))
+    );
+    assert!(session.disassemble(code, 0).is_err());
+    assert!(session.disassemble(code, 513).is_err());
+
+    let expected_hex = &insns[0].hex;
+    let expected_text = &insns[0].text;
+    let expected_len = insns[0].bytes.len();
+    let expected_addr = format!("{code:08X}");
+    let script = format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+local line = disassemble(0x{code:X})
+assert(line == Disassemble('{code:X}'))
+local sz = getInstructionSize(0x{code:X})
+assert(sz == GetInstructionSize('{code:X}') and sz == {expected_len})
+local extra, opcode, bytes, address = splitDisassembledString(line)
+local e2, o2, b2, a2 = SplitDisassembledString(line)
+assert(extra == e2 and opcode == o2 and bytes == b2 and address == a2)
+assert(address == '{expected_addr}', 'addr=' .. tostring(address))
+assert(bytes == '{expected_hex}', 'bytes=' .. tostring(bytes))
+assert(opcode == [[{expected_text}]], 'opcode=' .. tostring(opcode))
+assert(not pcall(disassemble, 0))
+assert(not pcall(getInstructionSize, 0))
+print(opcode)
+]]></LuaScript></CheatTable>"#
+    );
+    let run = Table::parse(script)
+        .unwrap()
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&session),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, [expected_text.as_str()]);
+    t.quit();
+}
+
+#[test]
+fn subreaper_adopts_orphaned_grandchild_and_reaps_safely() {
+    if std::env::var_os("CHEAT_STAR_SUBREAPER_ISOLATED").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "subreaper_adopts_orphaned_grandchild_and_reaps_safely",
+                "--nocapture",
+            ])
+            .env("CHEAT_STAR_SUBREAPER_ISOLATED", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated subreaper test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    fn proc_state_ppid(pid: u32) -> Option<(String, u32)> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, fields) = stat.rsplit_once(')')?;
+        let mut parts = fields.split_whitespace();
+        let state = parts.next()?.to_owned();
+        let ppid = parts.next()?.parse::<u32>().ok()?;
+        Some((state, ppid))
+    }
+
+    fn wait_for_zombie(pid: u32, my_pid: u32) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Some((state, ppid)) = proc_state_ppid(pid)
+                && state == "Z"
+                && ppid == my_pid
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!(
+            "pid {pid} did not become adopted zombie (state/ppid={:?})",
+            proc_state_ppid(pid)
+        );
+    }
+
+    fn spawn_orphaned_grandchild() -> (u32, u64, std::process::ChildStdin, BufReader<ChildStdout>) {
+        let mut launcher = Command::new(env!("CARGO_BIN_EXE_cheat-star-fixture"))
+            .arg("--spawn-grandchild")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let launcher_pid = launcher.id();
+        let stdin = launcher.stdin.take().unwrap();
+        let mut stdout = BufReader::new(launcher.stdout.take().unwrap());
+        assert!(launcher.wait().unwrap().success());
+        let mut line = String::new();
+        assert_ne!(stdout.read_line(&mut line).unwrap(), 0);
+        let hello: Value = serde_json::from_str(&line).unwrap();
+        let grandchild_pid = hello["pid"].as_u64().unwrap() as u32;
+        assert_ne!(grandchild_pid, launcher_pid);
+        let score = u64::from_str_radix(
+            hello["fields"]["score"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("0x")
+                .unwrap(),
+            16,
+        )
+        .unwrap();
+        (grandchild_pid, score, stdin, stdout)
+    }
+
+    let my_pid = std::process::id();
+    assert!(!is_subreaper().unwrap());
+    enable_subreaper().unwrap();
+    enable_subreaper().unwrap();
+    assert!(is_subreaper().unwrap());
+
+    let (grandchild_pid, score_addr, mut gc_stdin, mut gc_stdout) = spawn_orphaned_grandchild();
+    let (state, ppid) = proc_state_ppid(grandchild_pid).expect("grandchild missing from /proc");
+    assert_ne!(state, "Z", "grandchild should still be running");
+    assert_eq!(
+        ppid, my_pid,
+        "orphaned grandchild must be reparented to subreaper PID {my_pid}, got {ppid}"
+    );
+
+    // Attach under ptrace_scope=1 and read live `score` from the adopted grandchild.
+    let session = Process::by_pid(grandchild_pid).unwrap().attach().unwrap();
+    let score_watch = watch(&format!("{score_addr:X}"));
+    let reading = session
+        .observe(&[&score_watch], &Default::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(reading.value, "713942875");
+
+    writeln!(gc_stdin, "INC score 5").unwrap();
+    gc_stdin.flush().unwrap();
+    let mut ack = String::new();
+    gc_stdout.read_line(&mut ack).unwrap();
+    assert_eq!(ack.trim(), "OK");
+    let reading = session
+        .observe(&[&score_watch], &Default::default())
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(reading.value, "713942880");
+
+    // Start both a live Launched child and an already-exited direct Child to verify
+    // `reap_adopted` neither disturbs running processes nor steals excluded exit statuses.
+    let mut live_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star-fixture"));
+    live_cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut other_live = Launched::spawn(&mut live_cmd).unwrap();
+    let other_live_pid = other_live.pid();
+
+    let mut other_zombie = Command::new("sh")
+        .args(["-c", "exit 42"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let other_zombie_pid = other_zombie.id();
+    wait_for_zombie(other_zombie_pid, my_pid);
+
+    // While grandchild is still running, reap_adopted must reap 0 and leave it alive.
+    assert_eq!(reap_adopted(&[other_live_pid, other_zombie_pid]), 0);
+    assert!(
+        session
+            .observe(&[&score_watch], &Default::default())
+            .is_ok()
+    );
+
+    // Stop the orphaned grandchild so it becomes an adopted zombie, then reap it safely.
+    writeln!(gc_stdin, "QUIT").unwrap();
+    gc_stdin.flush().unwrap();
+    ack.clear();
+    gc_stdout.read_line(&mut ack).unwrap();
+    assert_eq!(ack.trim(), "OK");
+    drop(gc_stdin);
+    drop(gc_stdout);
+    wait_for_zombie(grandchild_pid, my_pid);
+
+    let reaped = reap_adopted(&[other_live_pid, other_zombie_pid]);
+    assert!(
+        reaped >= 1,
+        "expected to reap orphaned grandchild, got {reaped}"
+    );
+    assert!(
+        proc_state_ppid(grandchild_pid).is_none(),
+        "grandchild {grandchild_pid} should be fully reaped"
+    );
+    assert!(other_live.try_wait().unwrap().is_none());
+    let status = other_zombie.wait().unwrap();
+    assert_eq!(status.code(), Some(42));
+
+    // Verify Launched::reap_orphans reaps adopted zombies without disturbing self.child.
+    let (gc2_pid, _, mut gc2_stdin, mut gc2_stdout) = spawn_orphaned_grandchild();
+    writeln!(gc2_stdin, "QUIT").unwrap();
+    gc2_stdin.flush().unwrap();
+    ack.clear();
+    gc2_stdout.read_line(&mut ack).unwrap();
+    drop(gc2_stdin);
+    drop(gc2_stdout);
+    wait_for_zombie(gc2_pid, my_pid);
+    assert!(other_live.reap_orphans() >= 1);
+    assert!(proc_state_ppid(gc2_pid).is_none());
+    assert!(other_live.try_wait().unwrap().is_none());
+
+    // Verify Launched::stop reaps adopted zombies cleanly when subreaper is active.
+    let (gc3_pid, _, mut gc3_stdin, mut gc3_stdout) = spawn_orphaned_grandchild();
+    writeln!(gc3_stdin, "QUIT").unwrap();
+    gc3_stdin.flush().unwrap();
+    ack.clear();
+    gc3_stdout.read_line(&mut ack).unwrap();
+    drop(gc3_stdin);
+    drop(gc3_stdout);
+    wait_for_zombie(gc3_pid, my_pid);
+    other_live.stop().unwrap();
+    assert!(proc_state_ppid(gc3_pid).is_none());
 }

@@ -123,6 +123,10 @@ pub fn dispatch() -> Action {
                         eprintln!("{usage}");
                         std::process::exit(2);
                     };
+                    if let Err(e) = cheat_star::scan::enable_subreaper() {
+                        eprintln!("{e:#}");
+                        std::process::exit(1);
+                    }
                     crate::terminal::Start::Launch {
                         program,
                         args: program_args,
@@ -451,6 +455,10 @@ pub fn dispatch() -> Action {
                     });
                 Some(session)
             } else if let Some((program, program_args)) = launch_cmd {
+                if let Err(e) = cheat_star::scan::enable_subreaper() {
+                    eprintln!("{e:#}");
+                    std::process::exit(1);
+                }
                 let mut child = cheat_star::scan::Launched::command(&program, &program_args)
                     .unwrap_or_else(|e| {
                         eprintln!("{e:#}");

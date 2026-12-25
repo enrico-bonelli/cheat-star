@@ -1375,3 +1375,289 @@ print('finished')
     assert_eq!(replies[2]["context"], "image", "{replies:?}");
     assert_eq!(replies[3], json!({"quit":true}));
 }
+
+#[test]
+fn cli_pointer_scan_reconnect_rescan_add_and_watch() {
+    // Spawn two independent fixture children under the same exec'd cheat-star process
+    // so both PIDs are direct children (satisfies Linux Yama ptrace_scope=1).
+    let dir = tempfile::tempdir().unwrap();
+    let meta = dir.path().join("children.json");
+    let mut command = Command::new("python3");
+    command.args([
+        "-c",
+        r#"
+import json, os, subprocess, sys
+c1 = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+h1 = json.loads(c1.stdout.readline().decode())
+c2 = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+h2 = json.loads(c2.stdout.readline().decode())
+with open(sys.argv[3], "w") as f:
+    json.dump({"h1": h1, "h2": h2}, f)
+os.set_inheritable(c1.stdin.fileno(), True)
+os.set_inheritable(c2.stdin.fileno(), True)
+os.execv(sys.argv[2], [sys.argv[2], "--session", "--pid", str(c1.pid)])
+"#,
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+        env!("CARGO_BIN_EXE_cheat-star"),
+        meta.to_str().unwrap(),
+    ]);
+    let mut session = Interactive::start(command);
+
+    // Wait for python wrapper to write metadata and exec cheat-star.
+    let st0 = session.call(json!({"op":"status"}));
+    assert_eq!(st0["context"], "linux", "{st0}");
+    assert_eq!(st0["pointers"], 0, "{st0}");
+
+    let info: Value = serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+    let target1 = u64::from_str_radix(
+        info["h1"]["fields"]["chain_target"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("0x")
+            .unwrap(),
+        16,
+    )
+    .unwrap();
+    let pid2 = info["h2"]["pid"].as_u64().unwrap() as u32;
+    let target2 = u64::from_str_radix(
+        info["h2"]["fields"]["chain_target"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("0x")
+            .unwrap(),
+        16,
+    )
+    .unwrap();
+
+    // 1. Scan pointers in child #1.
+    let scan = session.call(json!({
+        "op": "pointer_scan",
+        "target": target1,
+        "max_depth": 3,
+        "max_offset": 256,
+        "static_only": true,
+    }));
+    let count1 = scan["count"].as_u64().unwrap();
+    assert!(count1 >= 1, "{scan}");
+    assert_eq!(session.call(json!({"op":"status"}))["pointers"], count1);
+
+    // 2. Reconnect to fresh child #2; pointers MUST be preserved across connect!
+    let conn = session.call(json!({"op":"connect","pid":pid2}));
+    assert_eq!(conn["context"], "linux", "{conn}");
+    assert_eq!(conn["pid"], pid2, "{conn}");
+    assert_eq!(conn["pointers"], count1, "{conn}");
+
+    // 3. Rescan against child #2's ASLR-shifted target.
+    let rescan = session.call(json!({"op":"pointer_rescan","target":target2}));
+    let paths2 = rescan["paths"].as_array().unwrap();
+    assert!(!paths2.is_empty(), "{rescan}");
+    let idx = paths2
+        .iter()
+        .position(|p| p["module"] == "cheat-star-fixture" && p["offsets"] == json!([0x20, 0x18]))
+        .unwrap_or_else(|| panic!("missing static chain after rescan: {rescan}"));
+
+    // 4. Add surviving pointer path to table and watch it live!
+    let added = session.call(json!({
+        "op": "pointer_add",
+        "index": idx,
+        "name": "ChainTarget",
+        "kind": "I32",
+    }));
+    assert_eq!(added["entry"], 0, "{added}");
+
+    let watched = session.call(json!({"op":"watch","entry":0}));
+    assert_eq!(watched["context"], "linux", "{watched}");
+    assert_eq!(watched["address"], target2, "{watched}");
+    assert_eq!(watched["value"], "555", "{watched}");
+
+    // 5. Explicit disconnect clears pointers.
+    assert_eq!(
+        session.call(json!({"op":"disconnect"})),
+        json!({"context":"disconnected"})
+    );
+    assert_eq!(session.call(json!({"op":"status"}))["pointers"], 0);
+    assert_eq!(session.call(json!({"op":"quit"})), json!({"quit":true}));
+    session.finish();
+}
+
+#[test]
+fn cli_image_pointer_scan_rescan_and_add_work_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let img1 = dir.path().join("img1.json");
+    let img2 = dir.path().join("img2.json");
+    std::fs::write(
+        &img1,
+        json!({
+            "pointer_size": 4,
+            "modules": [{"name": "demo.exe", "base": "1000", "size": "1000"}],
+            "segments": [
+                {"address": "1010", "bytes": "00 20 00 00"},
+                {"address": "2000", "bytes": "00 00 00 00 00 00 00 00 2B 02 00 00"},
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &img2,
+        json!({
+            "pointer_size": 4,
+            "modules": [{"name": "demo.exe", "base": "5000", "size": "1000"}],
+            "segments": [
+                {"address": "5010", "bytes": "00 60 00 00"},
+                {"address": "6000", "bytes": "00 00 00 00 00 00 00 00 7B 03 00 00"},
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    cmd.args(["--session", "--image"]).arg(&img1);
+    let r = replay(
+        cmd,
+        vec![
+            json!({"op":"pointer_rescan","target":0x2008}),
+            json!({"op":"pointer_scan","target":0x2008,"max_depth":2,"max_offset":64,"static_only":true}),
+            json!({"op":"connect","image":img2}),
+            json!({"op":"pointer_rescan","target":0x6008}),
+            json!({"op":"pointer_add","index":0,"name":"OfflinePtr","kind":"I32"}),
+            json!({"op":"watch","entry":0}),
+            json!({"op":"quit"}),
+        ],
+    );
+    assert!(r[0]["error"].is_string(), "{r:?}");
+    assert_eq!(r[1]["count"], 1, "{r:?}");
+    assert_eq!(r[1]["paths"][0]["expression"], r#"["demo.exe"+10]+8"#);
+    assert_eq!(r[2]["pointers"], 1, "{r:?}");
+    assert_eq!(r[3]["count"], 1, "{r:?}");
+    assert_eq!(r[3]["paths"][0]["root"], 0x5010);
+    assert_eq!(r[4]["entry"], 0);
+    assert_eq!(r[5]["address"], 0x6008);
+    assert_eq!(r[5]["value"], "891");
+    assert_eq!(r[6], json!({"quit":true}));
+}
+
+#[test]
+fn cli_pointer_warnings_survive_reconnect_and_rescan_until_a_new_scan_or_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("packed.json");
+    std::fs::write(
+        &image,
+        json!({
+            "pointer_size": 8,
+            "modules": [{"name": "demo.exe", "base": "1000", "size": "100"}],
+            "segments": [
+                {"address": "1001", "bytes": "0020000000000000".repeat(4)},
+                {"address": "2000", "bytes": "7B000000"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    cmd.args(["--session", "--image"]).arg(&image);
+    let limited = json!({"op":"pointer_scan","target":0x2000,"unaligned":true,
+        "max_edges":3,"max_results":1,"max_visits":2});
+    let replies = replay(
+        cmd,
+        vec![
+            limited.clone(),
+            json!({"op":"connect","image":image}),
+            json!({"op":"pointer_rescan","target":0x2000}),
+            json!({"op":"status"}),
+            json!({"op":"pointer_scan","target":0x2000,"unaligned":true}),
+            limited,
+            json!({"op":"disconnect"}),
+            json!({"op":"status"}),
+            json!({"op":"quit"}),
+        ],
+    );
+    for i in [0, 1, 2, 3, 4, 5, 7] {
+        for key in ["truncated_edges", "truncated_results", "truncated_search"] {
+            assert_eq!(
+                replies[i][key],
+                !matches!(i, 4 | 7),
+                "{i} {key} {:?}",
+                replies[i]
+            );
+        }
+    }
+    assert_eq!(replies[2]["count"], 1);
+    assert_eq!(replies[4]["count"], 4);
+    assert_eq!(replies[7]["pointers"], 0);
+}
+
+#[test]
+fn cli_disassemble_works_on_image_and_live_launched_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("code.json");
+    std::fs::write(
+        &image,
+        json!({
+            "pointer_size": 8,
+            "modules": [{"name": "demo.exe", "base": "1000", "size": "1000"}],
+            "segments": [{
+                "address": "1000",
+                "bytes": "48 89 E5 E8 10 00 00 00 C3 06 90",
+                "protection": "X"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut img_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    img_cmd.args(["--session", "--image"]).arg(&image);
+    let replies = replay(
+        img_cmd,
+        vec![
+            json!({"op":"disassemble","address":0x1000,"count":8}),
+            json!({"op":"disassemble","address":0x1000,"count":0}),
+            json!({"op":"disassemble","address":0x9000}),
+            json!({"op":"quit"}),
+        ],
+    );
+    assert_eq!(replies[0]["context"], "image", "{replies:?}");
+    assert_eq!(replies[0]["bitness"], 64);
+    let insns = replies[0]["instructions"].as_array().unwrap();
+    assert_eq!(insns.len(), 5);
+    assert_eq!(insns[0]["valid"], true);
+    assert_eq!(insns[3]["valid"], false);
+    assert_eq!(insns[3]["hex"], "06");
+    assert_eq!(insns[4]["text"], "nop");
+    assert_eq!(insns[0]["text"], "mov rbp,rsp");
+    assert_eq!(insns[0]["hex"], "48 89 E5");
+    assert_eq!(insns[1]["branch_target"], 0x1018);
+    assert_eq!(insns[1]["symbol"], "demo.exe+18");
+    assert_eq!(insns[2]["text"], "ret");
+    assert!(replies[1]["error"].is_string());
+    assert_eq!(replies[2]["code"], "missing");
+
+    // Live launched child disassembly via JSONL.
+    let mut live_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    live_cmd.args([
+        "--session",
+        "--launch",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut session = Interactive::start(live_cmd);
+    let aob = session.call(json!({
+        "op": "aob_module",
+        "module": "cheat-star-fixture",
+        "pattern": "C3",
+        "protection": "+X"
+    }));
+    let code_addr = aob["matches"][0]["address"]
+        .as_u64()
+        .expect("expected executable ret byte in fixture");
+    let dis = session.call(json!({"op":"disassemble","address":code_addr,"count":4}));
+    assert_eq!(dis["context"], "linux", "{dis}");
+    assert_eq!(dis["bitness"], u64::from(usize::BITS));
+    let live_insns = dis["instructions"].as_array().unwrap();
+    assert!(!live_insns.is_empty());
+    assert_eq!(live_insns[0]["address"], code_addr);
+    assert_eq!(live_insns[0]["text"], "ret");
+    assert_eq!(session.call(json!({"op":"quit"})), json!({"quit":true}));
+    session.finish();
+}

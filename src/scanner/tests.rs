@@ -385,6 +385,30 @@ fn worker_cancel_and_failed_scan_keep_results() {
     assert_eq!(doc.watches.value(0), Some("552310085"));
     assert!(!doc.watches.contains(3));
     check_bound_symbol(&ctx, &mut app, slot, address);
+    // Sampling a changed fixture value must not mutate the refinement baseline.
+    let snap = app.scanner.results.as_ref().unwrap().snapshot.clone();
+    let mut visible = super::visible::VisibleValues::default();
+    let session = app.scanner.session.as_ref().unwrap();
+    let mut sample = |want: &str| {
+        visible.invalidate();
+        for _ in 0..200 {
+            visible.sample(&ctx, Some(session), &snap, row..row + 1);
+            if visible.value(row) == want {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("wanted {want}, got {}", visible.value(row));
+    };
+    sample("552310085");
+    session
+        .process()
+        .attach_writable()
+        .unwrap()
+        .write_value(address, Kind::I32, "1234")
+        .unwrap();
+    sample("1234");
+    assert_eq!(snap.display(row).1, "552310085");
     app.scanner.select(None);
     let out = crate::desktop::tests::frame(&ctx, &mut app, vec![]);
     assert!(crate::desktop::tests::label(&out, "Memory viewer").is_none());
@@ -427,7 +451,7 @@ fn check_memory_viewer(ctx: &egui::Context, app: &mut crate::desktop::App, addre
     click(ctx, app, "Next page");
     wait_page(ctx, app);
     let out = frame(ctx, app, vec![]);
-    let next = address + cheat_star::scan::memory::VIEW_BYTES as u64;
+    let next = address + crate::desktop::memory::DEFAULT_PAGE as u64;
     assert!(label(&out, &format!("{next:016X}")).is_some());
     click(ctx, app, "Previous page");
     wait_page(ctx, app);

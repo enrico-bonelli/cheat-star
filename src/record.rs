@@ -1,4 +1,4 @@
-//! Direct address entries shared by the table editor and the scanner.
+//! Direct and pointer entries shared by the table editor and the scanner.
 use crate::partial_escape;
 use crate::{
     Entry, Field, Table, child,
@@ -113,10 +113,41 @@ impl Address {
     }
 }
 
-#[derive(Debug)]
+/// Direct entry. The original two-field literal remains valid.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
     pub description: String,
     pub address: Address,
+}
+
+impl Record {
+    pub fn direct(description: String, address: Address) -> Self {
+        Self {
+            description,
+            address,
+        }
+    }
+}
+
+/// Input for a batch containing pointer entries or a mix of direct and pointer entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableRecord {
+    pub description: String,
+    pub address: Address,
+    pub base: Option<String>,
+    /// Pointer offsets in Cheat Engine XML storage order (last dereference first).
+    pub offsets: Vec<String>,
+}
+
+impl From<Record> for TableRecord {
+    fn from(record: Record) -> Self {
+        Self {
+            description: record.description,
+            address: record.address,
+            base: None,
+            offsets: Vec::new(),
+        }
+    }
 }
 
 pub(super) fn ce_type(kind: Kind) -> &'static str {
@@ -363,24 +394,40 @@ impl Table {
     }
 
     /// Append top-level records as one transaction, without rebasing pending XML edits.
-    pub fn append(&mut self, records: Vec<Record>) -> Result<usize> {
+    pub fn append(&mut self, records: Vec<impl Into<TableRecord>>) -> Result<usize> {
         ensure!(!records.is_empty(), "Select at least one result");
         let start = self.entries.len();
         let next = self.next_id();
         let mut entries = Vec::with_capacity(records.len());
+        let mut check_watches = Vec::new();
         for (next, record) in (next..).zip(records) {
             ensure!(next <= u32::MAX as u64, "No more entry IDs available");
+            let record = record.into();
             let a = record.address;
-            let hex = format!("{:X}", a.location);
-            ensure!(
-                Address::parse(&hex, a.kind, a.units())? == a,
-                "Invalid value size"
-            );
+            let has_pointer_meta = record.base.is_some() || !record.offsets.is_empty();
+            let address_text = if let Some(base) = record.base {
+                ensure!(
+                    Address::size(a.kind, a.units())? == a.bytes,
+                    "Invalid value size"
+                );
+                ensure!(!base.trim().is_empty(), "Missing address base");
+                base
+            } else {
+                let hex = format!("{:X}", a.location);
+                ensure!(
+                    Address::parse(&hex, a.kind, a.units())? == a,
+                    "Invalid value size"
+                );
+                hex
+            };
             let description = if record.description.trim().is_empty() {
-                format!("{} at {hex}", ce_type(a.kind))
+                format!("{} at {address_text}", ce_type(a.kind))
             } else {
                 record.description
             };
+            if has_pointer_meta {
+                check_watches.push(start + entries.len());
+            }
             entries.push(Entry {
                 key: self.next_key + entries.len(),
                 template: None,
@@ -395,7 +442,7 @@ impl Table {
                 original_parent: None,
                 id: next.to_string(),
                 description: Field::new_value(description),
-                address: Field::new_value(hex),
+                address: Field::new_value(address_text),
                 kind: ce_type(a.kind).into(),
                 custom_type: None,
                 layout: Some(Layout {
@@ -403,15 +450,23 @@ impl Table {
                     units: if a.kind.text() { a.units() } else { 1 },
                     display: DisplayMode::Standard,
                 }),
-                offsets: Vec::new(),
+                offsets: record.offsets,
                 script: None,
                 parent: None,
                 depth: 0,
                 end: start + entries.len() + 1,
             });
         }
-        self.next_key += entries.len();
+        let added = entries.len();
+        self.next_key += added;
         self.entries.extend(entries);
+        for index in check_watches {
+            if let Err(err) = self.watch(index) {
+                self.entries.truncate(start);
+                self.next_key -= added;
+                return Err(err);
+            }
+        }
         Ok(start)
     }
 

@@ -109,7 +109,7 @@ impl Kind {
         Ok(n.to_le_bytes()[..width].to_vec())
     }
 
-    pub(crate) fn width(self) -> usize {
+    pub fn width(self) -> usize {
         match self {
             Self::I8 | Self::U8 => 1,
             Self::I16 | Self::U16 => 2,

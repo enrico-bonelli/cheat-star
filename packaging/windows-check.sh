@@ -24,21 +24,39 @@ export PROTON="${PROTON:-$STEAM_COMPAT_CLIENT_INSTALL_PATH/steamapps/common/Prot
 export STEAM_COMPAT_DATA_PATH="$work/proton"
 mkdir -p "$STEAM_COMPAT_DATA_PATH"
 unset DISPLAY WAYLAND_DISPLAY
-if [[ ${1:-both} == *32 ]]; then export SCORE_EXE="$work/cs-score32.exe"; fi
-case "${1:-both}" in
-    wine|proton|both|wine32|proton32) ;;
-    *) echo "Usage: $0 [wine|proton|both|wine32|proton32]" >&2; exit 2 ;;
+mode="${1:-both}"
+case "$mode" in
+    wine|proton|both|wine32|proton32|all) ;;
+    *) echo "Usage: $0 [wine|proton|both|wine32|proton32|all]" >&2; exit 2 ;;
 esac
 cargo test --locked --no-default-features --lib scan::resolve::tests::compiled_pe_headers -- --exact --ignored
 cargo test --locked --no-default-features --test windows_child --no-run
-if [[ ${1:-both} != proton* ]]; then
+run_wine() {
+    local exe="$1"
     wine --version
-    WINEPREFIX="$work/wine" timeout 90s cargo test --locked --no-default-features --test windows_child wine_score -- --ignored --nocapture
+    SCORE_EXE="$exe" WINEPREFIX="$work/wine" timeout 90s cargo test --locked --no-default-features --test windows_child wine_score -- --ignored --nocapture
     WINEPREFIX="$work/wine" wineserver -w
-fi
-if [[ ${1:-both} != wine* ]]; then
+}
+run_proton() {
+    local exe="$1"
     cat "$(dirname "$PROTON")/version"
-    timeout 90s "$PROTON" getcompatpath "$SCORE_EXE" >/dev/null
-    timeout 90s cargo test --locked --no-default-features --test windows_child proton_score -- --ignored --nocapture
+    timeout 90s "$PROTON" getcompatpath "$exe" >/dev/null
+    SCORE_EXE="$exe" timeout 90s cargo test --locked --no-default-features --test windows_child proton_score -- --ignored --nocapture
     WINEPREFIX="$STEAM_COMPAT_DATA_PATH/pfx" "$(dirname "$PROTON")/files/bin/wineserver" -w
-fi
+}
+case "$mode" in
+    wine) run_wine "$work/cs-score.exe" ;;
+    wine32) run_wine "$work/cs-score32.exe" ;;
+    proton) run_proton "$work/cs-score.exe" ;;
+    proton32) run_proton "$work/cs-score32.exe" ;;
+    both)
+        run_wine "$work/cs-score.exe"
+        run_proton "$work/cs-score.exe"
+        ;;
+    all)
+        run_wine "$work/cs-score.exe"
+        run_wine "$work/cs-score32.exe"
+        run_proton "$work/cs-score.exe"
+        run_proton "$work/cs-score32.exe"
+        ;;
+esac

@@ -470,10 +470,7 @@ impl Scanner {
             self.range = None;
             if let Some((address, add)) = choice {
                 if add {
-                    return Some(Record {
-                        address,
-                        description: String::new(),
-                    });
+                    return Some(Record::direct(String::new(), address));
                 }
                 self.viewer.browse(address.location, address.kind);
             }

@@ -6,6 +6,23 @@ use std::{fs::File, ops::Range};
 type Ranges = Vec<Range<u64>>;
 
 pub(super) fn populated(pid: u32, maps: &str, progress: &Progress) -> Result<(Ranges, u64)> {
+    populated_with(pid, maps, true, progress)
+}
+
+pub(super) fn populated_readable(
+    pid: u32,
+    maps: &str,
+    progress: &Progress,
+) -> Result<(Ranges, u64)> {
+    populated_with(pid, maps, false, progress)
+}
+
+fn populated_with(
+    pid: u32,
+    maps: &str,
+    writable_only: bool,
+    progress: &Progress,
+) -> Result<(Ranges, u64)> {
     let aux = std::fs::read("/proc/self/auxv")?;
     let size = aux
         .as_chunks::<{ 2 * size_of::<usize>() }>()
@@ -23,19 +40,20 @@ pub(super) fn populated(pid: u32, maps: &str, progress: &Progress) -> Result<(Ra
     );
     let file =
         File::open(format!("/proc/{pid}/pagemap")).map_err(|e| access::classify(e.into()))?;
-    collect(&file, maps, size, progress)
+    collect(&file, maps, size, writable_only, progress)
 }
 
 fn collect(
     file: &impl Source,
     maps: &str,
     size: u64,
+    writable_only: bool,
     progress: &Progress,
 ) -> Result<(Ranges, u64)> {
     let mut ranges = Ranges::new();
     let mut skipped = 0;
     let mut buf = vec![0u8; 65536];
-    for region in super::readable(maps).filter(|r| r.flags & 2 != 0) {
+    for region in super::readable(maps).filter(|r| !writable_only || r.flags & 2 != 0) {
         progress.check()?;
         let map = region.span;
         // A missing PTE says nothing about bytes backed by a file or
@@ -85,7 +103,7 @@ mod tests {
         let file = tempfile::tempfile().unwrap();
         file.set_len(8 * 5).unwrap();
         let maps = "0-1000 rw-p 0 00:00 0\n1000-2000 rw-p 0 08:02 2 /a.exe\n2000-3000 rw-s 0 00:01 0\n3000-4000 r--p 0 08:02 3 /b\n4000-5000 rw-p 0 08:02 4";
-        let (ranges, skipped) = collect(&file, maps, 4096, &Progress::default()).unwrap();
+        let (ranges, skipped) = collect(&file, maps, 4096, true, &Progress::default()).unwrap();
         assert_eq!(ranges, [4096..8192, 8192..12288, 16384..20480]);
         assert_eq!(skipped, 4096);
     }
@@ -107,6 +125,7 @@ mod tests {
             &file,
             &format!("0-1000 rw-p 0 00:00 0\n1000-{end:x} rw-p 0 00:00 0"),
             size,
+            true,
             &Progress::default(),
         )
         .unwrap();

@@ -110,6 +110,41 @@ pub fn tr(s: &str) -> &str {
             "Troppi risultati lunghi da conservare. Scegli una sequenza più specifica."
         }
         "Range scan" => "Ricerca per intervallo",
+        "Pointer scan" => "Scansione puntatori",
+        "Pointer scanner" => "Scanner puntatori",
+        "Find pointers to address" => "Trova puntatori all’indirizzo",
+        "Target (hex)" => "Destinazione (hex)",
+        "Max depth" => "Profondità max",
+        "Max offset (hex)" => "Offset max (hex)",
+        "Static module roots only" => "Solo radici in moduli statici",
+        "Scan" => "Scansiona",
+        "Rescan" => "Riscansiona",
+        "Copy" => "Copia",
+        "Connect a process to scan or rescan pointers." => {
+            "Collega un processo per scansionare o riscansionare i puntatori."
+        }
+        "Previous pointer results preserved across reconnect. Enter the new target and click Rescan." => {
+            "I risultati precedenti restano disponibili dopo la riconnessione. Inserisci il nuovo indirizzo e scegli Riscansiona."
+        }
+        "No pointer paths found." => "Nessun percorso puntatore trovato.",
+        "Check every byte" => "Controlla ogni byte",
+        "Indexing pointers" => "Indicizzazione puntatori",
+        "Search budget used" => "Limite di ricerca utilizzato",
+        "Search budget exhausted" => "Limite di ricerca raggiunto, risultati parziali",
+        "Max visits must be 1–16000000" => "Il limite di ricerca deve essere tra 1 e 16000000",
+        "Results truncated" => "Risultati troncati",
+        "Edge index truncated" => "Indice dei puntatori troncato",
+        "Invalid target address" => "Indirizzo di destinazione non valido",
+        "Max depth must be 1–7" => "La profondità massima deve essere tra 1 e 7",
+        "Max offset exceeds 1 MiB" => "L’offset massimo supera 1 MiB",
+        "Max results must be 1–100000" => {
+            "Il numero massimo di risultati deve essere tra 1 e 100000"
+        }
+        "Max edges must be 1–8000000" => {
+            "Il numero massimo di collegamenti deve essere tra 1 e 8000000"
+        }
+        "No pointer scan results" => "Nessun risultato della scansione puntatori",
+        "Invalid hexadecimal offset" => "Inserisci un offset esadecimale",
         "Start (hex)" => "Inizio (hex)",
         "End (exclusive)" => "Fine (esclusa)",
         "Expected hexadecimal address" => "Inserisci un indirizzo esadecimale",
@@ -326,6 +361,32 @@ pub fn tr(s: &str) -> &str {
         "Browse memory" => "Esplora memoria",
         "Rename" => "Rinomina",
         "Copy address" => "Copia indirizzo",
+        "Copy instruction" => "Copia istruzione",
+        "Copy bytes" => "Copia byte",
+        "Hex" => "Esadecimale",
+        "Disassembly" => "Disassemblaggio",
+        "Bytes" => "Byte",
+        "Instruction" => "Istruzione",
+        "Target / Symbol" => "Destinazione / Simbolo",
+        "Follow target" => "Segui destinazione",
+        "Back" => "Indietro",
+        "Invalid instruction" => "Istruzione non valida",
+        "Instruction changed. Select it again before writing." => {
+            "Istruzione cambiata. Selezionala di nuovo prima di scrivere."
+        }
+        "NOP instruction" => "Sostituisci con NOP",
+        "Replace the selected instruction bytes with 0x90 (NOP)" => {
+            "Sostituisce i byte dell’istruzione selezionata con 0x90 (NOP)"
+        }
+        "No instructions decoded at this address." => {
+            "Nessuna istruzione decodificata a questo indirizzo."
+        }
+        "Click an instruction to select it. Follow jumps or calls with Follow target." => {
+            "Fai clic su un’istruzione per selezionarla. Segui salti o chiamate con Segui destinazione."
+        }
+        "No instruction bytes available" => "Nessun byte di istruzione disponibile",
+        "Instruction count must be 1–512" => "Il numero di istruzioni deve essere tra 1 e 512",
+        "NOP size must be 1–15 bytes" => "La dimensione NOP deve essere tra 1 e 15 byte",
         "Copy value" => "Copia valore",
         "Copy resolved address" => "Copia indirizzo risolto",
         "No entry selected." => "Nessuna voce selezionata.",
@@ -406,6 +467,18 @@ pub fn tr(s: &str) -> &str {
         "Little-endian · Select a byte in either column. Click the value to copy." => {
             "Little-endian · Seleziona un byte in una colonna. Clic sul valore per copiarlo."
         }
+        "Memory browser" => "Browser memoria",
+        "Change value" => "Modifica valore",
+        "Edit byte · F2" => "Modifica byte · F2",
+        "Written" => "Scrittura eseguita",
+        "Add address…" => "Aggiungi indirizzo…",
+        "Add as…" => "Aggiungi come…",
+        "Add result" => "Aggiungi risultato",
+        "Select an address or check rows to add them." => {
+            "Seleziona un indirizzo o spunta le righe da aggiungere."
+        }
+        "Current" => "Attuale",
+        "Offset" => "Offset",
         "Memory viewer" => "Esplora memoria",
         "Length" => "Lunghezza",
         "code units" => "unità",

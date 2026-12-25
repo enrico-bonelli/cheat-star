@@ -455,3 +455,104 @@ fn lua_session_rejects_unrepresentable_timeout_without_panicking() {
         "unexpected error: {err:#}"
     );
 }
+
+#[test]
+fn offline_disassemble_instruction_size_and_split() {
+    // Pure string helper is available offline without an image, while memory
+    // disassembly APIs stay gated behind an image/live backend.
+    table(
+        r#"
+assert(disassemble == nil and Disassemble == nil)
+assert(getInstructionSize == nil and GetInstructionSize == nil)
+local extra, opcode, bytes, addr = splitDisassembledString('00401000 - 48 89 E5 - mov rbp,rsp : demo.exe+1000')
+assert(extra == 'demo.exe+1000' and opcode == 'mov rbp,rsp' and bytes == '48 89 E5' and addr == '00401000')
+local e2, o2, b2, a2 = SplitDisassembledString('00401003 - C3 - ret')
+assert(e2 == '' and o2 == 'ret' and b2 == 'C3' and a2 == '00401003')
+assert(not pcall(splitDisassembledString, 123))
+"#,
+    )
+    .run_lua(None)
+    .unwrap();
+
+    let img = MemoryImage::parse(
+        br#"{
+            "pointer_size": 8,
+            "modules": [{"name": "demo.exe", "base": "1000", "size": "1000"}],
+            "segments": [{
+                "address": "1000",
+                "bytes": "48 89 E5 E8 10 00 00 00 C3",
+                "protection": "X"
+            }]
+        }"#,
+    )
+    .unwrap();
+    table(
+        r#"
+assert(getInstructionSize(0x1000) == 3)
+assert(GetInstructionSize('"demo.exe"+3') == 5)
+assert(getInstructionSize(0x1008) == 1)
+
+local line0 = disassemble(0x1000)
+local e0, o0, b0, a0 = splitDisassembledString(line0)
+assert(e0 == '' and o0 == 'mov rbp,rsp' and b0 == '48 89 E5' and a0 == '00001000')
+
+local line1 = Disassemble('"demo.exe"+3')
+local e1, o1, b1, a1 = splitDisassembledString(line1)
+assert(e1 == 'demo.exe+18', 'extra=' .. tostring(e1))
+assert(b1 == 'E8 10 00 00 00', 'bytes=' .. tostring(b1))
+assert(a1 == '00001003', 'addr=' .. tostring(a1))
+assert(o1:sub(1, 4) == 'call', 'opcode=' .. tostring(o1))
+
+local line2 = disassemble(0x1008)
+local e2, o2, b2, a2 = splitDisassembledString(line2)
+assert(e2 == '' and o2 == 'ret' and b2 == 'C3' and a2 == '00001008')
+
+assert(not pcall(disassemble, 0x9999))
+assert(not pcall(getInstructionSize, 0x9999))
+"#,
+    )
+    .run_lua_with_image(None, Some(&img))
+    .unwrap();
+}
+
+#[test]
+fn split_disassembly_uses_memory_and_rejects_bad_instruction_sizes() {
+    let img = MemoryImage::parse(
+        br#"{"pointer_size":8, "segments":[
+        {"address":"1000","bytes":"8B 05 FA 0F 00 00 06 90 E8 01"},
+        {"address":"2000","bytes":"2A 00 00 00 00 00 00 00"},
+        {"address":"2010","bytes":"41 42 43 44 00 00 00 00"},
+        {"address":"2020","bytes":"41 00 42 00 43 00 44 00 00 00"},
+        {"address":"2030","bytes":"00 00 80 3F 00 00 00 00"},
+        {"address":"2040","bytes":"FF 25 02 00 00 00 00 00 2A 00 00 00 00 00 00 00"}
+    ]}"#,
+    )
+    .unwrap();
+    table(
+        r#"
+local ex, op, bytes, addr = splitDisassembledString('00abc123 - 90 - nop : test')
+assert(addr == '00ABC123' and ex == 'test')
+local extra = splitDisassembledString(disassemble(0x1000))
+assert(extra == '[0000002A]', extra)
+assert(not pcall(disassemble, 0x1006))
+assert(not pcall(getInstructionSize, 0x1006))
+assert(getInstructionSize(0x1007) == 1)
+assert(not pcall(getInstructionSize, 0x1008))
+local function preview(bytes)
+  return (splitDisassembledString('00001000 - ' .. bytes .. ' - mov eax,[rip]'))
+end
+assert(preview('8B 05 0A 10 00 00') == '["ABCD"]')
+assert(preview('8B 05 1A 10 00 00') == '[""ABCD""]')
+assert(preview('8B 05 2A 10 00 00') == '[(float)1.0000]')
+assert(preview('0F B6 05 F9 0F 00 00') == '[2A]')
+assert(preview('0F B7 05 F9 0F 00 00') == '[002A]')
+assert(preview('8B 00') == '')
+assert(preview('GG 90') == '')
+registerSymbol('Answer', 42)
+assert(preview('8B 05 FA 0F 00 00') == '[Answer]')
+assert(splitDisassembledString('00001000 - E8 3B 10 00 00 - call 2040') == '[->Answer]')
+"#,
+    )
+    .run_lua_with_image(None, Some(&img))
+    .unwrap();
+}

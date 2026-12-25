@@ -161,10 +161,7 @@ fn check(path: &std::path::Path, counts: &mut Counts) -> Result<usize> {
         "Editor undo changed the original"
     );
     let address = Address::parse("1234", Kind::Utf16, 6)?;
-    table.append(vec![Record {
-        description: "Test <record>".into(),
-        address,
-    }])?;
+    table.append(vec![Record::direct("Test <record>".into(), address)])?;
     let reopened = Table::parse(table.to_xml()?)?;
     ensure!(reopened.entries.len() == original_count + 1);
     ensure!(reopened.entries[original_count].direct_address() == Some(address));

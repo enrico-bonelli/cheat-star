@@ -2,7 +2,9 @@ mod controls;
 #[cfg(test)]
 mod flow;
 mod keyboard;
+mod pointers;
 mod range;
+mod visible;
 use super::{ACCENT, AMBER, INK, MUTED, watch};
 use crate::desktop::i18n::tr;
 use anyhow::{Context, Result};
@@ -176,9 +178,11 @@ impl Preset {
 pub(super) struct Scanner {
     pub hidden: bool,
     pub viewer: crate::desktop::memory::Viewer,
+    pub(super) visible: visible::VisibleValues,
     picker_open: bool,
     focus_process: bool,
     range: Option<range::RangeSearch>,
+    pointers: pointers::PointerScanner,
     last_check: Option<Instant>,
     checking: super::sampling::Pending<()>,
     estimating: super::sampling::Pending<u64>,
@@ -203,7 +207,7 @@ pub(super) struct Scanner {
     results: Option<ResultSet>,
     history: VecDeque<ResultSet>,
     error: Option<String>,
-    copied: Option<u64>,
+    copied: Option<usize>,
 }
 
 impl Drop for Scanner {
@@ -265,6 +269,7 @@ impl Scanner {
 
     fn select(&mut self, process: Option<Process>) {
         self.range = None;
+        self.pointers.cancel_worker();
         self.last_check = None;
         self.checking.invalidate();
         self.estimating.invalidate();
@@ -272,6 +277,7 @@ impl Scanner {
         self.switching = None;
         self.session = None;
         self.viewer = Default::default();
+        self.visible.invalidate();
         self.results = None;
         self.history.clear();
         self.unknown = false;
@@ -433,6 +439,17 @@ impl Scanner {
         Ok(())
     }
 
+    pub(super) fn change_access(&mut self, ctx: &egui::Context, mode: AccessMode) {
+        if self.busy() {
+            return;
+        }
+        if let Some(session) = &self.session {
+            self.switching = Some((session.process().clone(), mode));
+            self.attaching.invalidate();
+            self.poll_attach(ctx);
+        }
+    }
+
     fn poll_attach(&mut self, ctx: &egui::Context) {
         let Some((process, mode)) = self.switching.clone() else {
             return;
@@ -455,6 +472,8 @@ impl Scanner {
                     self.checking.invalidate();
                     self.last_check = None;
                     self.session = Some(Arc::new(reattached));
+                    self.viewer.access_changed();
+                    self.visible.invalidate();
                     self.error = None;
                 }
             }
@@ -463,6 +482,7 @@ impl Scanner {
     }
 
     pub fn poll(&mut self, ui: &Ui) {
+        self.pointers.poll();
         self.poll_attach(ui.ctx());
         if self.job.is_none()
             && self.switching.is_none()
@@ -528,6 +548,28 @@ impl Scanner {
         }
     }
 
+    fn focused_hit(&self) -> Option<usize> {
+        let hits = self.results.as_ref()?.snapshot.hits();
+        match self.selection.rows.len() {
+            1 => self.selection.rows.first().copied(),
+            0 if hits.len() == 1 => Some(0),
+            0 => self.copied,
+            _ => None,
+        }
+        .filter(|&i| i < hits.len())
+    }
+
+    pub(super) fn browse_result(&mut self) {
+        if let Some(i) = self.focused_hit()
+            && let Some(set) = &self.results
+        {
+            self.viewer
+                .browse(set.snapshot.hits()[i].address, set.snapshot.kind());
+        } else {
+            self.viewer.open();
+        }
+    }
+
     fn process_picker(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.strong(tr("Process"));
@@ -537,7 +579,7 @@ impl Scanner {
                 .map(|g| format!("{} · {}", g.name, g.pid))
                 .unwrap_or_else(|| tr("Select a game").into());
             let mut selected = None;
-            let spare = if self.selected.is_some() { 192. } else { 0. };
+            let spare = if self.selected.is_some() { 209. } else { 0. };
             let width = (ui.available_width() - spare).clamp(110., 330.);
             ui.add_enabled_ui(self.job.is_none(), |ui| {
                 if std::mem::take(&mut self.focus_process) {
@@ -638,7 +680,7 @@ impl Scanner {
                         .on_hover_text(tr("Open memory viewer · Ctrl+M"))
                         .clicked()
                 {
-                    self.viewer.open();
+                    self.browse_result();
                 }
                 if ui
                     .add_enabled(self.job.is_none(), Button::new(tr("Disconnect")))
@@ -672,7 +714,7 @@ impl Scanner {
                     }
                     self.history_menu(ui);
                 });
-                if let Some(session) = self.session.as_ref().cloned() {
+                if self.session.is_some() {
                     ui.horizontal_wrapped(|ui| {
                         let switching = self.switching.is_some();
                         let label = if switching {
@@ -697,9 +739,7 @@ impl Scanner {
                             } else {
                                 AccessMode::ReadWrite
                             };
-                            self.switching = Some((session.process().clone(), next_mode));
-                            self.attaching.invalidate();
-                            self.poll_attach(ui.ctx());
+                            self.change_access(ui.ctx(), next_mode);
                         }
                         if switching {
                             ui.spinner();
@@ -707,13 +747,22 @@ impl Scanner {
                     });
                 }
                 self.controls(ui);
-                if ui
-                    .add_enabled(!self.busy(), Button::new(tr("Range scan")))
-                    .on_hover_text("AOB · UTF · Float · Bits · Ctrl+R")
-                    .clicked()
-                {
-                    self.range = Some(Default::default());
-                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!self.busy(), Button::new(tr("Range scan")))
+                        .on_hover_text("AOB · UTF · Float · Bits · Ctrl+R")
+                        .clicked()
+                    {
+                        self.range = Some(Default::default());
+                    }
+                    if self.session.is_some()
+                        && ui
+                            .add_enabled(!self.busy(), Button::new(tr("Pointer scan")))
+                            .clicked()
+                    {
+                        self.pointers.open();
+                    }
+                });
                 if let Some(err) = &self.error {
                     ui.colored_label(Color32::LIGHT_RED, err);
                 }
@@ -766,6 +815,7 @@ impl Scanner {
             .as_ref()
             .filter(|_| matches!(set.snapshot.kind(), Kind::I32 | Kind::U32))
             .filter(|process| live.connected(process));
+        let focused = self.focused_hit();
         let record_for = |i: usize| {
             let name = profile
                 .and_then(|_| live.label(hits[i].address))
@@ -774,7 +824,7 @@ impl Scanner {
             set.snapshot.record(i, name)
         };
         ui.horizontal_wrapped(|ui| {
-            ui.strong(count);
+            ui.strong(RichText::new(count).color(ACCENT));
             if ui
                 .add_enabled(
                     self.job.is_none() && hits.len() == total && total <= watch::LIMIT,
@@ -789,26 +839,54 @@ impl Scanner {
                     ..Default::default()
                 };
             }
-            let title = localized_format!(
-                "Add selected ({})",
-                "Aggiungi selezione ({})",
-                self.selection.rows.len()
-            );
-            if ui
-                .add_enabled(
-                    !self.selection.rows.is_empty() && self.job.is_none(),
-                    Button::new(title),
+            let selected = self.selection.rows.len();
+            let title = if selected == 0 {
+                tr("Add result").to_owned()
+            } else {
+                localized_format!(
+                    "Add selected ({selected})",
+                    "Aggiungi selezione ({selected})"
                 )
+            };
+            let ready = (selected > 0 || focused.is_some()) && self.job.is_none();
+            let mut add = Button::new(title);
+            if ready {
+                add = add.fill(Color32::from_rgb(28, 85, 81));
+            }
+            if ui
+                .add_enabled(ready, add)
+                .on_disabled_hover_text(tr("Select an address or check rows to add them."))
                 .clicked()
             {
-                let rows = self
-                    .selection
-                    .rows
-                    .iter()
-                    .copied()
-                    .filter_map(record_for)
-                    .collect();
-                self.transfer = Some(Transfer::Batch(rows));
+                if selected == 0
+                    && let Some(i) = focused
+                {
+                    self.transfer = record_for(i).map(|r| Transfer::Single(i, r));
+                } else {
+                    let rows = self
+                        .selection
+                        .rows
+                        .iter()
+                        .copied()
+                        .filter_map(record_for)
+                        .collect();
+                    self.transfer = Some(Transfer::Batch(rows));
+                }
+            }
+            if let Some(i) = focused {
+                let at = hits[i].address;
+                // The compact layout already has the process bar's Memory shortcut.
+                if ui.available_width() > 137. + if selected != 0 { 70. } else { 0. }
+                    && ui.button(tr("Memory browser")).clicked()
+                {
+                    self.viewer.browse(at, set.snapshot.kind());
+                }
+                if self.session.as_ref().is_some_and(|s| s.is_writable())
+                    && ui.available_width() > 126. + if selected != 0 { 70. } else { 0. }
+                    && ui.button(tr("Change value")).clicked()
+                {
+                    self.viewer.edit(at, set.snapshot.kind());
+                }
             }
             if !self.selection.rows.is_empty() && ui.button(tr("Clear")).clicked() {
                 self.selection = Selection::default();
@@ -820,23 +898,36 @@ impl Scanner {
                 tr("Select up to 256 results at a time."),
             );
         }
-        let columns = if profile.is_some() { 4 } else { 3 };
+        let previous = set.previous_count.is_some() && ui.available_width() > 560.;
+        let columns = 3 + usize::from(profile.is_some()) + usize::from(previous);
         ui.horizontal(|ui| {
             ui.add_space(28.);
             ui.columns(columns, |cols| {
-                for (col, label) in cols.iter_mut().zip([
-                    tr("Address"),
-                    tr("Previous"),
-                    tr("At scan"),
-                    tr("Resource"),
-                ]) {
-                    col.colored_label(MUTED, RichText::new(label).size(12.));
+                let labels = [
+                    Some("Address"),
+                    Some("Current"),
+                    Some("At scan"),
+                    previous.then_some("Previous"),
+                    profile.map(|_| "Resource"),
+                ];
+                for (col, label) in cols.iter_mut().zip(labels.into_iter().flatten()) {
+                    col.add_sized(
+                        [col.available_width(), 18.],
+                        egui::Label::new(
+                            RichText::new(tr(label))
+                                .size(12.)
+                                .color(if label == "Current" { ACCENT } else { MUTED }),
+                        )
+                        .halign(egui::Align::Center)
+                        .truncate(),
+                    );
                 }
             });
         });
         ScrollArea::vertical()
             .id_salt("scan-hits")
             .show_rows(ui, 28., hits.len(), |ui, range| {
+                self.visible.sample(ui.ctx(),self.session.as_ref(),&set.snapshot,range.clone());
                 for index in range {
                     let hit = &hits[index];
                     ui.push_id(index, |ui| {
@@ -858,7 +949,7 @@ impl Scanner {
                                     .add_sized(
                                         vec2(cols[0].available_width(), 28.),
                                         Button::selectable(
-                                            self.copied == Some(hit.address),
+                                            self.copied == Some(index),
                                             RichText::new(&addr).monospace(),
                                         )
                                         .truncate(),
@@ -870,23 +961,44 @@ impl Scanner {
                                         self.viewer.browse(hit.address, set.snapshot.kind());
                                         ui.close();
                                     }
+                                    if self.session.as_ref().is_some_and(|s|s.is_writable()) && ui.button(tr("Change value")).clicked() {
+                                        self.viewer.edit(hit.address,set.snapshot.kind());
+                                        ui.close();
+                                    }
+                                    if ui.add_enabled(self.job.is_none(),Button::new(tr("Add to table"))).clicked() {
+                                        self.transfer = record_for(index).map(|r| Transfer::Single(index,r));
+                                        ui.close();
+                                    }
+                                    if ui.button(tr("Find pointers to address")).clicked() {
+                                        self.pointers.open_for(hit.address, set.snapshot.kind());
+                                        ui.close();
+                                    }
                                 });
                                 if response.clicked() {
                                     if response.double_clicked() && self.job.is_none() {
                                         self.transfer = record_for(index).map(|r| Transfer::Single(index, r));
                                     } else {
                                         cols[0].ctx().copy_text(addr);
-                                        self.copied = Some(hit.address);
+                                        self.copied = Some(index);
                                     }
                                 }
                                 let (before, now) = set.snapshot.display(index);
-                                for (col, text) in cols[1..3].iter_mut().zip([before, now]) {
+                                let current = self.visible.value(index);
+                                let editable = self.session.as_ref().is_some_and(|s|s.is_writable());
+                                if visible::button(&mut cols[1], current, &now, editable).clicked() {
+                                    if editable {
+                                        self.viewer.edit(hit.address, set.snapshot.kind());
+                                    } else {
+                                        self.viewer.browse(hit.address, set.snapshot.kind());
+                                    }
+                                }
+                                for (col, text) in cols[2..3+usize::from(previous)].iter_mut().zip([now, before]) {
                                     let shown = text.replace(['\r', '\n'], " ");
                                     if col
                                         .add_sized(
                                             vec2(col.available_width(), 28.),
                                             egui::Label::new(RichText::new(shown).monospace())
-                                                .halign(egui::Align::Min)
+                                                .halign(egui::Align::Center)
                                                 .truncate()
                                                 .sense(egui::Sense::click()),
                                         )
@@ -899,7 +1011,7 @@ impl Scanner {
                                 }
                                 if let Some(resource)=profile.and_then(|_|live.label(hit.address))
                                 {
-                                    cols[3].colored_label(ACCENT, resource);
+                                    cols[columns-1].colored_label(ACCENT, resource);
                                 }
                             });
                         })

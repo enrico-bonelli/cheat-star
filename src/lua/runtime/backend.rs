@@ -616,6 +616,49 @@ impl<'a> Backend<'a> {
         }
     }
 
+    pub(super) fn instruction_size(&self, at: u64) -> Result<usize> {
+        match self {
+            Self::Image {
+                image, progress, ..
+            } => {
+                progress.check()?;
+                image.borrow().instruction_size(at)
+            }
+            Self::Live {
+                session, progress, ..
+            } => {
+                progress.check()?;
+                let size = session.instruction_size(at)?;
+                progress.check()?;
+                Ok(size)
+            }
+        }
+    }
+
+    pub(super) fn disassemble_one(&self, at: u64) -> Result<String> {
+        let insns = match self {
+            Self::Image {
+                image, progress, ..
+            } => {
+                progress.check()?;
+                image.borrow().disassemble(at, 1)?
+            }
+            Self::Live {
+                session, progress, ..
+            } => {
+                progress.check()?;
+                let rows = session.disassemble(at, 1)?;
+                progress.check()?;
+                rows
+            }
+        };
+        let insn = insns
+            .first()
+            .with_context(|| format!("Truncated instruction at {at:X}"))?;
+        ensure!(insn.valid, "Invalid instruction at {at:X}");
+        Ok(crate::scan::format_ce_disassembly(insn))
+    }
+
     pub(super) fn into_image(self) -> Option<MemoryImage> {
         match self {
             Self::Image { image, .. } => Some(image.into_inner().into_owned()),

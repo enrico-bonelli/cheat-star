@@ -15,6 +15,19 @@ use std::{
 
 static SCORE: AtomicI32 = AtomicI32::new(713_942_875);
 static RESERVE: AtomicI32 = AtomicI32::new(612_345_678);
+static STATIC_CHAIN_ROOT: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C)]
+struct ChainInner {
+    pad: [u64; 3],
+    value: AtomicI32,
+}
+
+#[repr(C)]
+struct ChainOuter {
+    pad: [u64; 4],
+    mid: *mut ChainInner,
+}
 #[repr(align(4096))]
 struct Page([u8; 4096]);
 static READ_ONLY: Page = Page([0x56; 4096]);
@@ -37,6 +50,16 @@ fn touch() -> Option<()> {
     Some(())
 }
 
+#[inline(never)]
+fn target_code_helper(value: i32) -> i32 {
+    black_box(value.wrapping_mul(3).wrapping_add(7))
+}
+
+#[inline(never)]
+fn target_code(value: i32) -> i32 {
+    black_box(target_code_helper(black_box(value)).wrapping_add(1))
+}
+
 // A single allocation keeps the samples stable even in optimized builds.
 struct Samples {
     i8: i8,
@@ -56,6 +79,8 @@ struct Samples {
     odd: Odd,
     middle: AtomicUsize,
     root: usize,
+    chain_inner: Box<ChainInner>,
+    chain_outer: Box<ChainOuter>,
     bigbuf: Option<Vec<u8>>,
     decay: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
 }
@@ -104,6 +129,23 @@ impl Samples {
                 };
                 self.middle.store(next, SeqCst);
                 return Some("OK".into());
+            }
+            ["REBUILD_CHAIN"] => {
+                let current = self.chain_inner.value.load(SeqCst);
+                let new_inner = Box::new(ChainInner {
+                    pad: [0xA1A2_A3A4_A5A6_A7A8; 3],
+                    value: AtomicI32::new(current),
+                });
+                let new_outer = Box::new(ChainOuter {
+                    pad: [0xB1B2_B3B4_B5B6_B7B8; 4],
+                    mid: std::ptr::from_ref(&*new_inner).cast_mut(),
+                });
+                STATIC_CHAIN_ROOT.store(addr(&*new_outer), SeqCst);
+                let target = addr(&new_inner.value);
+                self.chain_outer = new_outer;
+                self.chain_inner = new_inner;
+                black_box(&STATIC_CHAIN_ROOT);
+                return Some(format!("chain_target {target:#x}"));
             }
             ["TOUCH"] => {
                 touch()?;
@@ -204,6 +246,9 @@ impl Samples {
         match field {
             "score" | "i32" => SCORE.store(integer!(SCORE.load(SeqCst)), SeqCst),
             "reserve" => RESERVE.store(integer!(RESERVE.load(SeqCst)), SeqCst),
+            "chain" if op == "READ" => {
+                return Some(self.chain_inner.value.load(SeqCst).to_string());
+            }
             "i8" => self.i8 = integer!(self.i8),
             "u8" => self.u8 = integer!(self.u8),
             "i16" => self.i16 = integer!(self.i16),
@@ -242,6 +287,17 @@ impl Samples {
 }
 
 fn main() -> io::Result<()> {
+    // Spawn a grandchild instance of this fixture that inherits our pipes and
+    // exit immediately, exercising Linux PR_SET_CHILD_SUBREAPER adoption.
+    if std::env::args().nth(1).as_deref() == Some("--spawn-grandchild") {
+        let exe = std::env::current_exe()?;
+        let _grandchild = std::process::Command::new(exe)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()?;
+        return Ok(());
+    }
     // Opt-in oversized sparse mapping. Touch a single byte, leaving the
     // remaining anonymous pages uncommitted for the pagemap integration test.
     let mut sparse = Vec::<u8>::new();
@@ -256,6 +312,15 @@ fn main() -> io::Result<()> {
             .map_err(io::Error::other)?;
         sparse.push(7);
     }
+    let chain_inner = Box::new(ChainInner {
+        pad: [0x1122_3344_5566_7788; 3],
+        value: AtomicI32::new(555),
+    });
+    let chain_outer = Box::new(ChainOuter {
+        pad: [0x8877_6655_4433_2211; 4],
+        mid: std::ptr::from_ref(&*chain_inner).cast_mut(),
+    });
+    STATIC_CHAIN_ROOT.store(addr(&*chain_outer), SeqCst);
     let mut s = Box::new(Samples {
         i8: -101,
         u8: 229,
@@ -274,15 +339,22 @@ fn main() -> io::Result<()> {
         odd: Odd([0xAC, 0x78, 0x56, 0x34, 0x12]),
         middle: AtomicUsize::new(addr(&SCORE)),
         root: 0,
+        chain_inner,
+        chain_outer,
         bigbuf: None,
         decay: None,
     });
     s.root = addr(&s.middle);
     black_box(&MODULE_MARKER);
+    black_box(&STATIC_CHAIN_ROOT);
+    black_box(target_code(black_box(21)));
     let fields: std::collections::BTreeMap<_, _> = [
         ("score", addr(&SCORE)),
         ("i32", addr(&SCORE)),
         ("reserve", addr(&RESERVE)),
+        ("chain_target", addr(&s.chain_inner.value)),
+        ("chain_root", addr(&STATIC_CHAIN_ROOT)),
+        ("code", target_code as fn(i32) -> i32 as usize),
         ("i8", addr(&s.i8)),
         ("u8", addr(&s.u8)),
         ("i16", addr(&s.i16)),

@@ -2,7 +2,9 @@
 #![cfg(target_os = "linux")]
 use cheat_star::{
     Table,
-    scan::{AccessError, AccessMode, Kind, ModuleFormat, Process, Progress, Request},
+    scan::{
+        AccessError, AccessMode, Kind, ModuleFormat, PointerScanOptions, Process, Progress, Request,
+    },
 };
 use std::{
     fs,
@@ -12,6 +14,7 @@ use std::{
 };
 
 fn replay(mut cmd: Command) {
+    cheat_star::scan::enable_subreaper().unwrap();
     let exe = std::env::var("SCORE_EXE").unwrap();
     let path = format!("Z:{}", exe.replace('/', "\\"));
     let mut child = cmd
@@ -59,8 +62,22 @@ fn replay(mut cmd: Command) {
     let bytes = fs::read(&exe).unwrap();
     let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
     let pe = word(0x3c) as usize;
+    let entry_rva = u64::from(word(pe + 24 + 16));
     let size_of_image = word(pe + 24 + 56);
     assert_eq!(module.size, u64::from(size_of_image));
+    let pe_code = module.base + entry_rva;
+    let pe_insns = session.disassemble(pe_code, 8).unwrap();
+    assert!(!pe_insns.is_empty());
+    assert_eq!(pe_insns[0].address, pe_code);
+    assert!(!pe_insns[0].text.is_empty());
+    assert_eq!(
+        session.instruction_size(pe_code).unwrap(),
+        pe_insns[0].bytes.len()
+    );
+    eprintln!(
+        "Verified live PE disassembly at {pe_code:#x}: {}",
+        pe_insns[0].text
+    );
     assert!(
         score >= module.base && score < module.base + module.size,
         "score {score:#x} outside PE module {}..{}",
@@ -97,6 +114,45 @@ fn replay(mut cmd: Command) {
     eprintln!(
         "Verified PE module {} ({:#x}, size {:#x}) and module AOB scan",
         module.name, module.base, module.size
+    );
+
+    // Verify live pointer scan + rescan on Windows PE image under Wine/Proton.
+    let ptr_opts = PointerScanOptions {
+        max_depth: 2,
+        max_offset: 0x100,
+        static_only: true,
+        ..Default::default()
+    };
+    let ptr_res = session.scan_pointers(score, &ptr_opts, &progress).unwrap();
+    assert_eq!(ptr_res.width, width);
+    let expected_root_rva = root - module.base;
+    let pe_path = ptr_res
+        .paths
+        .iter()
+        .find(|p| {
+            p.module
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(exe_basename))
+                && p.base_offset == expected_root_rva
+                && p.offsets == [0]
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "missing static PE pointer root rva={expected_root_rva:#x} in {:?}",
+                ptr_res.paths
+            )
+        })
+        .clone();
+    let rescanned = session
+        .rescan_pointers(&ptr_res.paths, score, &progress)
+        .unwrap();
+    assert!(
+        rescanned.iter().any(|p| p == &pe_path),
+        "static PE pointer path failed rescan: {rescanned:?}"
+    );
+    eprintln!(
+        "Verified PE pointer scan & rescan: {}",
+        pe_path.expression()
     );
 
     let table=Table::parse(format!("<CheatTable><CheatEntries><CheatEntry><ID>41</ID><VariableType>4 Bytes</VariableType><Address>[{root:X}]</Address></CheatEntry></CheatEntries></CheatTable>")).unwrap();
@@ -178,6 +234,11 @@ for _, m in ipairs(enumModules()) do
 end
 assert(found, 'PE module missing in enumModules()')
 assert(readInteger(0x{score:X}) == 1236)
+local dline = disassemble(0x{pe_code:X})
+local dsz = getInstructionSize(0x{pe_code:X})
+assert(dsz >= 1 and dsz <= 15)
+local dextra, dopcode, dbytes, daddr = splitDisassembledString(dline)
+assert(type(dextra) == 'string' and #dopcode > 0 and #dbytes > 0 and #daddr > 0)
 assert(writeInteger == nil)
 print('wine-ro-ok')
 ]]></LuaScript></CheatTable>"#,
@@ -216,6 +277,7 @@ print('wine-rw-ok')
 
     child.stdin.take().unwrap().write_all(b"q").unwrap();
     assert!(child.wait().unwrap().success());
+    cheat_star::scan::reap_adopted(&[]);
     assert!(session.observe(&[&watch], &Default::default()).is_err());
     assert_eq!(
         writable

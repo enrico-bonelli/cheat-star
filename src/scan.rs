@@ -139,14 +139,21 @@ impl Process {
 
 mod access;
 mod chains;
+pub mod disasm;
 mod freeze;
 mod launch;
 mod modules;
+mod pointers;
 pub use access::AccessError;
 pub use chains::Chain;
+pub use disasm::{
+    Instruction, disassemble_bytes, format_ce_disassembly, instruction_size_bytes, nop_bytes,
+    split_disassembled,
+};
 pub use freeze::{FreezeStatus, Freezer};
-pub use launch::Launched;
+pub use launch::{Launched, enable_subreaper, is_subreaper, reap_adopted};
 pub use modules::{Module, ModuleFormat};
+pub use pointers::{PointerPath, PointerScanOptions, PointerScanResult};
 mod pagemap;
 mod query;
 pub use offline::Request;
@@ -221,14 +228,14 @@ impl Snapshot {
     }
     pub fn record(&self, index: usize, description: String) -> Option<crate::Record> {
         let hit = self.hits.get(index)?;
-        Some(crate::Record {
+        Some(crate::Record::direct(
             description,
-            address: crate::Address {
+            crate::Address {
                 location: hit.address,
                 kind: self.kind,
                 bytes: self.width,
             },
-        })
+        ))
     }
 
     pub fn hits(&self) -> &[Hit] {

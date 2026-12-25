@@ -1,0 +1,328 @@
+//! Asynchronous x86/x86-64 disassembly view inside the memory browser.
+use super::*;
+use cheat_star::scan::{Instruction, format_ce_disassembly};
+
+pub(super) const COUNT: usize = 24;
+const MAX_HISTORY: usize = 64;
+const H: f32 = 20.;
+const ADDR_W: f32 = 132.;
+const BYTES_W: f32 = 176.;
+const TEXT_W: f32 = 220.;
+
+pub(super) enum Event {
+    Select(u64),
+    Follow(u64),
+    Back,
+    Nop { address: u64, expected: Vec<u8> },
+}
+
+#[derive(Default)]
+pub(super) struct View {
+    pending: super::super::sampling::Pending<Vec<Instruction>>,
+    start: u64,
+    pub(super) instructions: Option<Vec<Instruction>>,
+    pub(super) history: Vec<(u64, Vec<u64>)>,
+    pub(super) pages: Vec<u64>,
+    pub(super) reselect: bool,
+    pub(super) last: Option<Instant>,
+}
+
+impl View {
+    pub(super) fn invalidate(&mut self) {
+        self.pending.invalidate();
+        self.last = None;
+    }
+
+    pub(super) fn clear_sample(&mut self) {
+        self.invalidate();
+        self.instructions = None;
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.clear_sample();
+        self.history.clear();
+        self.pages.clear();
+        self.reselect = false;
+    }
+
+    pub(super) fn remember<T: PartialEq>(stack: &mut Vec<T>, entry: T) {
+        if stack.last() != Some(&entry) {
+            if stack.len() >= MAX_HISTORY {
+                stack.remove(0);
+            }
+            stack.push(entry);
+        }
+    }
+
+    pub(super) fn next_page_start(&self, current_start: u64) -> Option<u64> {
+        if self.start != current_start || self.last.is_none() {
+            return None;
+        }
+        let last = self.instructions.as_ref()?.last()?;
+        last.address
+            .checked_add(last.bytes.len() as u64)
+            .filter(|at| *at < MAX_END)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_loaded_for(&self, start: u64) -> bool {
+        self.start == start && self.last.is_some() && self.instructions.is_some()
+    }
+
+    pub(super) fn refresh(
+        &mut self,
+        ctx: &Context,
+        session: &std::sync::Arc<Session>,
+        start: u64,
+        selected: Option<u64>,
+        paused: bool,
+    ) -> Option<Result<(), String>> {
+        if self.last.is_none_or(|t| !paused && t.elapsed() >= INTERVAL) {
+            let result = self.pending.poll(ctx, || {
+                let session = session.clone();
+                move || session.disassemble(start, COUNT)
+            })?;
+            self.last = Some(Instant::now());
+            if !paused {
+                ctx.request_repaint_after(INTERVAL);
+            }
+            return Some(match result {
+                Ok(instructions) => {
+                    if session.is_writable()
+                        && self.start == start
+                        && let Some(at) = selected
+                        && let Some(old) = self
+                            .instructions
+                            .as_ref()
+                            .and_then(|rows| rows.iter().find(|row| row.address == at))
+                        && !instructions.iter().any(|row| {
+                            row.address == at && row.bytes == old.bytes && row.valid == old.valid
+                        })
+                    {
+                        self.reselect = true;
+                    }
+                    self.start = start;
+                    self.instructions = Some(instructions);
+                    Ok(())
+                }
+                Err(err) => {
+                    self.instructions = None;
+                    let err = crate::desktop::i18n::engine(&err);
+                    Err(localized_format!(
+                        "Read stopped. {err:#}",
+                        "Lettura interrotta. {err:#}"
+                    ))
+                }
+            });
+        }
+        if !paused && let Some(t) = self.last {
+            ctx.request_repaint_after(INTERVAL.saturating_sub(t.elapsed()));
+        }
+        None
+    }
+
+    pub(super) fn draw(
+        &self,
+        ui: &mut Ui,
+        start: u64,
+        selected: Option<u64>,
+        writable: bool,
+        note: Option<&str>,
+        has_error: bool,
+    ) -> Option<Event> {
+        // Keep navigation independent of the last asynchronous read.
+        if !self.history.is_empty() && ui.button(tr("Back")).clicked() {
+            return Some(Event::Back);
+        }
+        let Some(at) = selected else {
+            if !has_error {
+                ui.label(tr(
+                    "Enter a hexadecimal address or right-click a scan result or table row and choose Browse memory.",
+                ));
+            }
+            return None;
+        };
+        let Some(insns) = &self.instructions else {
+            if !has_error {
+                ui.spinner();
+            }
+            return None;
+        };
+        let stale = self.start != start || self.last.is_none();
+        let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), H), Sense::hover());
+        let hp = ui.painter_at(header);
+        let hx = header.left();
+        let hy = header.center().y;
+        draw_cell(&hp, hx + 6., ADDR_W - 8., hy, tr("Address"), MUTED);
+        draw_cell(&hp, hx + ADDR_W + 4., BYTES_W - 8., hy, tr("Bytes"), MUTED);
+        draw_cell(
+            &hp,
+            hx + ADDR_W + BYTES_W + 4.,
+            TEXT_W - 8.,
+            hy,
+            tr("Instruction"),
+            MUTED,
+        );
+        let sym_x = hx + ADDR_W + BYTES_W + TEXT_W + 4.;
+        let sym_w = (header.right() - sym_x - 4.).max(40.);
+        draw_cell(&hp, sym_x, sym_w, hy, tr("Target / Symbol"), MUTED);
+
+        let mut event = None;
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt("memory-disasm")
+            .auto_shrink([false, false])
+            .max_height((ui.ctx().content_rect().height() - 270.).clamp(6. * H, 16. * H));
+        scroll.show(ui, |ui| {
+            if insns.is_empty() {
+                ui.label(tr("No instructions decoded at this address."));
+                return;
+            }
+            for (idx, insn) in insns.iter().enumerate() {
+                let (rect, response) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), H),
+                    if stale {
+                        Sense::hover()
+                    } else {
+                        Sense::click()
+                    },
+                );
+                let painter = ui.painter_at(rect);
+                let is_selected = !stale && insn.address == at;
+                let bg = if is_selected {
+                    Color32::from_rgb(27, 54, 63)
+                } else if response.hovered() && !stale {
+                    Color32::from_rgb(33, 44, 52)
+                } else if idx % 2 == 0 {
+                    SURFACE
+                } else {
+                    INK
+                };
+                painter.rect_filled(rect, 0., bg);
+                let x = rect.left();
+                let y = rect.center().y;
+                draw_cell(
+                    &painter,
+                    x + 6.,
+                    ADDR_W - 8.,
+                    y,
+                    &format!("{:016X}", insn.address),
+                    if is_selected { ACCENT } else { MUTED },
+                );
+                draw_cell(&painter, x + ADDR_W + 4., BYTES_W - 8., y, &insn.hex, TEXT);
+                draw_cell(
+                    &painter,
+                    x + ADDR_W + BYTES_W + 4.,
+                    TEXT_W - 8.,
+                    y,
+                    &insn.text,
+                    if !insn.valid {
+                        Color32::LIGHT_RED
+                    } else if is_selected {
+                        ACCENT
+                    } else {
+                        TEXT
+                    },
+                );
+                let target_text = match (&insn.symbol, insn.branch_target) {
+                    (Some(sym), _) => sym.clone(),
+                    (None, Some(target)) => format!("{target:X}"),
+                    (None, None) => String::new(),
+                };
+                if !target_text.is_empty() {
+                    let sx = x + ADDR_W + BYTES_W + TEXT_W + 4.;
+                    let sw = (rect.right() - sx - 4.).max(40.);
+                    draw_cell(&painter, sx, sw, y, &target_text, CHANGED);
+                }
+                let response = response.on_hover_ui(|ui| {
+                    if !insn.valid {
+                        ui.colored_label(Color32::LIGHT_RED, tr("Invalid instruction"));
+                    }
+                    ui.monospace(format_ce_disassembly(insn));
+                });
+                if !stale {
+                    if response.double_clicked()
+                        && let Some(target) = insn.branch_target
+                    {
+                        event = Some(Event::Follow(target));
+                    } else if response.clicked() {
+                        event = Some(Event::Select(insn.address));
+                    }
+                }
+            }
+        });
+
+        if stale {
+            ui.spinner();
+            return None;
+        }
+
+        let current = insns.iter().find(|i| i.address == at);
+        ui.horizontal_wrapped(|ui| {
+            let target = current.and_then(|i| i.branch_target);
+            if ui
+                .add_enabled(target.is_some(), egui::Button::new(tr("Follow target")))
+                .clicked()
+                && let Some(target) = target
+            {
+                event = Some(Event::Follow(target));
+            }
+            if ui
+                .add_enabled(current.is_some(), egui::Button::new(tr("Copy instruction")))
+                .clicked()
+                && let Some(insn) = current
+            {
+                ui.ctx().copy_text(format_ce_disassembly(insn));
+            }
+            if ui
+                .add_enabled(current.is_some(), egui::Button::new(tr("Copy bytes")))
+                .clicked()
+                && let Some(insn) = current
+            {
+                ui.ctx().copy_text(insn.hex.clone());
+            }
+            if writable {
+                let editable = current
+                    .filter(|i| i.valid && !self.reselect && (1..=15).contains(&i.bytes.len()));
+                if ui
+                    .add_enabled(editable.is_some(), egui::Button::new(tr("NOP instruction")))
+                    .on_hover_text(tr("Replace the selected instruction bytes with 0x90 (NOP)"))
+                    .clicked()
+                    && let Some(insn) = editable
+                {
+                    event = Some(Event::Nop {
+                        address: insn.address,
+                        expected: insn.bytes.clone(),
+                    });
+                }
+            }
+        });
+
+        if self.reselect {
+            ui.colored_label(
+                CHANGED,
+                tr("Instruction changed. Select it again before writing."),
+            );
+        } else if !has_error {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(note) = note {
+                    ui.colored_label(ACCENT, note);
+                }
+                ui.small(tr(
+                    "Click an instruction to select it. Follow jumps or calls with Follow target.",
+                ));
+            });
+        }
+        event
+    }
+}
+
+fn draw_cell(p: &egui::Painter, x: f32, w: f32, y: f32, text: &str, color: Color32) {
+    let clip = egui::Rect::from_min_size(pos2(x, y - H / 2.), vec2(w, H));
+    p.with_clip_rect(clip).text(
+        pos2(x, y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::monospace(12.5),
+        color,
+    );
+}

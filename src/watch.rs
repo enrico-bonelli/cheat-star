@@ -29,6 +29,7 @@ pub struct Watches {
     freezer: Option<Freezer>,
     freeze_error: Option<String>,
     edit_key: Option<usize>,
+    focus_edit: Option<usize>,
     edit_value: String,
     write_error: Option<String>,
     symbols: BTreeMap<String, u64>,
@@ -46,6 +47,7 @@ impl Watches {
             }
             self.freeze_error = None;
             self.write_error = None;
+            self.focus_edit = None;
             let same_process =
                 self.process.is_some() && self.process.as_ref() == session.map(|s| s.process());
             if same_process {
@@ -209,6 +211,11 @@ impl Watches {
         Ok(())
     }
 
+    pub fn refresh(&mut self) {
+        self.pending.invalidate();
+        self.last = None;
+    }
+
     pub fn reading(&self, index: usize) -> Option<&Reading> {
         self.items.get(&index)?.reading.as_ref()?.as_ref().ok()
     }
@@ -369,10 +376,23 @@ impl Watches {
         true
     }
 
+    pub fn request_edit(&mut self, key: usize) -> bool {
+        if self.session.upgrade().is_some_and(|s| s.is_writable()) {
+            self.focus_edit = Some(key);
+            return true;
+        }
+        false
+    }
+
     pub fn menu(&mut self, ui: &mut Ui, index: usize, key: usize, address: Watch) {
         let Some(session) = self.session.upgrade() else {
             return;
         };
+        if session.is_writable() && ui.button(tr("Change value")).clicked() {
+            self.request_edit(key);
+            ui.close();
+            return;
+        }
         if self.toggle_button(ui, index, address.clone()) {
             ui.close();
             return;
@@ -488,7 +508,8 @@ impl Watches {
                     .on_hover_text(value);
                 }
             });
-            if self.edit_key != Some(key) {
+            let focus = self.focus_edit.take() == Some(key) && writable;
+            if focus || self.edit_key != Some(key) {
                 self.edit_key = Some(key);
                 self.edit_value = self
                     .frozen_value(key)
@@ -508,6 +529,10 @@ impl Watches {
                             .hint_text(tr("New value")),
                     )
                     .on_disabled_hover_text(disabled_hint);
+                if focus {
+                    input.scroll_to_me(Some(egui::Align::Center));
+                    crate::desktop::focus_text(&input, &self.edit_value);
+                }
                 let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let can_write = writable && !self.edit_value.is_empty();
                 let write_hint = if !writable {
@@ -647,6 +672,19 @@ pub enum Action {
 }
 
 impl Draft {
+    pub fn from_address(address: Address) -> Self {
+        Self {
+            hex: format!("{:X}", address.location),
+            kind: address.kind,
+            units: if address.kind.text() {
+                address.units()
+            } else {
+                16
+            },
+            ..Default::default()
+        }
+    }
+
     pub fn draw(&mut self, ctx: &egui::Context) -> Option<Action> {
         let mut action = None;
         let modal = egui::Modal::new("manual-address".into()).show(ctx, |ui| {
@@ -690,10 +728,7 @@ impl Draft {
                 if primary(ui, tr("Add to table")).clicked() {
                     match Address::parse(&self.hex, self.kind, self.units) {
                         Ok(address) => {
-                            action = Some(Action::Add(Record {
-                                address,
-                                description: self.name.clone(),
-                            }))
+                            action = Some(Action::Add(Record::direct(self.name.clone(), address)))
                         }
                         Err(err) => self.error = Some(err.to_string()),
                     }

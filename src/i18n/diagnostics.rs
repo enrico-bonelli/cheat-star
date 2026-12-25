@@ -37,6 +37,8 @@ pub fn diagnostic(message: &str) -> String {
             "Definizione mancante o troppo lunga per ",
         ),
         ("Null pointer at ", "Puntatore nullo a "),
+        ("Invalid instruction at ", "Istruzione non valida a "),
+        ("Truncated instruction at ", "Istruzione troncata a "),
         ("Partial write at ", "Scrittura parziale a "),
         (
             "Outside readable game data at ",

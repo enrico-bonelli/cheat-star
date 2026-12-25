@@ -73,6 +73,28 @@ impl Session {
         bytes: &[u8],
         policy: WritePolicy,
     ) -> Result<()> {
+        self.write_checked(address, bytes, policy, None).map(|_| ())
+    }
+
+    /// Reject a stale sample immediately before writing. This checks for
+    /// changes but is not an atomic compare-and-swap against a running process.
+    pub fn write_bytes_if_unchanged(
+        &self,
+        address: u64,
+        expected: &[u8],
+        bytes: &[u8],
+    ) -> Result<bool> {
+        ensure!(expected.len() == bytes.len(), "Mismatched sample length");
+        self.write_checked(address, bytes, self.write_policy, Some(expected))
+    }
+
+    fn write_checked(
+        &self,
+        address: u64,
+        bytes: &[u8],
+        policy: WritePolicy,
+        expected: Option<&[u8]>,
+    ) -> Result<bool> {
         ensure!(self.mode == AccessMode::ReadWrite, AccessError::ReadOnly);
         ensure!(
             !bytes.is_empty() && bytes.len() <= MAX_WRITE,
@@ -91,6 +113,15 @@ impl Session {
                     .is_some_and(|r| r.start <= address && end <= r.end),
             AccessError::Missing(address)
         );
+        if let Some(expected) = expected {
+            let mut current = vec![0; expected.len()];
+            super::Source::fill(&self.memory, &mut current, address)
+                .map_err(|e| super::access::classify_at(e.into(), address))?;
+            if current != expected {
+                self.process.check()?;
+                return Ok(false);
+            }
+        }
         write_loop(address, bytes, |chunk, at| self.memory.write_at(chunk, at))?;
         if let Err(err) = self.process.check() {
             return Err(err.context(AccessError::PartialWrite {
@@ -99,7 +130,7 @@ impl Session {
                 total: bytes.len(),
             }));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Check whether `[address, address + count)` lies inside a single

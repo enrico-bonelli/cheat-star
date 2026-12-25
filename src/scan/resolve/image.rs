@@ -64,7 +64,7 @@ impl ImageModule {
 #[derive(Clone)]
 pub struct MemoryImage {
     pub(crate) width: usize,
-    pub(super) modules: Modules,
+    pub(in crate::scan) modules: Modules,
     pub(crate) module_list: Vec<ImageModule>,
     segments: BTreeMap<u64, Vec<u8>>,
     // Keep source permissions separate so ordinary reads can still cross
@@ -189,6 +189,10 @@ impl MemoryImage {
             regions,
             segments,
         })
+    }
+
+    pub fn pointer_width(&self) -> usize {
+        self.width
     }
 
     /// A sparse image cannot infer a module's size from the segments it stores.
