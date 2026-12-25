@@ -1,61 +1,180 @@
 # Cheat Star
 
-[Guida italiana](GUIDA.md) · [English guide](GUIDE.md) · [Compatibility](COMPATIBILITY.md) · [Roadmap](ROADMAP.md) · [Pianificazione](pianificazione.md) · [Linux releases](RELEASE.md)
+**A native Linux alternative to Cheat Engine and a lossless `.CT` XML table editor, written in Rust.**
 
-Cheat Star is a native Rust editor for Cheat Engine XML tables on Linux. Selecting a process attaches immediately in read-only mode with an always-visible session bar (**Memory browser** with smart default address, **Enable writes**, **Allow scripts**) and 1-click consent dialogs when editing values, freezing addresses, or activating `.CT` scripts (`[ENABLE]`/`[DISABLE]` and group options with rollback); CLI live writes use `--allow-write` (with `--pid` or `--launch`), restricted by default to private non-executable `rw-p` mappings. Opening a table always keeps scripts inactive until explicitly confirmed. The command line can compile Lua 5.3, inspect Auto Assembler declarations, and run trusted Lua scripts offline with synthetic data or live against an authorized process (including Step 9 CE Lua API parity—14/17 corpus tables at 0 unresolved, 50 → 18 unresolved calls—and multi-slot `DR0–DR3` hardware watchpoints).
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Platform: Linux x86_64](https://img.shields.io/badge/Platform-Linux%20x86__64-informational)
+![Rust: Edition 2024](https://img.shields.io/badge/Rust-Edition%202024-orange)
+![Core Safety: forbid(unsafe_code)](https://img.shields.io/badge/Core-forbid(unsafe__code)-brightgreen)
 
-## Try it
+[English Guide](GUIDE.md) · [Guida Italiana](GUIDA.md) · [Compatibility Matrix](COMPATIBILITY.md) · [Linux Releases & AppImage](RELEASE.md) · [Roadmap](ROADMAP.md)
 
-Use the [AppImage instructions](RELEASE.md) or build from source with stable Rust and a C linker. The bundled demo is fictional and requires no game.
+---
+
+Cheat Star lets you inspect, edit, and run Cheat Engine XML tables (`.CT`) natively on Linux—against native Linux processes as well as Windows games running under **Wine** and **Proton**—without giving up safety or file fidelity.
+
+- **Safe by default:** Opening a `.CT` table never runs scripts automatically. Attaching to a process always starts in read-only mode, with explicit 1-click consent before enabling live writes or script execution.
+- **Lossless `.CT` editing:** Preserves original XML formatting, unknown tags, comments, hotkeys, and untouched scripts byte-for-byte on save.
+- **Memory-safe core:** Both the core library (`src/lib.rs`) and the desktop/CLI binary (`src/main.rs`) enforce `#![forbid(unsafe_code)]`. All Linux `ptrace` FFI calls are isolated in a small workspace crate (`crates/cheat-star-ptrace`) with `#![deny(unsafe_op_in_unsafe_fn)]` and `#![deny(clippy::undocumented_unsafe_blocks)]`.
+- **Headless CLI build:** Compiles cleanly without `eframe`, Wayland, or X11 (`cargo build --locked --no-default-features`).
+
+---
+
+## Key Features
+
+### Memory & Pointer Scanning
+- **Streaming multi-region scanner:** Scans across all readable mappings (no 4 MiB chunk cap) with Linux `pagemap` support for >4 GiB virtual address spaces.
+- **Broad type & filter support:** Signed/unsigned integers (`I8`–`I64`, `U8`–`U64`), floats (`F32`/`F64`), fixed-point scales, UTF-8/UTF-16 text, bitfields, wildcard AOB patterns, and module-scoped `aob_scan_module` on **ELF32/64** and **PE32/64** images.
+- **Pointer Scanner:** Live and offline multi-level pointer scans with non-zero offsets, static ELF/PE module roots, cross-restart ASLR rescanning, and direct `.CT` `<Offsets>` export.
+
+### Live Editing, Freezing & Memory Browser
+- **Opt-in live writes & Freezer:** Explicit `ReadWrite` mode with conservative `WritePolicy::PrivateData` (`rw-p`) by default, `WritePolicy::CodePatch` opt-in for executable code, and a concurrent `Freezer` engine with synchronization barriers on both fixed addresses and moving pointer chains.
+- **Resizable Memory Browser (Hex + Disassembly):** Pure-Rust x86/x86-64 disassembly and inline assembly powered by `iced-x86` (`Follow target`, `Back`, `NOP`, inline instruction replacement, `F2` live byte/value editing, remembered data type on right-click `Add address…`).
+- **Hardware Watchpoints (`DR0–DR3` — "Find what writes / accesses"):** Up to 4 simultaneous hardware watchpoints across all threads (`PTRACE_SEIZE` + `PTRACE_O_TRACECLONE` + `PTRACE_O_TRACEEXEC` + `PTRACE_LISTEN`), per-hit `CS` 32/64-bit trap-RIP decoding, register inspector, and 1-click jump to Disassembly.
+
+### Auto Assembler, Code Caves & Persistent Lua 5.3
+- **Multi-pass Auto Assembler engine:** Supports `define`, `aobscan`/`aobscanmodule`, `assert`, `readmem`, `reassemble`, `label`, `registersymbol`/`unregistersymbol`, embedded `{$lua}`→AA splicing, and `alloc`/`globalalloc`/`dealloc` code caves (±2 GiB near-allocation via `MAP_FIXED_NOREPLACE`) with side-effect-free dry runs (`autoAssembleCheck`), RIP-guarded patching, and automatic rollback on failure.
+- **Persistent live Lua 5.3 VM:** Desktop `.CT` script toggles (`[ENABLE]`/`[DISABLE]`, `moActivateChildrenAsWell`, `moDeactivateChildrenAsWell`, `moHideChildren`, `moAlwaysHideChildren` with reverse-order rollback) run on a persistent sandboxed Lua 5.3 VM (`64 MiB` cap, configurable timeout, built-in native API profiler) preserving globals, `<LuaScript>` state, real-time `createTimer` callbacks, interactive `inputQuery`/`messageDialog`/`showSelectionList` modals, and clipboard bridging across toggles.
+- **Broad CE Lua API compatibility:** Includes `*ByteTable*` conversions, global bitwise helpers (`bAnd`–`bNot`), `patchCode`, `compareExchangeInteger`, `fullAccess`, `allocateMemory`/`deAlloc`, `pause`/`unpause`, `getPreviousOpcode`, `registerCustomTypeAutoAssembler` (static `iced-x86` validation + safe emulation without native host code execution), and `debug_setBreakpoint` (`DR0–DR3`).
+
+---
+
+## Platform & Runtime Support
+
+| Target Environment | Scan / Watch / Write / Freeze | ELF/PE Modules & Pointer Scan | Hex / Disasm / `patchCode` | Remote `alloc` / Code Caves (±2 GiB) | HW Watchpoints (`DR0–DR3`) |
+|---|:---:|:---:|:---:|:---:|:---:|
+| **Native Linux x86_64** | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Wine x64** (`wine-11.x`) | ✅ | ✅ | ✅ | ✅ *(1)* | ✅ |
+| **Proton x64** (`Experimental`) | ✅ | ✅ | ✅ | ✅ *(1)* | ✅ |
+| **Wine32 WoW64** (`x86`) | ✅ *(2)* | ✅ *(2)* | ✅ | ⚠️ `Unsupported` *(3)* | ✅ *(4)* |
+| **Proton32 WoW64** (`x86`) | ✅ *(2)* | ✅ *(2)* | ✅ | ⚠️ `Unsupported` *(3)* | ✅ *(4)* |
+
+1. Uses 64-bit thread selection (`CS == 0x33`), Linux 6.4+ Syscall User Dispatch save/restore (`PTRACE_GET_SUD`/`PTRACE_SET_SUD`), and `MAP_FIXED_NOREPLACE` over free `/proc/<pid>/maps` gaps.
+2. Under `kernel.yama.ptrace_scope = 1`, launching via `--launch` enables Linux `PR_SET_CHILD_SUBREAPER` (safe `rustix`, zero `unsafe`) so WoW64 re-parented descendants remain under Cheat Star's process subtree.
+3. Wine32 pre-reserves `< 2 GiB` with `PROT_NONE`, and Proton32 uses the 32-bit `i386-unix` loader (`CS == 0x23`); remote `mmap` cleanly returns `AccessError::Unsupported` without touching Wine reservations, while RIP-guarded `patchCode` / `guarded_code_patch` remains available.
+4. Per-hit `CS` register inspection (`0x23` vs `0x33`) selects 32-bit or 64-bit `iced-x86` decoding automatically.
+
+---
+
+## Quick Start
+
+### Option 1: Portable AppImage (Linux x86_64)
+Download the latest `Cheat_Star-*-x86_64.AppImage` (linked against Debian 12 `GLIBC_2.36` ceiling) and run:
 
 ```sh
-cargo run --locked -- examples/tour.CT
+chmod +x Cheat_Star-0.8.0-x86_64.AppImage
+./Cheat_Star-0.8.0-x86_64.AppImage
 ```
 
-For the CLI alone, omit the graphical dependencies. The command below inspects a table without executing scripts.
+Optional desktop menu integration:
 
 ```sh
-cargo run --locked --no-default-features -- --check-table examples/tour.CT
+./Cheat_Star-0.8.0-x86_64.AppImage --install-desktop
+./Cheat_Star-0.8.0-x86_64.AppImage --uninstall-desktop
 ```
 
-For a keyboard walkthrough and the JSON terminal protocol, see [Keyboard and terminal sessions](GUIDE.md#keyboard-and-terminal-sessions). Try `cargo run --locked -- --capabilities tests/fixtures/bytes.xml` for a per-entry assessment without running the table.
+See [RELEASE.md](RELEASE.md) for checksum verification and clean-room build details.
 
-The default build includes the desktop. Use `cargo build --locked --no-default-features` for the CLI alone. The [0.8.0 checks](RELEASE.md#checking-the-080-changes) cover recovery after process exit, the system file chooser, read-only and live Windows/Wine fixtures, and offline packaging verification.
+### Option 2: Build from Source
+Requires stable Rust (edition 2024) and a C linker:
 
-## Compatibility
+```sh
+# Desktop GUI + CLI (loads the bundled fictional demo table)
+cargo run --release --locked -- examples/tour.CT
 
-The editor keeps the source XML in memory. It escapes changes to field contents and reuses the original XML of each moved entry. Comments and extension nodes between entries keep their positions in the original container. New groups use the Cheat Engine `GroupHeader` format. The result is parsed again before writing. Unknown tags, hotkeys, embedded data and scripts outside the edited fields keep their original bytes. Fields containing nested markup or attributes are read-only.
+# Headless CLI only (no GUI / Wayland / X11 dependencies)
+cargo build --release --locked --no-default-features
+```
 
-Lua and Auto Assembler previews display up to 8 KiB. Opening a table in the desktop app never executes scripts automatically; desktop `.CT` script activation (`[ENABLE]`/`[DISABLE]`, `moActivateChildrenAsWell`/`moDeactivateChildrenAsWell`/`moHideChildren`/`moAlwaysHideChildren` with rollback) requires an attached writable session plus explicit per-session opt-in, and runs Lua/mixed entries on a persistent live Lua 5.3 VM (`PersistentLiveLua`) that preserves globals, `<LuaScript>` state, real-time `createTimer` timers, interactive `inputQuery`/`messageDialog`/`showSelectionList` modals, and clipboard bridging across toggles. An explicit `--run-lua` command or JSONL `run_lua` session request evaluates Lua (with Step 9 CE Lua API parity, `AOBScanUnique`, `AOBScanModuleUnique`, `bit32`, multi-slot `DR0–DR3` hardware watchpoints via `debug_setBreakpoint` / `Session::watch_access_multi`, and live Auto Assembler code caves + `allocateMemory`/`deAlloc` on Linux native, Wine x64, and Proton x64 via `CS == 0x33` + `SudGuard` + `MAP_FIXED_NOREPLACE`, while 32-bit WoW64 `Wine32`/`Proton32` cleanly returns `AccessError::Unsupported` for remote `mmap` and retains `guarded_code_patch`/`patchCode`). Encrypted and binary tables are outside the current scope. Input limits are 64 MiB, one million XML nodes and 128 nested entry levels. DTDs are disabled.
+---
 
-## Development
+## CLI & Automation Examples
+
+Cheat Star includes a full non-interactive CLI and a line-delimited JSON (`--session`) protocol:
+
+```sh
+# Inspect a .CT file without running any script
+cheat-star --check-table examples/tour.CT
+
+# Per-entry compatibility report & Lua API audit (static, never executes scripts)
+cheat-star --capabilities tests/fixtures/bytes.xml
+cheat-star --audit-lua examples/tour.CT
+
+# Run Lua offline against a synthetic memory image
+cheat-star --run-lua examples/tour.CT --memory examples/tour.json
+
+# Launch a target under Cheat Star's subreaper subtree (works under yama.ptrace_scope=1)
+cheat-star --session --launch -- /path/to/game
+
+# Same with explicit live write opt-in
+cheat-star --session --launch --allow-write -- /path/to/game
+```
+
+See [GUIDE.md](GUIDE.md) (or [GUIDA.md](GUIDA.md) in Italian) for the full desktop walkthrough, keyboard shortcuts, and JSONL protocol reference.
+
+---
+
+## Architecture
+
+```text
+cheat-star/
+├── crates/cheat-star-ptrace/   # Isolated Linux x86_64 ptrace crate (all 21 unsafe blocks in sys.rs)
+│   └── src/{sys,remote,debug,lock,error}.rs
+├── src/
+│   ├── lib.rs                  # Lossless .CT XML model (#![forbid(unsafe_code)])
+│   ├── main.rs                 # Entry point (#![forbid(unsafe_code)])
+│   ├── scan/                   # Streaming scanner, ELF/PE modules, pointer scanner,
+│   │                           # iced-x86 disasm/asm, Freezer, remote/watchpoint wrappers
+│   ├── compat/                 # Multi-pass Auto Assembler engine, static analyzers, CT graph
+│   ├── lua/                    # Sandboxed Lua 5.3 VM, CE API parity, persistent live runtime
+│   ├── desktop/                # egui/eframe UI, opt-in script runner, dialogs, profiler
+│   ├── memory/                 # Resizable Hex, Disassembly & Hardware Watchpoint windows
+│   └── terminal.rs             # JSONL interactive session protocol
+├── tests/                      # Linux child fixture, Windows Wine/Proton, Lua/AA/GUI suites
+└── packaging/                  # Offline check.sh, AppImage build.sh, verify.sh, windows-check.sh
+```
+
+---
+
+## Testing & Verification
+
+Run the full offline verification suite (formatting, zero GUI deps in CLI, Clippy `-D warnings` across feature modes, unit/GUI/integration/ptrace tests, and optimized Linux child tests—no external game or display required):
 
 ```sh
 bash packaging/check.sh
+```
+
+Additional targeted checks:
+
+```sh
+# Live Linux scanner, Auto Assembler, code caves, and watchpoints against the private test fixture
+cargo test --locked --no-default-features --test linux_child
+
+# Isolated ptrace crate unit + live multi-thread stress tests
+cargo test --locked -p cheat-star-ptrace --all-targets
+
+# Persistent live Lua VM, real-time timers, and dialog bridge tests
+cargo test --locked --no-default-features --test lua_persistent
+
+# Optional live Wine / Proton x64 & WoW64 verification (requires wine / Proton + clang/lld)
+bash packaging/windows-check.sh all
+
+# Lossless .CT round-trip check on examples/tour.CT (or local tables outside git)
 cargo run --locked --example check -- examples/tour.CT
 ```
 
-To run the [Linux scanner tests](tests/linux_child.rs) without a game or desktop, use `cargo test --locked --no-default-features --test linux_child`. Each live case starts a private [test process](tests/fixtures/scan_target.rs). The host must allow the parent to read its own child's memory. See the [fixture protocol](GUIDE.md#testing-the-scanner-without-a-game).
+---
 
-Pass additional local table paths to `check` to test import, byte-identical unmodified export and a temporary edit on disk, including refusal to overwrite an existing file. It also adds a UTF-16 record in memory, reopens the XML and verifies the existing entries. It verifies the compatibility categories and symbol references, duplicates and reopens every subtree, edits the type and offsets of one eligible record per table, counts parsed address expressions and fixed-point records, checks a grouped export and verifies that undo restores the original bytes. This offline count does not establish that symbols exist in a running game. Only temporary copies are written and removed when the check ends. Keep third-party tables outside source control.
+## Security Model & Current Scope
 
-- `src/scan.rs` and `src/scanner.rs` implement value searches and their GUI.
-- `src/scan/memory.rs` and `src/memory.rs` implement bounded reads and the hex viewer.
-- `src/record.rs` and `src/watch.rs` handle direct addresses, XML additions and watch state.
-- `src/scan/resolve/expression.rs` compiles address expressions and `src/scan/resolve.rs` samples resolved locations.
-- `src/compat/lua.rs` recognizes literal Lua calls. `src/compat/graph.rs` connects these to the CT report, and `src/report/graph.rs` draws the interactive graph.
-- `src/compat/assembler.rs` indexes literal Auto Assembler declarations. `src/compat/assembler/plan.rs` computes static data layouts and diagnostics.
-- `src/compat.rs` builds the compatibility and symbol report displayed by `src/report.rs`.
-- `src/edit.rs` and `src/value_editor.rs` handle duplication, value settings and the pointer editor.
-- `src/tree.rs` and `src/organize.rs` handle hierarchy changes, multi-selection and table undo.
-- `src/lib.rs` contains the XML model, search and file operations.
-- `src/watch.rs` displays table values using session bindings and symbols published by active scripts.
-- `src/compare.rs` matches saved entries and produces the comparison report. `src/settings/library/comparison.rs` displays it in the library.
-- `src/settings.rs` handles local preferences and recent files. `src/settings/projects.rs` stores game projects and manages the project dialog. Its `home.rs` module provides the start screen. `src/settings/library.rs` handles imports and background analysis. `src/i18n.rs` provides Italian and English UI text.
-- `src/main.rs` selects the build mode. `src/cli.rs` dispatches commands in both modes.
-- `src/desktop.rs`, `src/desktop/` (including `src/desktop/scripts.rs` for opt-in `.CT` script execution) and `src/workspace.rs` contain the egui/eframe application, resizable panes and headless GUI tests.
-- `tests/tables.rs` exercises the document model and save behavior.
+- **Explicit opt-in:** Opening a `.CT` file never executes Lua or Auto Assembler. Live sessions default to `ReadOnly`; memory writes default to `WritePolicy::PrivateData` (`rw-p`), and code patching/allocation requires `WritePolicy::CodePatch`.
+- **Sandboxed Lua 5.3:** Arbitrary OS/filesystem/code-execution APIs (`io`, `os.execute`, `loadfile`/`dofile`, `shellExecute`, `getFileList`, `writeRegionToFile`, `executeCodeEx`) are intentionally excluded. `load()` is restricted to text chunks inside the sandboxed `_ENV`, and memory/instruction/wall-clock limits are enforced.
+- **No Yama bypass:** Cheat Star respects Linux `kernel.yama.ptrace_scope` and same-user ownership; `PR_SET_CHILD_SUBREAPER` only keeps descendants spawned via `--launch` within Cheat Star's own process tree.
+- **Out of scope for 0.8.x:** Binary/encrypted `.CETRAINER` tables, speedhack, and Mono/.NET data collectors (`mono_*`).
 
-## Release status
+---
 
-Cheat Star 0.8.0 is a development preview under the [MIT license](LICENSE). See [Linux releases](RELEASE.md) for the AppImage, desktop integration, offline table checks and build instructions. Dependencies, fonts and the AppImage runtime have their own licenses. The source archive includes a fictional demo table and synthetic test data. No permission to redistribute third-party tables is implied.
+## License
+
+Cheat Star is open-source software released under the [MIT License](LICENSE).
+Bundled third-party Rust crates, default fonts, and the AppImage runtime carry their own licenses (documented in `THIRD-PARTY.txt` inside every release AppImage). The repository includes only a fictional demo table (`examples/tour.CT`) and synthetic test fixtures; no third-party game tables are distributed.
