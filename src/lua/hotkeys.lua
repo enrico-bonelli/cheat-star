@@ -184,6 +184,7 @@ local function drain()
   end
 end
 local function emit(code, down)
+  scope.allowMutation()
   scope.check()
   code = vk(code)
   if submitted >= 4096 then error('Lua keyboard event limit exceeded', 2) end

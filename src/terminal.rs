@@ -3,15 +3,17 @@
 use anyhow::{Context, Result, ensure};
 use cheat_star::{
     Table,
+    compat::{check_aa_script_image, check_aa_script_session, run_aa_script_session},
     scan::{
         AccessError, AccessMode, Filter, Freezer, Kind, Launched, Matches, MemoryImage,
         PointerPath, PointerScanOptions, PointerScanResult, Process, Progress, Request, Session,
-        Snapshot,
+        Snapshot, WritePolicy, assemble_line,
     },
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     io::{self, BufRead, Read, Write},
     path::PathBuf,
@@ -114,6 +116,24 @@ enum Command {
         address: u64,
         count: Option<usize>,
     },
+    Assemble {
+        address: u64,
+        instruction: String,
+    },
+    AutoAssembleCheck {
+        script: String,
+        #[serde(default)]
+        enable: Option<bool>,
+        #[serde(default)]
+        allow_code_patch: Option<bool>,
+    },
+    AutoAssemble {
+        script: String,
+        #[serde(default)]
+        enable: Option<bool>,
+        #[serde(default)]
+        allow_code_patch: Option<bool>,
+    },
     AobModule {
         module: String,
         pattern: String,
@@ -184,6 +204,7 @@ struct State {
     snapshot: Option<Snapshot>,
     matches: Option<Matches>,
     pointers: Option<PointerScanResult>,
+    symbols: BTreeMap<String, u64>,
 }
 
 impl Drop for State {
@@ -244,6 +265,7 @@ impl State {
         self.target = target;
         self.snapshot = None;
         self.matches = None;
+        self.symbols.clear();
         if cheat_star::scan::is_subreaper().unwrap_or(false) {
             let exclude: Vec<u32> = match &self.target {
                 Some(Target::Linux {
@@ -421,6 +443,75 @@ impl State {
                     "context": context,
                     "bitness": bitness,
                     "instructions": instructions,
+                }));
+            }
+            Assemble {
+                address,
+                instruction,
+            } => {
+                let bitness = match target()? {
+                    Target::Image(m) => (m.pointer_width() * 8) as u32,
+                    Target::Linux { session, .. } => (session.pointer_width()? * 8) as u32,
+                };
+                let bytes = assemble_line(address, &instruction, bitness, &self.symbols)?;
+                let hex = bytes
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Ok(json!({
+                    "context": context,
+                    "bytes": bytes,
+                    "hex": hex,
+                }));
+            }
+            AutoAssembleCheck {
+                script,
+                enable,
+                allow_code_patch,
+            } => {
+                let enable = enable.unwrap_or(true);
+                let check = match target()? {
+                    Target::Image(m) => check_aa_script_image(m, &script, enable, &self.symbols),
+                    Target::Linux { session, .. } => {
+                        let policy = if allow_code_patch == Some(true) {
+                            WritePolicy::CodePatch
+                        } else {
+                            session.write_policy()
+                        };
+                        check_aa_script_session(session, &script, enable, policy, &self.symbols)
+                    }
+                };
+                return Ok(json!({
+                    "context": context,
+                    "ok": check.ok,
+                    "error": check.error,
+                    "patches": check.patches,
+                }));
+            }
+            AutoAssemble {
+                script,
+                enable,
+                allow_code_patch,
+            } => {
+                let session = match self.target.as_ref().context("Disconnected")? {
+                    Target::Linux { session, .. } => session.clone(),
+                    Target::Image(_) => anyhow::bail!("Offline images are read-only"),
+                };
+                ensure!(session.is_writable(), AccessError::ReadOnly);
+                let enable = enable.unwrap_or(true);
+                let policy = if allow_code_patch == Some(true) {
+                    WritePolicy::CodePatch
+                } else {
+                    session.write_policy()
+                };
+                let result =
+                    run_aa_script_session(&session, &script, enable, policy, &mut self.symbols)?;
+                return Ok(json!({
+                    "context": context,
+                    "patches": result.patches,
+                    "registered": result.registered,
+                    "unregistered": result.unregistered,
                 }));
             }
             AobModule {
@@ -761,6 +852,7 @@ pub fn session(start: Start) -> Result<()> {
         snapshot: None,
         matches: None,
         pointers: None,
+        symbols: BTreeMap::new(),
     };
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
@@ -814,6 +906,7 @@ mod tests {
             snapshot: None,
             matches: None,
             pointers: None,
+            symbols: BTreeMap::new(),
         };
         state
             .run(Command::First {

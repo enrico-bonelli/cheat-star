@@ -37,6 +37,7 @@ local function create(owner, enabled, ...)
     if live[id] then schedule() end
   end
   local function assign(_, key, value)
+    scope.allowMutation()
     check()
     if key == 'Interval' then
       value = interval(value)
@@ -68,6 +69,7 @@ local function create(owner, enabled, ...)
     data['set'..key] = method(timer, function(v) timer[key] = v end)
   end
   data.destroy = function()
+    scope.allowMutation()
     if live[id] then
       clock:schedule(id, nil)
       live[id], data.OnTimer, data.Enabled = nil, nil, false
@@ -83,7 +85,10 @@ local function create(owner, enabled, ...)
 end
 
 env.createTimer = create
-env.sleep = function(delay) clock:sleep(interval(delay)) end
+env.sleep = function(delay)
+  scope.allowMutation()
+  clock:sleep(interval(delay))
+end
 env.getTickCount = function() return clock:now() end
 env.timer_getEnabled = function(t) return t.Enabled end
 env.timer_setEnabled = function(t,v) t.Enabled = v end
@@ -114,6 +119,7 @@ end
 -- processMessages services only overdue work, never a nested event loop.
 local busy, closed
 local function pump()
+  scope.allowMutation()
   scope.check()
   if closed or busy or keys.busy() then return end
   busy = true

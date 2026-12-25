@@ -246,6 +246,19 @@ fn instruction_window(
 }
 
 impl Session {
+    /// A single instruction may straddle adjacent readable mappings.
+    pub(crate) fn instruction_bytes(&self, address: u64, limit: usize) -> Result<Vec<u8>> {
+        ensure!(
+            (1..=MAX_INSTRUCTION_LEN).contains(&limit),
+            "Invalid instruction window"
+        );
+        ensure!(address != 0, AccessError::Missing(address));
+        self.process.check()?;
+        let bytes = instruction_window(&self.memory, &self.process.maps()?, address, limit)?;
+        self.process.check()?;
+        Ok(bytes)
+    }
+
     fn instruction_input(&self, address: u64, count: usize) -> Result<(u32, Vec<u8>, String)> {
         ensure!(
             (1..=MAX_SESSION_INSTRUCTIONS).contains(&count),

@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use cheat_star::{
     Address, Record,
     scan::{
-        Kind, Session,
+        Kind, Session, assemble_line,
         memory::{MemoryPage, ROW_BYTES},
         nop_bytes,
     },
@@ -177,6 +177,7 @@ impl Viewer {
     fn move_page(&mut self, start: u64, at: u64) {
         self.pending.invalidate();
         self.disasm.invalidate();
+        self.disasm.assemble_input.clear();
         self.disasm.reselect = false;
         self.start = start;
         self.reveal = true;
@@ -407,6 +408,9 @@ impl Viewer {
             ) {
                 match event {
                     disasm::Event::Select(at) => {
+                        if self.selected != Some(at) {
+                            self.disasm.assemble_input.clear();
+                        }
                         self.disasm.reselect = false;
                         self.note = None;
                         self.error = None;
@@ -444,6 +448,55 @@ impl Viewer {
                                 ui.ctx().request_repaint();
                             }
                             Err(err) => self.error = Some(crate::desktop::i18n::engine(&err)),
+                        }
+                    }
+                    disasm::Event::Assemble {
+                        address,
+                        expected,
+                        text,
+                    } => {
+                        self.note = None;
+                        let assembled =
+                            session
+                                .pointer_width()
+                                .map(|w| (w * 8) as u32)
+                                .and_then(|bits| {
+                                    assemble_line(address, &text, bits, &Default::default())
+                                });
+                        match assembled {
+                            Err(err) => self.error = Some(crate::desktop::i18n::engine(&err)),
+                            Ok(mut bytes) => {
+                                if bytes.len() > expected.len() {
+                                    self.error = Some(localized_format!(
+                                        "Assembled instruction ({} bytes) is longer than the selected instruction ({} bytes)",
+                                        "L’istruzione assemblata ({} byte) supera la lunghezza dell’istruzione selezionata ({} byte)",
+                                        bytes.len(),
+                                        expected.len()
+                                    ));
+                                } else {
+                                    bytes.resize(expected.len(), 0x90);
+                                    match session
+                                        .write_bytes_if_unchanged(address, &expected, &bytes)
+                                    {
+                                        Ok(written) => {
+                                            self.error = None;
+                                            self.disasm.reselect = !written;
+                                            if written {
+                                                self.note = Some(tr("Written").into());
+                                                self.wrote = true;
+                                                self.disasm.assemble_input.clear();
+                                            }
+                                            self.pending.invalidate();
+                                            self.disasm.clear_sample();
+                                            self.last = None;
+                                            ui.ctx().request_repaint();
+                                        }
+                                        Err(err) => {
+                                            self.error = Some(crate::desktop::i18n::engine(&err))
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1285,9 +1338,49 @@ mod tests {
         assert!(viewer.wrote);
         let after_out = wait_disasm(&mut viewer);
         assert!(crate::desktop::tests::label(&after_out, "nop").is_some());
-        writeln!(stdin, "BYTES").unwrap();
-        stdin.flush().unwrap();
-        assert_eq!(lines.next().unwrap().unwrap(), "90 90 90");
+        assert_eq!(command("BYTES"), "90 90 90");
+
+        // Restore 3-byte `mov rbp,rsp`, test inline Assemble:
+        // 1) Oversize replacement (`mov eax, #999`, 5 bytes > 3 bytes) is rejected cleanly.
+        assert_eq!(command("RESTORE"), "OK");
+        click_label(&mut viewer, "Refresh");
+        wait_disasm(&mut viewer);
+        assert!(viewer.disasm.reselect);
+        click_label(&mut viewer, &format!("{rw_addr:016X}"));
+        assert!(!viewer.disasm.reselect);
+        viewer.disasm.assemble_input = "ret".into();
+        click_label(&mut viewer, &format!("{:016X}", rw_addr + 3));
+        assert_eq!(viewer.selected, Some(rw_addr + 3));
+        assert!(viewer.disasm.assemble_input.is_empty());
+        viewer.disasm.assemble_input = "ret".into();
+        viewer.follow_target(fn_addr);
+        assert!(viewer.disasm.assemble_input.is_empty());
+        wait_disasm(&mut viewer);
+        viewer.disasm.assemble_input = "nop".into();
+        click_label(&mut viewer, "Back");
+        assert!(viewer.disasm.assemble_input.is_empty());
+        wait_disasm(&mut viewer);
+        assert_eq!(viewer.selected, Some(rw_addr));
+        viewer.disasm.assemble_input = "mov eax, #999".into();
+        click_label(&mut viewer, "Assemble");
+        assert!(
+            viewer
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("longer than")),
+            "expected oversize assemble error, got {:?}",
+            viewer.error
+        );
+        assert_eq!(command("BYTES"), "48 89 E5");
+
+        // 2) Shorter replacement (`ret`, 1 byte < 3 bytes) is NOP-padded to `C3 90 90` and refreshed!
+        viewer.disasm.assemble_input = "ret".into();
+        click_label(&mut viewer, "Assemble");
+        assert!(viewer.error.is_none(), "{:?}", viewer.error);
+        assert!(viewer.disasm.assemble_input.is_empty());
+        let asm_out = wait_disasm(&mut viewer);
+        assert!(crate::desktop::tests::label(&asm_out, "ret").is_some());
+        assert_eq!(command("BYTES"), "C3 90 90");
 
         viewer.edit(rw_addr, Kind::I32);
         assert_eq!(viewer.mode, Mode::Hex);

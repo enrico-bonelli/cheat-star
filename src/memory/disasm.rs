@@ -13,7 +13,15 @@ pub(super) enum Event {
     Select(u64),
     Follow(u64),
     Back,
-    Nop { address: u64, expected: Vec<u8> },
+    Nop {
+        address: u64,
+        expected: Vec<u8>,
+    },
+    Assemble {
+        address: u64,
+        expected: Vec<u8>,
+        text: String,
+    },
 }
 
 #[derive(Default)]
@@ -25,6 +33,7 @@ pub(super) struct View {
     pub(super) pages: Vec<u64>,
     pub(super) reselect: bool,
     pub(super) last: Option<Instant>,
+    pub(super) assemble_input: String,
 }
 
 impl View {
@@ -36,6 +45,7 @@ impl View {
     pub(super) fn clear_sample(&mut self) {
         self.invalidate();
         self.instructions = None;
+        self.assemble_input.clear();
     }
 
     pub(super) fn reset(&mut self) {
@@ -100,6 +110,7 @@ impl View {
                         })
                     {
                         self.reselect = true;
+                        self.assemble_input.clear();
                     }
                     self.start = start;
                     self.instructions = Some(instructions);
@@ -107,6 +118,7 @@ impl View {
                 }
                 Err(err) => {
                     self.instructions = None;
+                    self.assemble_input.clear();
                     let err = crate::desktop::i18n::engine(&err);
                     Err(localized_format!(
                         "Read stopped. {err:#}",
@@ -122,7 +134,7 @@ impl View {
     }
 
     pub(super) fn draw(
-        &self,
+        &mut self,
         ui: &mut Ui,
         start: u64,
         selected: Option<u64>,
@@ -256,9 +268,12 @@ impl View {
             return None;
         }
 
-        let current = insns.iter().find(|i| i.address == at);
+        let current = insns.iter().find(|i| i.address == at).cloned();
+        let editable = current
+            .as_ref()
+            .filter(|i| i.valid && !self.reselect && (1..=15).contains(&i.bytes.len()));
         ui.horizontal_wrapped(|ui| {
-            let target = current.and_then(|i| i.branch_target);
+            let target = current.as_ref().and_then(|i| i.branch_target);
             if ui
                 .add_enabled(target.is_some(), egui::Button::new(tr("Follow target")))
                 .clicked()
@@ -269,33 +284,60 @@ impl View {
             if ui
                 .add_enabled(current.is_some(), egui::Button::new(tr("Copy instruction")))
                 .clicked()
-                && let Some(insn) = current
+                && let Some(insn) = current.as_ref()
             {
                 ui.ctx().copy_text(format_ce_disassembly(insn));
             }
             if ui
                 .add_enabled(current.is_some(), egui::Button::new(tr("Copy bytes")))
                 .clicked()
-                && let Some(insn) = current
+                && let Some(insn) = current.as_ref()
             {
                 ui.ctx().copy_text(insn.hex.clone());
             }
-            if writable {
-                let editable = current
-                    .filter(|i| i.valid && !self.reselect && (1..=15).contains(&i.bytes.len()));
-                if ui
+            if writable
+                && ui
                     .add_enabled(editable.is_some(), egui::Button::new(tr("NOP instruction")))
                     .on_hover_text(tr("Replace the selected instruction bytes with 0x90 (NOP)"))
                     .clicked()
-                    && let Some(insn) = editable
-                {
-                    event = Some(Event::Nop {
-                        address: insn.address,
-                        expected: insn.bytes.clone(),
-                    });
-                }
+                && let Some(insn) = editable
+            {
+                event = Some(Event::Nop {
+                    address: insn.address,
+                    expected: insn.bytes.clone(),
+                });
             }
         });
+
+        if writable {
+            ui.horizontal(|ui| {
+                let field = ui.add_enabled(
+                    editable.is_some(),
+                    egui::TextEdit::singleline(&mut self.assemble_input)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(220.)
+                        .hint_text(tr("e.g. mov eax, 1")),
+                );
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let ready = editable.is_some() && !self.assemble_input.trim().is_empty();
+                if (ui
+                    .add_enabled(ready, egui::Button::new(tr("Assemble")))
+                    .on_hover_text(tr(
+                        "Assemble replacement instruction (shorter code is NOP-padded)",
+                    ))
+                    .clicked()
+                    || (ready && enter))
+                    && event.is_none()
+                    && let Some(insn) = editable
+                {
+                    event = Some(Event::Assemble {
+                        address: insn.address,
+                        expected: insn.bytes.clone(),
+                        text: self.assemble_input.trim().to_owned(),
+                    });
+                }
+            });
+        }
 
         if self.reselect {
             ui.colored_label(

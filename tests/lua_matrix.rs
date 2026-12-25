@@ -557,7 +557,7 @@ fn image_layout_rejects_bad_rows_before_the_initializer() {
         ("1004: dq 1", "missing_data_span"),
         ("1004: dd 1\n[DISABLE]\ndd 0", "missing_data_origin"),
         ("1000: dd 1,,2", "invalid_data_row"),
-        ("1000: dd 1\n[DISABLE]\n1000: nop", "unsupported"),
+        ("1000: dd 1\n[DISABLE]\n1000: invalid_opcode", "unsupported"),
     ] {
         let t=Table::parse(format!("<CheatTable><LuaScript>error('initializer ran')</LuaScript><CheatEntries><CheatEntry><ID>3</ID><AssemblerScript>[ENABLE]\n{row}</AssemblerScript></CheatEntry></CheatEntries></CheatTable>")).unwrap();
         let err = t.simulate_image(3.into(), &m, 0).err().unwrap().to_string();

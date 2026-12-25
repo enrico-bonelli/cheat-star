@@ -378,6 +378,11 @@ pub fn tr(s: &str) -> &str {
         "Replace the selected instruction bytes with 0x90 (NOP)" => {
             "Sostituisce i byte dell’istruzione selezionata con 0x90 (NOP)"
         }
+        "Assemble" => "Assembla",
+        "e.g. mov eax, 1" => "es. mov eax, 1",
+        "Assemble replacement instruction (shorter code is NOP-padded)" => {
+            "Assembla l’istruzione sostitutiva (il codice più corto viene riempito con NOP)"
+        }
         "No instructions decoded at this address." => {
             "Nessuna istruzione decodificata a questo indirizzo."
         }

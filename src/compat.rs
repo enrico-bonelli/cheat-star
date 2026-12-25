@@ -3,8 +3,12 @@ mod assembler;
 mod graph;
 mod lua;
 use crate::Table;
+pub use assembler::{
+    AaBackend, AaCheck, AaPatch, AaResult, Phase, Registration, Script, check_aa_script,
+    check_aa_script_image, check_aa_script_session, engine, plan, run_aa_script,
+    run_aa_script_image, run_aa_script_session,
+};
 pub(crate) use assembler::{Block, identifier};
-pub use assembler::{Phase, Registration, Script, plan};
 pub use graph::{Link, Links};
 pub use lua::{LuaAction, LuaCall, LuaIndex, Target};
 use std::collections::BTreeMap;

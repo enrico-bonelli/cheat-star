@@ -60,6 +60,14 @@ fn target_code(value: i32) -> i32 {
     black_box(target_code_helper(black_box(value)).wrapping_add(1))
 }
 
+#[inline(never)]
+fn compute_bonus(x: i32) -> i32 {
+    let a = black_box(x);
+    let b = black_box(1i32);
+    let c = black_box(0i32);
+    black_box(a.wrapping_add(b).wrapping_add(c))
+}
+
 // A single allocation keeps the samples stable even in optimized builds.
 struct Samples {
     i8: i8,
@@ -150,6 +158,10 @@ impl Samples {
             ["TOUCH"] => {
                 touch()?;
                 return Some("OK".into());
+            }
+            ["CALL_BONUS", n] => {
+                let value: i32 = n.parse().ok()?;
+                return Some(compute_bonus(value).to_string());
             }
             ["BIGBUF"] => {
                 const BOUNDARY: usize = 4 * 1024 * 1024;
@@ -348,6 +360,7 @@ fn main() -> io::Result<()> {
     black_box(&MODULE_MARKER);
     black_box(&STATIC_CHAIN_ROOT);
     black_box(target_code(black_box(21)));
+    black_box(compute_bonus(black_box(0)));
     let fields: std::collections::BTreeMap<_, _> = [
         ("score", addr(&SCORE)),
         ("i32", addr(&SCORE)),
@@ -355,6 +368,7 @@ fn main() -> io::Result<()> {
         ("chain_target", addr(&s.chain_inner.value)),
         ("chain_root", addr(&STATIC_CHAIN_ROOT)),
         ("code", target_code as fn(i32) -> i32 as usize),
+        ("bonus_fn", compute_bonus as fn(i32) -> i32 as usize),
         ("i8", addr(&s.i8)),
         ("u8", addr(&s.u8)),
         ("i16", addr(&s.i16)),

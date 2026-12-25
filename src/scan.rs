@@ -138,6 +138,7 @@ impl Process {
 }
 
 mod access;
+pub mod asm;
 mod chains;
 pub mod disasm;
 mod freeze;
@@ -145,6 +146,7 @@ mod launch;
 mod modules;
 mod pointers;
 pub use access::AccessError;
+pub use asm::{AsmItem, assemble_block, assemble_line};
 pub use chains::Chain;
 pub use disasm::{
     Instruction, disassemble_bytes, format_ce_disassembly, instruction_size_bytes, nop_bytes,
@@ -339,6 +341,7 @@ pub(super) fn writable_ranges(maps: &str, policy: WritePolicy) -> Vec<Range<u64>
     readable(maps)
         .filter(|r| match policy {
             WritePolicy::PrivateData => r.permissions == "rw-p",
+            WritePolicy::CodePatch => matches!(r.permissions.as_str(), "rw-p" | "r-xp" | "rwxp"),
             WritePolicy::AllWritable => r.flags & 2 != 0,
         })
         .map(|r| r.span)

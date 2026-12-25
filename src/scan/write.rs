@@ -13,6 +13,10 @@ pub enum WritePolicy {
     /// and shared (`rw-s`) mappings.
     #[default]
     PrivateData,
+    /// Opt-in policy for Auto Assembler code patching & rollback: allows
+    /// private mappings (`rw-p`, `r-xp`, `rwxp`) while still excluding shared
+    /// mappings (`rw-s`, `r-xs`, `rwxs`) and `/dev/` paths.
+    CodePatch,
     /// Explicitly allow writes into any readable+writable mapping (`rw-p`,
     /// `rwxp`, `rw-s`, `rwxs`), excluding device paths under `/dev/`.
     AllWritable,
@@ -136,6 +140,17 @@ impl Session {
     /// Check whether `[address, address + count)` lies inside a single
     /// writable mapping allowed by this session's `WritePolicy`.
     pub(crate) fn can_write_span(&self, address: u64, count: usize) -> Result<bool> {
+        self.can_write_span_with_policy(address, count, self.write_policy)
+    }
+
+    /// Check whether `[address, address + count)` lies inside a single
+    /// writable mapping allowed by `policy`.
+    pub(crate) fn can_write_span_with_policy(
+        &self,
+        address: u64,
+        count: usize,
+        policy: WritePolicy,
+    ) -> Result<bool> {
         if self.mode != AccessMode::ReadWrite || address == 0 || count == 0 || count > MAX_WRITE {
             return Ok(false);
         }
@@ -143,7 +158,7 @@ impl Session {
             return Ok(false);
         };
         self.process.check()?;
-        let ranges = super::writable_ranges(&self.process.maps()?, self.write_policy);
+        let ranges = super::writable_ranges(&self.process.maps()?, policy);
         let index = ranges.partition_point(|r| r.end <= address);
         let ok = ranges
             .get(index)
@@ -301,10 +316,16 @@ mod tests {
 3000-4000 rw-s 0 00:00 0 /tmp/shared
 4000-5000 rwxp 0 00:00 0 [jit]
 5000-6000 rwxs 0 00:00 0 /tmp/shared_jit
-6000-7000 rw-p 0 00:00 10 /dev/example";
+6000-7000 rw-p 0 00:00 10 /dev/example
+7000-8000 r-xp 0 00:00 11 /usr/bin/game
+8000-9000 r-xs 0 00:00 12 /tmp/shared_code";
         assert_eq!(
             super::super::writable_ranges(maps, WritePolicy::PrivateData),
             vec![0x1000..0x2000]
+        );
+        assert_eq!(
+            super::super::writable_ranges(maps, WritePolicy::CodePatch),
+            vec![0x1000..0x2000, 0x4000..0x5000, 0x7000..0x8000]
         );
         assert_eq!(
             super::super::writable_ranges(maps, WritePolicy::AllWritable),

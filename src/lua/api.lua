@@ -215,6 +215,43 @@ if host.width then
   env.getInstructionSize = function(address)
     return host.instructionSize(resolve(address))
   end
+  env.assemble = function(instruction, address)
+    if type(instruction) ~= 'string' then error('Expected instruction string', 2) end
+    local at = 0
+    if address ~= nil then
+      at = resolve(address)
+    end
+    return host.assemble(instruction, at)
+  end
+  env.autoAssembleCheck = function(script, enable, targetSelf)
+    if script == nil then return false, 'No parameters given' end
+    if type(script) ~= 'string' then return false, 'Expected script string' end
+    if targetSelf then return false, 'targetSelf is unsupported' end
+    local en = enable == nil and true or (not not enable)
+    local ok, err = host.autoAssembleCheck(script, en)
+    if ok then return true end
+    return false, err
+  end
+  env.autoAssemble = function(script, second, third)
+    if script == nil then return false, 'No parameters given' end
+    if type(script) ~= 'string' then return false, 'Expected script string' end
+    local targetSelf = false
+    local disableInfo = nil
+    if type(second) == 'boolean' then
+      targetSelf = second
+      if type(third) == 'table' then disableInfo = third end
+    elseif type(second) == 'table' then
+      disableInfo = second
+    end
+    if targetSelf then return false, 'targetSelf is unsupported' end
+    local enable = disableInfo == nil
+    local ok, info, err = host.autoAssemble(script, enable, disableInfo)
+    if ok then
+      if enable then return true, info end
+      return true
+    end
+    return false, err
+  end
 end
 
 if host.width or host.localBytes then
@@ -333,7 +370,12 @@ if host.width then search(env, host, proxy, method, stringList) end
 local toInteger = math.tointeger
 local change, readValue, writeCustom, current, invoke
 local cycles = {}
-local scope = lifecycle(function() return current end)
+-- Callback registration can defer a write until after AA validation returns.
+local scope = lifecycle(function()
+  if host.allowMutation then host.allowMutation() end
+  return current
+end)
+scope.allowMutation = host.allowMutation or function() end
 -- Keep the two CE event globals in managed slots, so every assignment,
 -- including replacement by a different cycle, goes through scope.assign.
 local hooks = {}
@@ -587,6 +629,14 @@ local function execute(index, wanted)
     host.localState(index, true)
     scope.own(current, function() host.localState(index, false) end)
   end
+  if program.assembly then
+    local ok, info, err = host.execLuaAA(program.assembly, wanted, cycle.aaInfo)
+    host.check()
+    if not ok then error(err, 0) end
+    cycle.aaInfo = wanted and info or nil
+    chunks = chunks + #program[wanted]
+    return
+  end
   for _, part in ipairs(program[wanted]) do
     local ok, result
     if part.assertion ~= nil then
@@ -601,7 +651,17 @@ local function execute(index, wanted)
     end
     host.check()
     if not ok or scope.failure then scope.raise(part.label, result) end
-    if result ~= nil then error('Auto Assembler output from Lua is unsupported', 0) end
+    if result ~= nil then
+      if not host.execLuaAA then
+        error('Auto Assembler output from Lua is unsupported', 0)
+      end
+      if type(result) ~= 'string' then
+        error('Auto Assembler output from Lua must be a string', 0)
+      end
+      local aaOk, _, aaErr = host.execLuaAA(result, wanted)
+      host.check()
+      if not aaOk then error(aaErr, 0) end
+    end
   end
   -- Zero denotes a fully enabled record between blocks. A stopped cycle
   -- loses access before its post hooks and cannot follow a later activation.

@@ -267,9 +267,14 @@ impl MemoryImage {
         self.available(at)?.get(..size)
     }
 
+    pub(crate) fn validate_replace_len(len: usize) -> Result<()> {
+        ensure!((1..=4096).contains(&len), "Expected 1..4096 bytes");
+        Ok(())
+    }
+
     /// Update an existing contiguous span of a private image in one operation.
     pub(crate) fn replace(&mut self, at: u64, bytes: &[u8]) -> Result<()> {
-        ensure!((1..=4096).contains(&bytes.len()), "Expected 1..4096 bytes");
+        Self::validate_replace_len(bytes.len())?;
         let target = self
             .segments
             .range_mut(..=at)

@@ -2,7 +2,12 @@
 //! expressions, follows includes, invokes Lua or changes the address compiler.
 use std::collections::BTreeMap;
 mod defines;
+pub mod engine;
 pub mod plan;
+pub use engine::{
+    AaBackend, AaCheck, AaPatch, AaResult, check_aa_script, check_aa_script_image,
+    check_aa_script_session, run_aa_script, run_aa_script_image, run_aa_script_session,
+};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Script {

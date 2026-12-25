@@ -1661,3 +1661,162 @@ fn cli_disassemble_works_on_image_and_live_launched_child() {
     assert_eq!(session.call(json!({"op":"quit"})), json!({"quit":true}));
     session.finish();
 }
+
+#[test]
+fn cli_assemble_and_auto_assemble_work_on_image_and_live_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("aa.json");
+    std::fs::write(
+        &image,
+        json!({
+            "pointer_size": 8,
+            "modules": [{"name": "demo.exe", "base": "1000", "size": "1000"}],
+            "segments": [{
+                "address": "1000",
+                "bytes": "55 48 89 E5 90 90 90 90 C3",
+                "protection": "XW"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Offline image: assemble + auto_assemble_check succeed; auto_assemble rejected read-only.
+    let mut img_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    img_cmd.args(["--session", "--image"]).arg(&image);
+    let replies = replay(
+        img_cmd,
+        vec![
+            json!({"op":"assemble","address":0x1000,"instruction":"mov eax, #999"}),
+            json!({"op":"auto_assemble_check","script":"assert(1000, 55 48 89 E5)\n1000:\n  mov eax, #999\n  ret","enable":true}),
+            json!({"op":"auto_assemble","script":"1000:\n  nop"}),
+            json!({"op":"quit"}),
+        ],
+    );
+    assert_eq!(replies[0]["context"], "image", "{replies:?}");
+    assert_eq!(replies[0]["bytes"], json!([0xB8, 0xE7, 0x03, 0x00, 0x00]));
+    assert_eq!(replies[0]["hex"], "B8 E7 03 00 00");
+    assert_eq!(replies[1]["ok"], true, "{replies:?}");
+    assert_eq!(replies[1]["patches"].as_array().unwrap().len(), 1);
+    assert!(replies[2]["error"].is_string());
+
+    // 2. Live read-only session rejects auto_assemble with code "read_only".
+    let mut ro_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    ro_cmd.args([
+        "--session",
+        "--launch",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut ro = Interactive::start(ro_cmd);
+    let ro_asm = ro.call(json!({"op":"assemble","address":0x1000,"instruction":"nop"}));
+    assert_eq!(ro_asm["bytes"], json!([0x90]));
+    assert_eq!(ro_asm["hex"], "90");
+    let ro_aa = ro.call(json!({"op":"auto_assemble","script":"1000:\n  nop"}));
+    assert_eq!(ro_aa["code"], "read_only", "{ro_aa}");
+    assert_eq!(ro.call(json!({"op":"quit"})), json!({"quit":true}));
+    ro.finish();
+
+    // 3. Live writable session: auto_assemble with allow_code_patch: true patches & rolls back live r-xp code!
+    let mut rw_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    rw_cmd.args([
+        "--session",
+        "--allow-write",
+        "--launch",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut rw = Interactive::start(rw_cmd);
+
+    let aob = rw.call(json!({
+        "op": "aob_module",
+        "module": "cheat-star-fixture",
+        "pattern": "C3",
+        "protection": "+X"
+    }));
+    let code_addr = aob["matches"][0]["address"]
+        .as_u64()
+        .expect("expected executable code address in fixture");
+
+    let dis = rw.call(json!({"op":"disassemble","address":code_addr,"count":6}));
+    let first_bytes: Vec<u8> = dis["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|i| {
+            i["bytes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b.as_u64().unwrap() as u8)
+        })
+        .take(6)
+        .collect();
+    assert_eq!(first_bytes.len(), 6);
+    let orig_hex: String = first_bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let script = format!(
+        "[ENABLE]\nassert({code_addr:X}, {orig_hex})\n{code_addr:X}:\n  mov eax, #999\n  ret\n[DISABLE]\n{code_addr:X}:\n  db {orig_hex}\n"
+    );
+
+    // Dry-run with allow_code_patch: true succeeds without mutating bytes.
+    let chk = rw.call(json!({
+        "op": "auto_assemble_check",
+        "script": script,
+        "enable": true,
+        "allow_code_patch": true,
+    }));
+    assert_eq!(chk["ok"], true, "{chk}");
+    assert_eq!(chk["patches"].as_array().unwrap().len(), 1);
+
+    // Without allow_code_patch, PrivateData rejects r-xp code patch.
+    let blocked = rw.call(json!({"op":"auto_assemble","script":script,"enable":true}));
+    assert_eq!(blocked["code"], "missing", "{blocked}");
+
+    // With allow_code_patch: true, patches live r-xp bytes cleanly!
+    let applied = rw.call(json!({
+        "op": "auto_assemble",
+        "script": script,
+        "enable": true,
+        "allow_code_patch": true,
+    }));
+    assert_eq!(applied["patches"].as_array().unwrap().len(), 1, "{applied}");
+    let after = rw.call(json!({"op":"disassemble","address":code_addr,"count":2}));
+    assert_eq!(after["instructions"][0]["hex"], "B8 E7 03 00 00");
+    assert_eq!(after["instructions"][1]["hex"], "C3");
+
+    // [DISABLE] restores exact original bytes!
+    let disabled = rw.call(json!({
+        "op": "auto_assemble",
+        "script": script,
+        "enable": false,
+        "allow_code_patch": true,
+    }));
+    assert_eq!(
+        disabled["patches"].as_array().unwrap().len(),
+        1,
+        "{disabled}"
+    );
+    let restored_dis = rw.call(json!({"op":"disassemble","address":code_addr,"count":6}));
+    let restored_bytes: Vec<u8> = restored_dis["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|i| {
+            i["bytes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b.as_u64().unwrap() as u8)
+        })
+        .take(6)
+        .collect();
+    assert_eq!(restored_bytes, first_bytes);
+
+    assert_eq!(rw.call(json!({"op":"quit"})), json!({"quit":true}));
+    rw.finish();
+}

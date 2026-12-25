@@ -2360,6 +2360,18 @@ if sys.stdin.readline().strip() == "QUIT":
     // A1 (MOV moffs) spans both readable mappings, including the byte after the AOB on x64.
     let len = 1 + session.pointer_width().unwrap();
     assert_eq!(session.instruction_size(aob_addr).unwrap(), len);
+    let check = |address: u64| {
+        cheat_star::compat::check_aa_script_session(
+            &session,
+            &format!("{base:X}:\nreassemble({address:X})"),
+            true,
+            cheat_star::scan::WritePolicy::PrivateData,
+            &Default::default(),
+        )
+    };
+    let readable = check(aob_addr);
+    assert!(readable.ok, "{:?}", readable.error);
+    assert!(!check(boundary + ps - 1).ok);
     let rows = session.disassemble(aob_addr, 1).unwrap();
     assert!(rows[0].valid);
     assert_eq!(rows[0].bytes, session.read_bytes(aob_addr, len).unwrap());
@@ -3114,4 +3126,141 @@ fn subreaper_adopts_orphaned_grandchild_and_reaps_safely() {
     wait_for_zombie(gc3_pid, my_pid);
     other_live.stop().unwrap();
     assert!(proc_state_ppid(gc3_pid).is_none());
+}
+
+#[test]
+fn live_code_patching_and_rollback_with_write_policy_code_patch() {
+    let mut t = Target::start();
+    let bonus_fn = t.fields["bonus_fn"];
+    assert_eq!(t.send("CALL_BONUS 41"), "42");
+
+    let rw_default = Process::by_pid(t.child.id())
+        .unwrap()
+        .attach_writable()
+        .unwrap();
+    let orig_bytes = rw_default.read_bytes(bonus_fn, 6).unwrap();
+    let orig_hex: String = orig_bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let aa_script = format!(
+        r#"
+[ENABLE]
+assert({bonus_fn:X}, {orig_hex})
+{bonus_fn:X}:
+  mov eax, #999
+  ret
+
+[DISABLE]
+{bonus_fn:X}:
+  db {orig_hex}
+"#
+    );
+
+    // 1. Default WritePolicy::PrivateData MUST refuse patching r-xp code pages!
+    let mut syms = std::collections::BTreeMap::new();
+    let err = cheat_star::compat::run_aa_script_session(
+        &rw_default,
+        &aa_script,
+        true,
+        cheat_star::scan::WritePolicy::PrivateData,
+        &mut syms,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<AccessError>(),
+        Some(&AccessError::Missing(bonus_fn)),
+        "expected PrivateData to reject r-xp patch with Missing, got: {err:#}"
+    );
+    assert_eq!(t.send("CALL_BONUS 41"), "42");
+
+    // 2. Read-only live Lua autoAssemble rejects write patches with read_only!
+    let ro = t.session();
+    let lua_ro = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+local ok, err = autoAssemble([[{aa_script}]])
+assert(ok == false and err:find('read_only'), 'expected read_only, got: ' .. tostring(err))
+print('live-ro-rejected')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let ro_run = lua_ro
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&ro),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ro_run.output, ["live-ro-rejected"]);
+
+    // 3. Opt-in WritePolicy::CodePatch patches the live r-xp function cleanly!
+    let check = cheat_star::compat::check_aa_script_session(
+        &rw_default,
+        &aa_script,
+        true,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &syms,
+    );
+    assert!(check.ok, "CodePatch check failed: {:?}", check.error);
+    assert_eq!(check.patches.len(), 1);
+    assert_eq!(check.patches[0].original, orig_bytes);
+
+    let applied = cheat_star::compat::run_aa_script_session(
+        &rw_default,
+        &aa_script,
+        true,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &mut syms,
+    )
+    .unwrap();
+    assert_eq!(applied.patches.len(), 1);
+    assert_eq!(t.send("CALL_BONUS 41"), "999");
+
+    // 4. [DISABLE] restores original bytes and original behavior!
+    let restored = cheat_star::compat::run_aa_script_session(
+        &rw_default,
+        &aa_script,
+        false,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &mut syms,
+    )
+    .unwrap();
+    assert_eq!(restored.patches.len(), 1);
+    assert_eq!(rw_default.read_bytes(bonus_fn, 6).unwrap(), orig_bytes);
+    assert_eq!(t.send("CALL_BONUS 41"), "42");
+
+    // 5. Live Lua autoAssemble on a session explicitly attached with WritePolicy::CodePatch.
+    let code_session = Process::by_pid(t.child.id())
+        .unwrap()
+        .attach_writable_with_policy(cheat_star::scan::WritePolicy::CodePatch)
+        .unwrap();
+    let lua_patch = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+local ok, info = autoAssemble([[{aa_script}]])
+assert(ok == true, tostring(info))
+print('patched-via-lua')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let run = lua_patch
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&code_session),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, ["patched-via-lua"]);
+    assert_eq!(t.send("CALL_BONUS 41"), "999");
+
+    // Cleanly restore via [DISABLE] before quitting.
+    cheat_star::compat::run_aa_script_session(
+        &code_session,
+        &aa_script,
+        false,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &mut syms,
+    )
+    .unwrap();
+    assert_eq!(t.send("CALL_BONUS 41"), "42");
+    t.quit();
 }

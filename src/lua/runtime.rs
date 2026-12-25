@@ -1,4 +1,5 @@
 use super::{Block, Phase, Script, compile, vm};
+use crate::compat::{AaPatch, AaResult};
 use crate::{
     Table,
     compat::identifier,
@@ -210,6 +211,288 @@ fn check_fatal(fatal: &RefCell<Option<Fatal>>, progress: &Progress) -> mlua::Res
         return Err(err);
     }
     Ok(())
+}
+
+struct LuaAaBackend<'a, 'b> {
+    lua: &'a Lua,
+    env: mlua::Table,
+    memory: &'a Backend<'b>,
+    offline: &'a RefCell<Offline>,
+    names: &'a RefCell<lookup::Names>,
+    writes: &'a Cell<WriteReport>,
+    fatal: &'a RefCell<Option<Fatal>>,
+    progress: &'a Progress,
+    writable: bool,
+    simulate: bool,
+    syntaxcheck: bool,
+    owners: &'a RefCell<BTreeMap<String, mlua::Table>>,
+    disable_info: Option<mlua::Table>,
+    locals: BTreeMap<String, u64>,
+    prepared: Option<PreparedSymbols>,
+}
+
+struct PreparedSymbols {
+    remove: std::collections::BTreeSet<String>,
+    info: mlua::Table,
+}
+
+impl LuaAaBackend<'_, '_> {
+    fn load_locals(info: Option<&mlua::Table>) -> mlua::Result<BTreeMap<String, u64>> {
+        let mut locals = BTreeMap::new();
+        if let Some(info) = info
+            && let Some(symbols) = info.raw_get::<Option<mlua::Table>>("symbols")?
+        {
+            for pair in symbols.pairs::<String, u64>() {
+                let (name, value) = pair?;
+                if !identifier(&name) || locals.len() >= 8192 {
+                    return Err(Error::runtime("Invalid disableInfo symbols"));
+                }
+                locals.insert(name.to_ascii_lowercase(), value);
+            }
+        }
+        Ok(locals)
+    }
+
+    fn publish(&mut self, result: AaResult) -> mlua::Table {
+        // All fallible validation and Lua table construction precedes the writes.
+        let PreparedSymbols { remove, info } = self.prepared.take().expect("preflighted AA batch");
+        let mut state = self.offline.borrow_mut();
+        let mut names = self.names.borrow_mut();
+        let mut owners = self.owners.borrow_mut();
+        for key in remove {
+            state.exports.remove(&key);
+            owners.remove(&key);
+            if state.symbols.remove(&key).is_some() {
+                names.register(&key, None);
+            }
+        }
+        for (key, addr) in result.registered {
+            state.symbols.insert(key.clone(), addr);
+            owners.insert(key.clone(), info.clone());
+            names.register(&key, Some(result.spellings[&key].clone()));
+        }
+        info
+    }
+}
+
+impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
+    fn bitness(&self) -> Result<u32> {
+        Ok((self.memory.width()? * 8) as u32)
+    }
+
+    fn check_progress(&self) -> Result<()> {
+        if let Some(f) = self.fatal.borrow().as_ref() {
+            return Err(f.clone().into_anyhow());
+        }
+        self.progress.check()
+    }
+
+    fn module_base(&self, name: &str) -> Result<u64> {
+        self.memory.module_base(name)
+    }
+
+    fn aob_scan(&mut self, module: Option<&str>, pattern: &str) -> Result<u64> {
+        self.memory.aob_scan_unique_in(module, pattern)
+    }
+
+    fn read_bytes(&self, address: u64, len: usize) -> Result<Vec<u8>> {
+        self.memory.read_bytes_required(address, len)
+    }
+
+    fn read_available(&self, address: u64, limit: usize) -> Result<Vec<u8>> {
+        self.check_progress()?;
+        if let Backend::Live { session, .. } = self.memory {
+            return session.instruction_bytes(address, limit);
+        }
+        self.memory
+            .read_available(address, limit)?
+            .ok_or_else(|| crate::scan::AccessError::Missing(address).into())
+    }
+
+    fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    fn can_write(&self, address: u64, len: usize) -> Result<bool> {
+        self.memory.can_write_span(address, len)
+    }
+
+    fn validate_plan(&mut self, plan: &AaResult) -> Result<()> {
+        self.check_progress()?;
+        if !self.memory.is_live() {
+            crate::compat::engine::validate_image_sizes(plan)?;
+        }
+        let count = self.writes.get();
+        let bytes: usize = plan.patches.iter().map(|p| p.bytes.len()).sum();
+        anyhow::ensure!(
+            count.operations + plan.patches.len() <= 4096 && count.bytes + bytes <= 1024 * 1024,
+            if self.simulate {
+                "Simulated write limit exceeded"
+            } else {
+                "Live write limit exceeded"
+            }
+        );
+        let owners = self.owners.borrow();
+        let state = self.offline.borrow();
+        let mut remove = std::collections::BTreeSet::new();
+        for key in &plan.unregistered {
+            if key == "*" {
+                if let Some(info) = &self.disable_info {
+                    remove.extend(
+                        owners
+                            .iter()
+                            .filter(|(_, owner)| *owner == info)
+                            .map(|(key, _)| key.clone()),
+                    );
+                }
+            } else if self
+                .disable_info
+                .as_ref()
+                .is_none_or(|info| owners.get(key) == Some(info))
+            {
+                remove.insert(key.clone());
+            }
+        }
+        let kept = state
+            .symbols
+            .keys()
+            .filter(|key| !remove.contains(*key) && !plan.registered.contains_key(*key))
+            .count();
+        anyhow::ensure!(
+            kept + plan.registered.len() <= MAX_SYMBOLS,
+            "Lua symbol limit exceeded"
+        );
+        anyhow::ensure!(
+            plan.registered
+                .keys()
+                .all(|key| !state.exports.contains_key(key)),
+            "AA symbol already owned by a record"
+        );
+        if !self.syntaxcheck {
+            let info = self.lua.create_table()?;
+            let symbols = self.lua.create_table()?;
+            for (name, value) in &plan.symbols {
+                symbols.raw_set(plan.spellings.get(name).unwrap_or(name).as_str(), *value)?;
+            }
+            let registered = self.lua.create_sequence_from(
+                plan.registered
+                    .keys()
+                    .map(|key| plan.spellings[key].as_str()),
+            )?;
+            info.raw_set("symbols", symbols)?;
+            info.raw_set("allocs", self.lua.create_table()?)?;
+            info.raw_set("exceptionlist", self.lua.create_table()?)?;
+            info.raw_set("registeredsymbols", registered)?;
+            self.prepared = Some(PreparedSymbols { remove, info });
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self, patch: &AaPatch) -> Result<()> {
+        self.memory.restore(patch)?;
+        self.names.borrow_mut().invalidate();
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, address: u64, data: &[u8]) -> Result<()> {
+        if !self.writable {
+            return Err(crate::scan::AccessError::ReadOnly.into());
+        }
+        self.check_progress()?;
+        let mut report = self.writes.get();
+        anyhow::ensure!(
+            report.operations < 4096 && report.bytes + data.len() <= 1024 * 1024,
+            if self.simulate {
+                "Simulated write limit exceeded"
+            } else {
+                "Live write limit exceeded"
+            }
+        );
+        match self.memory.write_bytes(address, data) {
+            Ok(()) => {
+                report.operations += 1;
+                report.bytes += data.len();
+                self.names.borrow_mut().invalidate();
+                self.writes.set(report);
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(&crate::scan::AccessError::PartialWrite {
+                    address,
+                    written,
+                    total,
+                }) = err.downcast_ref::<crate::scan::AccessError>()
+                {
+                    report.operations += 1;
+                    report.bytes += written;
+                    self.names.borrow_mut().invalidate();
+                    self.writes.set(report);
+                    let detail = format!(
+                        "{err:#} (total writes recorded: {} ops, {} bytes)",
+                        report.operations, report.bytes
+                    );
+                    *self.fatal.borrow_mut() = Some(Fatal::PartialWrite {
+                        address,
+                        written,
+                        total,
+                        detail,
+                    });
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn resolve_symbol(&self, name: &str) -> Option<u64> {
+        let key = name.to_ascii_lowercase();
+        self.locals
+            .get(&key)
+            .copied()
+            .or_else(|| self.offline.borrow().symbols.get(&key).copied())
+    }
+
+    fn eval_lua(
+        &mut self,
+        source: &str,
+        phase: Phase,
+        first_line: usize,
+    ) -> Result<Option<String>> {
+        self.check_progress()?;
+        let block = Block {
+            phase,
+            first_line,
+            source,
+        };
+        let func = compile(self.lua, block)
+            .map_err(|e| anyhow::anyhow!("Embedded Lua line {first_line}: {e}"))?;
+        anyhow::ensure!(
+            func.set_environment(self.env.clone())
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            "Missing Lua environment"
+        );
+        let prev_syntax: mlua::Value = self
+            .env
+            .raw_get("syntaxcheck")
+            .unwrap_or(mlua::Value::Boolean(false));
+        self.env.raw_set("syntaxcheck", self.syntaxcheck)?;
+        let call_res = func.call::<mlua::Value>(());
+        self.env.raw_set("syntaxcheck", prev_syntax)?;
+        self.check_progress()?;
+        match call_res.map_err(|e| anyhow::anyhow!("{e}"))? {
+            mlua::Value::Nil => Ok(None),
+            mlua::Value::String(s) => Ok(Some(
+                s.to_str().map_err(|e| anyhow::anyhow!("{e}"))?.to_owned(),
+            )),
+            _ => anyhow::bail!("Embedded {{$lua}} block must return a string or nil"),
+        }
+    }
+}
+
+struct DepthGuard<'a>(&'a Cell<usize>);
+impl Drop for DepthGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
 }
 
 // These names deliberately bypass numeric, module and pointer resolution.
@@ -459,7 +742,21 @@ impl Table {
         let writable = backend.as_ref().is_some_and(|b| b.is_writable(simulate));
         let writes = Cell::new(WriteReport::default());
         let fatal = Rc::new(RefCell::new(None::<Fatal>));
+        let aa_depth = Cell::new(0usize);
+        let aa_owners = RefCell::new(BTreeMap::new());
+        // Embedded Lua may compute and return AA text, never mutate the backend
+        // before the enclosing batch has passed validation. This guard lives
+        // outside the script environment, including for callbacks and aliases.
+        let allow_mutation = || -> mlua::Result<()> {
+            if aa_depth.get() != 0 {
+                return Err(Error::runtime(
+                    "Side effects are disabled during Auto Assembler preparation",
+                ));
+            }
+            Ok(())
+        };
         let patch = |at: u64, data: &[u8]| -> mlua::Result<()> {
+            allow_mutation()?;
             if !writable {
                 return Err(Error::external(crate::scan::AccessError::ReadOnly));
             }
@@ -522,6 +819,8 @@ impl Table {
         let mut bytes = 0;
         let mut keyboard = None;
         let memory_width = backend.as_ref().map(Backend::width).transpose()?;
+        let lua_env_slot: RefCell<Option<mlua::Table>> = RefCell::new(None);
+
         let scope_result = lua.scope(|scope| {
             let host = lua.create_table()?;
             host.set("pid", backend.as_ref().map_or(0, Backend::pid))?;
@@ -600,6 +899,10 @@ impl Table {
                     },
                 )?,
             )?;
+            host.set(
+                "allowMutation",
+                scope.create_function(|_, ()| allow_mutation())?,
+            )?;
             let check_fatal_ref = fatal.clone();
             let check_progress = progress.clone();
             host.set(
@@ -665,6 +968,7 @@ impl Table {
                 "setAddress",
                 scope.create_function(
                     |_, (index, address, offsets): (usize, String, Vec<String>)| {
+                        allow_mutation()?;
                         offline
                             .borrow_mut()
                             .replace_address(index, address, offsets)
@@ -680,6 +984,7 @@ impl Table {
             host.set(
                 "register",
                 scope.create_function(|_, (original, value): (String, u64)| {
+                    allow_mutation()?;
                     let name = original.to_ascii_lowercase();
                     if !identifier(&name)
                         || name.bytes().all(|c| c.is_ascii_hexdigit())
@@ -693,6 +998,7 @@ impl Table {
                     if map.len() >= MAX_SYMBOLS && !map.contains_key(&name) {
                         return Err(Error::runtime("Lua symbol limit exceeded"));
                     }
+                    aa_owners.borrow_mut().remove(&name);
                     names.borrow_mut().register(&name, Some(original));
                     map.insert(name, value);
                     Ok(())
@@ -701,7 +1007,9 @@ impl Table {
             host.set(
                 "unregister",
                 scope.create_function(|_, name: String| {
+                    allow_mutation()?;
                     let key = name.to_ascii_lowercase();
+                    aa_owners.borrow_mut().remove(&key);
                     offline.borrow_mut().exports.remove(&key);
                     if offline.borrow_mut().symbols.remove(&key).is_some() {
                         names.borrow_mut().register(&key, None);
@@ -820,6 +1128,170 @@ impl Table {
                     scope.create_function(|_, at: u64| {
                         memory.instruction_size(at).map_err(Error::external)
                     })?,
+                )?;
+                host.set(
+                    "assemble",
+                    scope.create_function(|lua, (instruction, at): (String, u64)| {
+                        check_fatal(&fatal, &progress)?;
+                        let bitness = (memory.width().map_err(Error::external)? * 8) as u32;
+                        let syms = offline.borrow().symbols.clone();
+                        match crate::scan::assemble_line(at, &instruction, bitness, &syms) {
+                            Ok(bytes) => {
+                                let tbl = lua.create_table_with_capacity(bytes.len(), 0)?;
+                                for (i, b) in bytes.into_iter().enumerate() {
+                                    tbl.raw_set(i + 1, b)?;
+                                }
+                                Ok((Some(tbl), None::<String>))
+                            }
+                            Err(err) => Ok((None, Some(format!("{err:#}")))),
+                        }
+                    })?,
+                )?;
+                host.set(
+                    "autoAssembleCheck",
+                    scope.create_function(|lua, (script, enable): (String, bool)| {
+                        check_fatal(&fatal, &progress)?;
+                        if aa_depth.get() >= 4 {
+                            return Ok((
+                                false,
+                                Some("Auto Assembler nesting depth limit exceeded".to_owned()),
+                            ));
+                        }
+                        aa_depth.set(aa_depth.get() + 1);
+                        let _guard = DepthGuard(&aa_depth);
+                        let env = lua_env_slot
+                            .borrow()
+                            .clone()
+                            .ok_or_else(|| Error::runtime("Lua environment not ready"))?;
+                        // Share reads with the caller but keep check-only globals private
+                        // across all embedded blocks of this one check.
+                        let sandbox = lua.create_table()?;
+                        let mt = lua.create_table()?;
+                        mt.raw_set("__index", env)?;
+                        mt.raw_set("__metatable", false)?;
+                        sandbox.set_metatable(Some(mt))?;
+                        sandbox.raw_set("_G", sandbox.clone())?;
+                        let mut aa_backend = LuaAaBackend {
+                            lua,
+                            env: sandbox,
+                            memory,
+                            offline: &offline,
+                            names: &names,
+                            writes: &writes,
+                            fatal: &fatal,
+                            progress: &progress,
+                            writable,
+                            simulate,
+                            syntaxcheck: true,
+                            owners: &aa_owners,
+                            disable_info: None,
+                            locals: BTreeMap::new(),
+                            prepared: None,
+                        };
+                        let check =
+                            crate::compat::check_aa_script(&mut aa_backend, &script, enable);
+                        check_fatal(&fatal, &progress)?;
+                        Ok((check.ok, check.error))
+                    })?,
+                )?;
+                let run_aa_closure = |lua: &Lua,
+                                      script: String,
+                                      enable: bool,
+                                      disable_info: Option<mlua::Table>|
+                 -> mlua::Result<(
+                    bool,
+                    Option<mlua::Table>,
+                    Option<String>,
+                )> {
+                    check_fatal(&fatal, &progress)?;
+                    if aa_depth.get() != 0 {
+                        return Ok((
+                            false,
+                            None,
+                            Some(
+                                "Nested Auto Assembler execution is disabled during preparation"
+                                    .to_owned(),
+                            ),
+                        ));
+                    }
+                    aa_depth.set(aa_depth.get() + 1);
+                    let _guard = DepthGuard(&aa_depth);
+                    let env = lua_env_slot
+                        .borrow()
+                        .clone()
+                        .ok_or_else(|| Error::runtime("Lua environment not ready"))?;
+                    let mut aa_backend = LuaAaBackend {
+                        lua,
+                        env,
+                        memory,
+                        offline: &offline,
+                        names: &names,
+                        writes: &writes,
+                        fatal: &fatal,
+                        progress: &progress,
+                        writable,
+                        simulate,
+                        syntaxcheck: false,
+                        owners: &aa_owners,
+                        locals: LuaAaBackend::load_locals(disable_info.as_ref())?,
+                        disable_info,
+                        prepared: None,
+                    };
+                    let outcome = crate::compat::run_aa_script(&mut aa_backend, &script, enable);
+                    if let Err(err) = &outcome
+                        && let Some(&crate::scan::AccessError::PartialWrite {
+                            address,
+                            written,
+                            total,
+                        }) = err.downcast_ref::<crate::scan::AccessError>()
+                        && !matches!(fatal.borrow().as_ref(), Some(Fatal::PartialWrite { .. }))
+                    {
+                        *fatal.borrow_mut() = Some(Fatal::PartialWrite {
+                            address,
+                            written,
+                            total,
+                            detail: format!("{err:#}"),
+                        });
+                    }
+                    check_fatal(&fatal, &progress)?;
+                    match outcome {
+                        Ok(res) => Ok((true, Some(aa_backend.publish(res)), None)),
+                        Err(err) => {
+                            let is_ro = err.downcast_ref::<crate::scan::AccessError>()
+                                == Some(&crate::scan::AccessError::ReadOnly)
+                                || err.chain().any(|c| {
+                                    c.downcast_ref::<crate::scan::AccessError>()
+                                        == Some(&crate::scan::AccessError::ReadOnly)
+                                });
+                            let msg = if is_ro {
+                                format!("read_only: {err:#}")
+                            } else {
+                                format!("{err:#}")
+                            };
+                            Ok((false, None, Some(msg)))
+                        }
+                    }
+                };
+                host.set(
+                    "autoAssemble",
+                    scope.create_function(
+                        move |lua,
+                              (script, enable, disable_info): (
+                            String,
+                            bool,
+                            Option<mlua::Table>,
+                        )| {
+                            run_aa_closure(lua, script, enable, disable_info)
+                        },
+                    )?,
+                )?;
+                host.set(
+                    "execLuaAA",
+                    scope.create_function(
+                        move |lua, (script, enable, info): (String, bool, Option<mlua::Table>)| {
+                            run_aa_closure(lua, script, enable, info)
+                        },
+                    )?,
                 )?;
                 if writable {
                     if simulate {
@@ -1021,6 +1493,7 @@ impl Table {
             host.set(
                 "enter",
                 scope.create_function(|_, ()| {
+                    allow_mutation()?;
                     stack
                         .borrow_mut()
                         .push(std::mem::take(&mut offline.borrow_mut().aliases));
@@ -1049,6 +1522,7 @@ impl Table {
                 host.set(
                     "assertAA",
                     scope.create_function(|_, (index, check): (usize, usize)| {
+                        allow_mutation()?;
                         let check = plan.assertion(index, check, &mut offline.borrow_mut())?;
                         use crate::compat::plan::ImageAction;
                         if let ImageAction::Symbol(register, forward) = check.action {
@@ -1125,6 +1599,7 @@ impl Table {
                 self.version.parse().ok(),
                 clock.clone(),
             )?;
+            *lua_env_slot.borrow_mut() = Some(env.clone());
             plan.install(&lua, &host, &env).map_err(Error::external)?;
             let hook_fatal = fatal.clone();
             let hook_progress = progress.clone();

@@ -208,6 +208,32 @@ impl<'a> Backend<'a> {
         }
     }
 
+    /// Undo only bytes committed by the current batch, even on cancellation.
+    /// A concurrent change is reported instead of being overwritten.
+    pub(super) fn restore(&self, patch: &crate::compat::AaPatch) -> Result<()> {
+        match self {
+            Self::Image { image, .. } => {
+                let mut image = image.borrow_mut();
+                ensure!(
+                    image.bytes(patch.address, patch.bytes.len()) == Some(patch.bytes.as_slice()),
+                    "Image changed before rollback"
+                );
+                image.to_mut().replace(patch.address, &patch.original)
+            }
+            Self::Live { session, .. } => {
+                ensure!(
+                    session.write_bytes_if_unchanged(
+                        patch.address,
+                        &patch.bytes,
+                        &patch.original
+                    )?,
+                    "Data changed before rollback"
+                );
+                Ok(())
+            }
+        }
+    }
+
     pub(super) fn write_bytes(&self, at: u64, data: &[u8]) -> Result<()> {
         match self {
             Self::Image {
@@ -657,6 +683,42 @@ impl<'a> Backend<'a> {
             .with_context(|| format!("Truncated instruction at {at:X}"))?;
         ensure!(insn.valid, "Invalid instruction at {at:X}");
         Ok(crate::scan::format_ce_disassembly(insn))
+    }
+
+    pub(super) fn module_base(&self, name: &str) -> Result<u64> {
+        match self {
+            Self::Image {
+                image, progress, ..
+            } => {
+                progress.check()?;
+                Ok(image.borrow().module(name)?.base)
+            }
+            Self::Live {
+                session, progress, ..
+            } => {
+                progress.check()?;
+                let base = session.module(name)?.base;
+                progress.check()?;
+                Ok(base)
+            }
+        }
+    }
+
+    pub(super) fn aob_scan_unique_in(&self, module: Option<&str>, pattern: &str) -> Result<u64> {
+        let found = match module {
+            Some(m) => self.aob_module_unique(m, pattern, "")?,
+            None => {
+                let request = Request {
+                    option: 1,
+                    vartype: 8,
+                    low: pattern.to_owned(),
+                    range: 0..u64::MAX,
+                    ..Default::default()
+                };
+                self.aob_unique(request)?
+            }
+        };
+        found.context("AOB pattern not found or ambiguous")
     }
 
     pub(super) fn into_image(self) -> Option<MemoryImage> {

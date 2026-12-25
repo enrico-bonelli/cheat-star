@@ -53,6 +53,7 @@ struct Program<'a> {
     id: u32,
     blocks: Vec<Block<'a>>,
     conditions: Conditions,
+    assembly: Option<&'a str>,
     direct: bool,
     children: Vec<usize>,
     options: crate::EntryOptions,
@@ -246,7 +247,7 @@ impl<'a> Plan<'a> {
                 writable: options.simulate,
                 offline_budget,
                 live_budget,
-                progress,
+                progress: progress.clone(),
                 abort: None,
             })
         } else {
@@ -255,7 +256,7 @@ impl<'a> Plan<'a> {
                 writable: live.is_writable(),
                 offline_budget,
                 live_budget,
-                progress,
+                progress: progress.clone(),
                 abort: None,
             })
         };
@@ -323,6 +324,7 @@ impl<'a> Plan<'a> {
                     .with_context(|| format!("Record #{id} has no script"))?
             };
             let (blocks, mixed) = Script::lua_blocks(source)?;
+            let mut assembly = None;
             let conditions = if local.contains(&(index, id)) {
                 let (layout, conditions) = local_layout(
                     table,
@@ -337,6 +339,33 @@ impl<'a> Plan<'a> {
             } else if mixed {
                 table
                     .image_conditions(source, image.as_mut())
+                    .or_else(|error| {
+                        // When the static record planner cannot represent the program,
+                        // simulate its complete AA stream, including Lua-generated origins.
+                        // Preserve all admission checks for live and local-data records.
+                        let (Some(memory), ConditionError::Rejected(finding)) = (options.image, &error) else {
+                            return Err(error);
+                        };
+                        if !options.simulate || !matches!(finding.code, "unsupported" | "missing_data_origin") {
+                            return Err(error);
+                        }
+                        let eligible = if blocks.is_empty() {
+                            let validation = crate::compat::engine::validate_image_record(memory, source, &progress);
+                            progress.check().map_err(ConditionError::Aborted)?;
+                            validation.is_ok()
+                        } else {
+                            // A preceding Lua block may supply the missing origin.
+                            // The VM checks its actual return value at execution.
+                            blocks.iter().any(|b| b.first_line < finding.line
+                                && (b.phase == Phase::Shared || b.phase == finding.phase))
+                        };
+                        if eligible {
+                            assembly = Some(source);
+                            Ok(Conditions::default())
+                        } else {
+                            Err(error)
+                        }
+                    })
                     .map_err(|error| match error {
                         ConditionError::Rejected(finding) => {
                             let read_only = finding.code == "read_only";
@@ -361,7 +390,10 @@ impl<'a> Plan<'a> {
             };
             total += conditions.steps.len();
             ensure!(
-                group || !blocks.is_empty() || (image.is_some() && !conditions.steps.is_empty()),
+                group
+                    || assembly.is_some()
+                    || !blocks.is_empty()
+                    || (image.is_some() && !conditions.steps.is_empty()),
                 "Record #{id} has no Lua block"
             );
             total += blocks.len();
@@ -375,6 +407,7 @@ impl<'a> Plan<'a> {
                     id,
                     blocks,
                     conditions,
+                    assembly,
                     children,
                     options: flags,
                     direct: requested.contains(&(index, id)),
@@ -391,7 +424,7 @@ impl<'a> Plan<'a> {
     pub fn image_required_by(&self) -> Option<u32> {
         self.programs
             .values()
-            .find(|p| !p.conditions.steps.is_empty())
+            .find(|p| p.assembly.is_some() || !p.conditions.steps.is_empty())
             .map(|p| p.id)
     }
 
@@ -422,6 +455,7 @@ impl<'a> Plan<'a> {
         let all = lua.create_table()?;
         for (&index, program) in &self.programs {
             let actions = lua.create_table()?;
+            actions.set("assembly", program.assembly)?;
             let enable = lua.create_table()?;
             let disable = lua.create_table()?;
             for phase in [Phase::Shared, Phase::Enable, Phase::Disable] {
