@@ -4,8 +4,9 @@
 //! Execution requires both an attached `AccessMode::ReadWrite` session and an
 //! explicit per-session user opt-in (`allow_scripts`), which resets automatically
 //! on disconnect, process switch, read-only downgrade, or table reload.
-use crate::desktop::i18n::tr;
+mod profiler;
 use crate::desktop::{ACCENT, AMBER, MUTED, TEXT, focus_text, primary};
+use crate::desktop::{i18n::tr, settings::LuaTimeout};
 use anyhow::{Context as _, Result, ensure};
 use cheat_star::{
     Entry, EntryOptions, Table,
@@ -30,10 +31,52 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LUA_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const TIMER_PULSE_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_LUA_LOG_LINES: usize = 20;
+
+fn error_banner(ui: &mut Ui, title: &str, message: &str) -> bool {
+    use crate::desktop::i18n::{lua_diagnostic, native_profile_rows, split_native_profile};
+    let (detail, profile) = split_native_profile(message);
+    let text = lua_diagnostic(detail);
+    let (summary, trace) = text.split_once("\nstack traceback:").unwrap_or((&text, ""));
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!("{title}: {summary}"))
+                .color(Color32::LIGHT_RED)
+                .strong(),
+        )
+        .wrap(),
+    );
+    let dismiss = ui
+        .horizontal_wrapped(|ui| {
+            if ui.small_button(tr("Copy error")).clicked() {
+                ui.ctx().copy_text(lua_diagnostic(message));
+            }
+            ui.small_button(tr("Dismiss")).clicked()
+        })
+        .inner;
+    if !profile.is_empty() {
+        egui::CollapsingHeader::new(tr("Native API timings"))
+            .id_salt((title, "profile"))
+            .show(ui, |ui| {
+                ui.label(tr("API | calls | total ms | max ms"));
+                ui.small(tr("μ = mean in ms · % of execution wall time"));
+                ui.add(
+                    egui::Label::new(RichText::new(native_profile_rows(profile)).monospace())
+                        .wrap(),
+                );
+            });
+    }
+    if !trace.is_empty() {
+        egui::CollapsingHeader::new(tr("Lua stack trace"))
+            .id_salt(title)
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(trace.trim()).monospace()).wrap());
+            });
+    }
+    dismiss
+}
 
 /// Entries that present an interactive activation toggle in the table and inspector:
 /// script entries and groups with `moActivateChildrenAsWell` or `moHideChildren`.
@@ -224,6 +267,8 @@ pub(super) struct ScriptRunner {
     active_modal: Option<ActiveUiModal>,
     lua_log: VecDeque<String>,
     timer_error: Option<String>,
+    profiler: profiler::ProfilePanel,
+    lua_timeout: LuaTimeout,
     last_timer_pulse: Option<Instant>,
     pending_pulse: Option<mpsc::Receiver<Result<LivePulseReport>>>,
 }
@@ -252,6 +297,7 @@ impl ScriptRunner {
         self.pending_pulse = None;
         self.last_timer_pulse = None;
         self.timer_error = None;
+        self.profiler = Default::default();
         self.vm_key_to_index.clear();
         self.symbols.clear();
         if let Some(vm) = self.live_vm.take() {
@@ -298,6 +344,16 @@ impl ScriptRunner {
             self.active.clear();
             self.errors.clear();
             self.lua_log.clear();
+        }
+    }
+
+    pub(super) fn set_lua_timeout(&mut self, timeout: LuaTimeout) {
+        if self.lua_timeout != timeout {
+            self.lua_timeout = timeout;
+            if let Some(vm) = &self.live_vm {
+                // A disconnected worker needs no update.
+                let _ = vm.set_command_timeout(timeout.duration());
+            }
         }
     }
 
@@ -546,6 +602,8 @@ impl ScriptRunner {
         let vm_map_snapshot = needs_vm.then(|| snapshot_vm_key_map(table));
         let existing_vm = self.live_vm.clone();
         let job_cancel = Arc::clone(&self.session_cancel);
+        let profiles = self.profiler.history.clone();
+        let lua_timeout = self.lua_timeout.duration();
         let ui_bridge: Option<Arc<dyn UiBridge>> = if needs_vm {
             let wake_ctx = ctx.clone();
             let (bridge, rx) = ui_channel(Some(Box::new(move || wake_ctx.request_repaint())));
@@ -588,6 +646,8 @@ impl ScriptRunner {
                             phase_enable,
                             syms,
                             &mut lua_output,
+                            &profiles,
+                            lua_timeout,
                         )
                     },
                 );
@@ -703,6 +763,8 @@ impl ScriptRunner {
                 Ok(mut outcome) => {
                     let job = self.pending.take().unwrap();
                     if let Some(vm) = outcome.started_vm.take() {
+                        // Preferences can change while the initial job runs.
+                        let _ = vm.set_command_timeout(self.lua_timeout.duration());
                         self.live_vm = Some(vm);
                         if let Some(raw_map) = outcome.started_vm_map.take() {
                             self.vm_key_to_index = raw_map
@@ -1127,17 +1189,15 @@ impl ScriptRunner {
     /// Inspector live Lua output log and timer error banner.
     pub(super) fn output_controls(&mut self, ui: &mut Ui) {
         let mut shown = false;
-        if let Some(err) = self.timer_error.clone() {
+        if let Some(err) = self.timer_error.as_deref() {
             shown = true;
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(
-                    Color32::LIGHT_RED,
-                    RichText::new(format!("{}: {err}", tr("Timer error"))).strong(),
-                );
-                if ui.small_button(tr("Dismiss")).clicked() {
-                    self.timer_error = None;
-                }
-            });
+            if error_banner(ui, tr("Timer error"), err) {
+                self.timer_error = None;
+            }
+        }
+        if !self.profiler.history.is_empty() {
+            shown = true;
+            self.profiler.show(ui);
         }
         if !self.lua_log.is_empty() {
             shown = true;
@@ -1226,16 +1286,10 @@ impl ScriptRunner {
             ui.colored_label(MUTED, badges.join(" · "));
         }
 
-        if let Some(err) = self.errors.get(&key).cloned() {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(
-                    Color32::LIGHT_RED,
-                    RichText::new(format!("{}: {err}", tr("Script error"))).strong(),
-                );
-                if ui.small_button(tr("Dismiss")).clicked() {
-                    self.clear_error(key);
-                }
-            });
+        if let Some(err) = self.errors.get(&key)
+            && error_banner(ui, tr("Script error"), err)
+        {
+            self.clear_error(key);
         }
         needs_consent
     }
@@ -1541,6 +1595,8 @@ fn run_live_step(
     enable: bool,
     symbols: &mut BTreeMap<String, u64>,
     lua_output: &mut Vec<String>,
+    profiles: &cheat_star::lua::LuaProfiles,
+    lua_timeout: Duration,
 ) -> Result<()> {
     let Some(script) = step.script.as_deref() else {
         return Ok(());
@@ -1566,13 +1622,14 @@ fn run_live_step(
             let table = table_snapshot
                 .take()
                 .context("Missing table snapshot for persistent Lua VM")?;
-            let live = PersistentLiveLua::start_cancellable(
+            let live = PersistentLiveLua::start_profiled(
                 table,
                 Arc::clone(session),
                 WritePolicy::CodePatch,
-                LUA_TIMEOUT,
+                lua_timeout,
                 ui_bridge.take(),
                 Some(Arc::clone(cancel_flag)),
+                profiles.clone(),
             )?;
             lua_output.extend(live.init_output().iter().cloned());
             for (k, &v) in live.init_symbols() {
@@ -1619,6 +1676,56 @@ mod tests {
     use super::*;
     use crate::desktop::tests::{click, frame, label};
     use crate::desktop::{App, Editor, style};
+
+    #[test]
+    fn native_profile_copies_while_collapsed_and_expands_in_narrow_panel() {
+        use crate::desktop::i18n::{self, Language};
+        use egui::{Event, OutputCommand, Pos2, RawInput, Rect, vec2};
+
+        let message = "Lua wall time limit exceeded · [ENABLE] #73@2 · elapsed 5001 ms · limit 5000 ms\nstack traceback:\n\tEnable:2\nNative APIs (calls | total ms | max ms)\nliveSleep | 3 | 4999.123 | 2000.000";
+        let ctx = Context::default();
+        style(&ctx);
+        let draw = |events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(330., 480.))),
+                predicted_dt: 0.1,
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                i18n::with_language(Language::Italian, || {
+                    error_banner(ui, "Errore script", message);
+                });
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let press = |text| {
+            let pos = label(&draw(vec![]), text).unwrap_or_else(|| panic!("missing {text}"));
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            draw(pointer(true));
+            draw(pointer(false))
+        };
+        let row = "liveSleep | 3 | 4999.123 | 2000.000";
+        assert!(label(&draw(vec![]), row).is_none());
+        let copied = press("Copia errore");
+        assert!(copied.platform_output.commands.iter().any(|c| matches!(c,
+            OutputCommand::CopyText(t) if t.contains("Enable:2") && t.contains("API native (chiamate") && t.ends_with(row)
+        )));
+        press("Tempi API native");
+        draw(vec![]);
+        assert!(label(&draw(vec![]), row).is_some());
+    }
 
     fn sample_script_table() -> Table {
         Table::parse(
@@ -1695,13 +1802,22 @@ print('C on')
                 thread::sleep(Duration::from_millis(3));
             }
         };
+        runner.set_lua_timeout(serde_json::from_str("3").unwrap());
         runner.toggle(&ctx, &table, 0).unwrap();
         wait(&mut runner);
         assert!(!runner.is_active(a));
         assert!(runner.is_active(b));
         assert_eq!(runner.lua_log, ["start", "B on", "stop"]);
+        let initial = runner.profiler.history.snapshots();
+        assert!(initial.iter().any(|p| p.phase == "initialization"));
+        assert!(initial.iter().all(|p| p.timeout_ms == 3000.));
+        runner.set_lua_timeout(serde_json::from_str("7").unwrap());
         runner.toggle(&ctx, &table, 0).unwrap();
         wait(&mut runner);
+        let updated = runner.profiler.history.snapshots();
+        assert_eq!(updated[0].phase, "timers");
+        assert_eq!(updated[0].timeout_ms, 7000.);
+        assert_eq!(updated[1].timeout_ms, 7000.);
         assert_eq!(runner.lua_log, ["start", "B on", "stop", "start", "stop"]);
 
         runner.symbols.insert("old".into(), 1);
@@ -2485,6 +2601,7 @@ assert(1000, DE AD BE EF)
         assert!(doc.collapsed[0], "failed group must stay collapsed");
         assert!(doc.scripts.error(doc.table.entries[0].key()).is_some());
         assert!(label(&out, "Error").is_some());
+        assert!(label(&out, "Copy error").is_some());
         assert!(label(&out, "Dismiss").is_some());
         click(&ctx, &mut app, "Dismiss");
         assert!(

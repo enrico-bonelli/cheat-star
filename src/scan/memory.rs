@@ -1,12 +1,18 @@
 //! A bounded read-only view over readable mappings.
 use super::{AccessError, Kind, MemoryImage, Session, Source};
 use anyhow::{Context, Result, ensure};
-use std::{fs::File, ops::Range, os::unix::fs::FileExt};
+use std::{
+    fs::File,
+    ops::Range,
+    os::unix::fs::FileExt,
+    time::{Duration, Instant},
+};
 
 pub const ROW_BYTES: usize = 16;
 pub const VIEW_BYTES: usize = 12 * ROW_BYTES;
 pub const MAX_READ: usize = 1024 * 1024;
 const MAX_AVAILABLE_READ: usize = 65536;
+const READ_MAP_TTL: Duration = Duration::from_millis(250);
 
 /// A snapshot from one refresh. Keep the readable intervals distinct, even
 /// when two mappings are adjacent. A value must fit in one mapping.
@@ -16,27 +22,75 @@ pub struct MemoryPage {
     readable: Vec<Range<usize>>,
 }
 
-/// Check whether `[start, end)` is contiguously covered by one or more adjacent
-/// sorted readable mappings (`prev.end == next.start`, with no gaps or excluded
-/// mappings in between).
-fn contiguously_covered(spans: impl IntoIterator<Item = Range<u64>>, start: u64, end: u64) -> bool {
-    let mut cursor = start;
-    for span in spans {
-        if span.end <= cursor {
-            continue;
-        }
-        if span.start > cursor {
-            return false;
-        }
-        cursor = span.end.min(end);
-        if cursor == end {
-            return true;
+/// Merge adjacent sorted readable mappings (`prev.end == next.start`), keeping
+/// `/dev/*`, `[vvar*]`, and non-readable mappings excluded via `super::readable`.
+fn merged_readable_spans(maps: &str) -> Vec<Range<u64>> {
+    let mut merged: Vec<Range<u64>> = Vec::new();
+    for region in super::readable(maps) {
+        if let Some(last) = merged.last_mut()
+            && last.end == region.span.start
+        {
+            last.end = region.span.end;
+        } else {
+            merged.push(region.span);
         }
     }
-    false
+    merged
+}
+
+fn span_covers(spans: &[Range<u64>], start: u64, end: u64) -> bool {
+    let idx = spans.partition_point(|r| r.end <= start);
+    spans
+        .get(idx)
+        .is_some_and(|r| r.start <= start && end <= r.end)
+}
+
+fn span_end_at(spans: &[Range<u64>], address: u64) -> Option<u64> {
+    let idx = spans.partition_point(|r| r.end <= address);
+    spans.get(idx).filter(|r| r.start <= address).map(|r| r.end)
 }
 
 impl Session {
+    pub(super) fn invalidate_read_maps(&self) {
+        *self.read_maps.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn cached_read_covers(&self, start: u64, end: u64) -> bool {
+        let guard = self.read_maps.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|(loaded, _)| loaded.elapsed() < READ_MAP_TTL)
+            .is_some_and(|(_, spans)| span_covers(spans, start, end))
+    }
+
+    fn refresh_read_maps_covers(&self, start: u64, end: u64) -> Result<bool> {
+        self.process.check()?;
+        let loaded = Instant::now();
+        let maps = self.process.maps()?;
+        let spans = merged_readable_spans(&maps);
+        let covered = span_covers(&spans, start, end);
+        *self.read_maps.lock().unwrap_or_else(|e| e.into_inner()) = Some((loaded, spans));
+        Ok(covered)
+    }
+
+    fn cached_read_span_end(&self, address: u64) -> Option<u64> {
+        let guard = self.read_maps.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|(loaded, _)| loaded.elapsed() < READ_MAP_TTL)
+            .and_then(|(_, spans)| span_end_at(spans, address))
+    }
+
+    fn refresh_read_maps_span_end(&self, address: u64) -> Result<Option<u64>> {
+        self.process.check()?;
+        let loaded = Instant::now();
+        let maps = self.process.maps()?;
+        let spans = merged_readable_spans(&maps);
+        let span_end = span_end_at(&spans, address);
+        *self.read_maps.lock().unwrap_or_else(|e| e.into_inner()) = Some((loaded, spans));
+        Ok(span_end)
+    }
+
     pub fn memory_page(&self, start: u64) -> Result<MemoryPage> {
         self.memory_window(start, VIEW_BYTES)
     }
@@ -65,14 +119,15 @@ impl Session {
             .checked_add(count as u64)
             .context("Address overflow")?;
         ensure!(address != 0, AccessError::Missing(address));
-        self.process.check()?;
-        let maps = self.process.maps()?;
-        let mapped = contiguously_covered(super::readable(&maps).map(|r| r.span), address, end);
-        ensure!(mapped, AccessError::Missing(address));
+        let covered =
+            self.cached_read_covers(address, end) || self.refresh_read_maps_covers(address, end)?;
+        ensure!(covered, AccessError::Missing(address));
         let mut buffer = vec![0u8; count];
-        Source::fill(&self.memory, &mut buffer, address)
-            .map_err(|e| super::access::classify_at(e.into(), address))?;
-        self.process.check()?;
+        if let Err(err) = Source::fill(&self.memory, &mut buffer, address) {
+            self.invalidate_read_maps();
+            self.process.check()?;
+            return Err(super::access::classify_at(err.into(), address));
+        }
         Ok(buffer)
     }
 
@@ -84,17 +139,29 @@ impl Session {
         if address == 0 {
             return Ok(None);
         }
-        self.process.check()?;
-        let maps = self.process.maps()?;
-        let Some(region) = super::readable(&maps).find(|r| r.span.contains(&address)) else {
-            self.process.check()?;
-            return Ok(None);
+        let span_end = match self.cached_read_span_end(address) {
+            Some(end) => end,
+            None => match self.refresh_read_maps_span_end(address)? {
+                Some(end) => end,
+                None => return Ok(None),
+            },
         };
-        let len = (region.span.end - address).min(cap as u64) as usize;
+        let len = (span_end - address).min(cap as u64) as usize;
         let mut buffer = vec![0u8; len];
-        Source::fill(&self.memory, &mut buffer, address)
-            .map_err(|e| super::access::classify_at(e.into(), address))?;
-        self.process.check()?;
+        if Source::fill(&self.memory, &mut buffer, address).is_err() {
+            self.invalidate_read_maps();
+            self.process.check()?;
+            let Some(fresh_end) = self.refresh_read_maps_span_end(address)? else {
+                return Ok(None);
+            };
+            let fresh_len = (fresh_end - address).min(cap as u64) as usize;
+            buffer.resize(fresh_len, 0);
+            if let Err(err) = Source::fill(&self.memory, &mut buffer, address) {
+                self.invalidate_read_maps();
+                self.process.check()?;
+                return Err(super::access::classify_at(err.into(), address));
+            }
+        }
         Ok(Some(buffer))
     }
 
@@ -303,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn contiguously_covered_accepts_adjacent_readable_mappings_and_rejects_gaps_or_devices() {
+    fn merged_readable_spans_accepts_adjacent_readable_mappings_and_rejects_gaps_or_devices() {
         let maps = "\
 1000-2000 rw-p 0 00:00 0
 2000-3000 r--p 0 00:00 0
@@ -313,18 +380,34 @@ mod tests {
 6000-7000 rw-p 0 00:00 1 /dev/example
 7000-8000 rw-p 0 00:00 0
 9000-a000 rw-p 0 00:00 0";
-        let spans = || crate::scan::readable(maps).map(|r| r.span);
+        let spans = merged_readable_spans(maps);
+        assert_eq!(
+            spans,
+            vec![
+                0x1000..0x4000,
+                0x5000..0x6000,
+                0x7000..0x8000,
+                0x9000..0xa000
+            ]
+        );
         // Single mapping and multi-mapping contiguous readable spans succeed.
-        assert!(contiguously_covered(spans(), 0x1000, 0x1008));
-        assert!(contiguously_covered(spans(), 0x1ffc, 0x2004));
-        assert!(contiguously_covered(spans(), 0x1ffc, 0x3004));
-        assert!(contiguously_covered(spans(), 0x1000, 0x4000));
+        assert!(span_covers(&spans, 0x1000, 0x1008));
+        assert!(span_covers(&spans, 0x1ffc, 0x2004));
+        assert!(span_covers(&spans, 0x1ffc, 0x3004));
+        assert!(span_covers(&spans, 0x1000, 0x4000));
         // Crossing into ---p, /dev/*, or a gap is rejected.
-        assert!(!contiguously_covered(spans(), 0x3ffc, 0x4004));
-        assert!(!contiguously_covered(spans(), 0x3ffc, 0x5004));
-        assert!(!contiguously_covered(spans(), 0x5ffc, 0x6004));
-        assert!(!contiguously_covered(spans(), 0x5ffc, 0x7004));
-        assert!(!contiguously_covered(spans(), 0x7ffc, 0x9004));
-        assert!(!contiguously_covered(spans(), 0x0ffc, 0x1004));
+        assert!(!span_covers(&spans, 0x3ffc, 0x4004));
+        assert!(!span_covers(&spans, 0x3ffc, 0x5004));
+        assert!(!span_covers(&spans, 0x5ffc, 0x6004));
+        assert!(!span_covers(&spans, 0x5ffc, 0x7004));
+        assert!(!span_covers(&spans, 0x7ffc, 0x9004));
+        assert!(!span_covers(&spans, 0x0ffc, 0x1004));
+        // span_end_at resolves mapped addresses and rejects boundaries/holes.
+        assert_eq!(span_end_at(&spans, 0x1000), Some(0x4000));
+        assert_eq!(span_end_at(&spans, 0x3fff), Some(0x4000));
+        assert_eq!(span_end_at(&spans, 0x4000), None);
+        assert_eq!(span_end_at(&spans, 0x6000), None);
+        assert_eq!(span_end_at(&spans, 0x9500), Some(0xa000));
+        assert_eq!(span_end_at(&spans, 0xa000), None);
     }
 }

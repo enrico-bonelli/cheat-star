@@ -649,6 +649,9 @@ impl App {
         {
             self.error = None;
         }
+        if let Some(doc) = &mut self.doc {
+            doc.scripts.set_lua_timeout(self.settings.lua_timeout());
+        }
         self.poll_consent_and_after_write(&ctx);
         if !self.closing
             && ctx.input(|i| i.viewport().close_requested())

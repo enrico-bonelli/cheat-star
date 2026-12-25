@@ -44,6 +44,24 @@ impl Default for Layout {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct LuaTimeout(u64);
+
+impl Default for LuaTimeout {
+    fn default() -> Self {
+        Self(5)
+    }
+}
+
+impl LuaTimeout {
+    const RANGE: std::ops::RangeInclusive<u64> = 1..=60;
+
+    pub(super) fn duration(self) -> Duration {
+        Duration::from_secs(self.0)
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
@@ -55,6 +73,7 @@ struct Preferences {
     restore_layout: bool,
     layout: Layout,
     limit_mib: usize,
+    lua_timeout_secs: LuaTimeout,
 }
 
 impl Default for Preferences {
@@ -67,6 +86,7 @@ impl Default for Preferences {
             restore_layout: true,
             layout: Layout::default(),
             limit_mib: 512,
+            lua_timeout_secs: LuaTimeout::default(),
         }
     }
 }
@@ -75,6 +95,9 @@ impl Preferences {
     fn read(path: &Path) -> Result<Self> {
         let mut prefs: Self = read_json(path, MAX_CONFIG)?;
         prefs.limit_mib = prefs.limit_mib.clamp(1, 4096);
+        if !LuaTimeout::RANGE.contains(&prefs.lua_timeout_secs.0) {
+            prefs.lua_timeout_secs = LuaTimeout::default();
+        }
         if !prefs.restore_layout {
             prefs.layout = Layout::default();
         }
@@ -249,6 +272,10 @@ impl Settings {
         self.prefs.language = language;
     }
 
+    pub(super) fn lua_timeout(&self) -> LuaTimeout {
+        self.prefs.lua_timeout_secs
+    }
+
     pub fn language(&self) -> Language {
         self.prefs.language
     }
@@ -406,6 +433,15 @@ impl App {
                             .range(1..=4096)
                             .suffix(" MiB"),
                     );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(tr("Lua timeout"));
+                    ui.add(egui::DragValue::new(&mut prefs.lua_timeout_secs.0)
+                        .range(LuaTimeout::RANGE).suffix(" s"))
+                        .on_hover_text(tr("Applies to the next Lua command or timer pulse. Dialog waits are excluded."));
+                    if ui.small_button(tr("Default")).clicked() {
+                        prefs.lua_timeout_secs = LuaTimeout::default();
+                    }
                 });
                 ui.separator();
                 if ui

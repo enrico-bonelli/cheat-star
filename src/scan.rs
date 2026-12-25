@@ -133,6 +133,7 @@ impl Process {
             mode,
             write_policy: WritePolicy::default(),
             watch_maps: Default::default(),
+            read_maps: Default::default(),
             remote_allocations: Default::default(),
             named_allocations: Default::default(),
             freed_named_allocations: Default::default(),
@@ -370,13 +371,14 @@ impl Progress {
         use std::sync::atomic::Ordering::SeqCst;
         self.cancelled.store(true, SeqCst);
     }
+    pub(crate) fn external_cancelled(&self) -> bool {
+        self.external_cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+    }
     pub fn cancelled(&self) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
-        if self
-            .external_cancel
-            .as_ref()
-            .is_some_and(|c| c.load(SeqCst))
-        {
+        if self.external_cancelled() {
             return true;
         }
         if self.cancelled.load(SeqCst) {
@@ -519,6 +521,7 @@ pub struct Session {
     mode: AccessMode,
     write_policy: WritePolicy,
     watch_maps: std::sync::Mutex<Option<std::sync::Arc<resolve::WatchMaps>>>,
+    read_maps: std::sync::Mutex<Option<(std::time::Instant, Vec<Range<u64>>)>>,
     remote_allocations: std::sync::Mutex<remote::RemoteAllocBudget>,
     named_allocations:
         std::sync::Mutex<std::collections::BTreeMap<String, remote::RemoteAllocation>>,

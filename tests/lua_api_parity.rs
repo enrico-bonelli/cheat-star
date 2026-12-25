@@ -1228,3 +1228,29 @@ fn step9_valutazione_finding_7_direct_memory_browser_alias_reports_virtual_ui() 
         .expect("virtual_ui report must be populated when firing events on MemoryBrowser");
     assert_eq!(ui.events, 1);
 }
+
+#[test]
+fn patch_code_allows_large_trampoline_guard_span_and_rejects_u64_overflow() {
+    let img = demo_image();
+    let run = table(
+        r#"
+        -- Large PE module guard range (90 MiB > MAX_REMOTE_SIZE) must succeed:
+        -- the guard span only performs RIP range comparisons and allocates zero bytes.
+        assert(patchCode(0x1000, '55 48 89 E5', '90 90 90 90', 0x7FF600000000, 90 * 1024 * 1024) == true)
+        local b1, b2, b3, b4 = readBytes(0x1000, 4)
+        assert(b1 == 0x90 and b2 == 0x90 and b3 == 0x90 and b4 == 0x90)
+
+        -- Overflowing tramp_addr + tramp_size must still fail cleanly with Trampoline address overflow.
+        local okOv, errOv = pcall(patchCode, 0x1000, '90 90 90 90', '55 48 89 E5', 'FFFFFFFFFFFFF000', 0x2000)
+        assert(not okOv and tostring(errOv):find('Trampoline address overflow', 1, true), tostring(errOv))
+        print('patchcode-guard-ok')
+    "#,
+    )
+    .run_lua_with_options(Session {
+        image: Some(&img),
+        simulate: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(run.output, ["patchcode-guard-ok"]);
+}

@@ -152,9 +152,9 @@ if host.extendedStdlib then
   })
 end
 env._G = env
-local function checked(...)
-  host.check()
-  return ...
+local function checked(ok, ...)
+  host.check(not ok and (...))
+  return ok, ...
 end
 env.pcall = function(...) return checked(pcall(...)) end
 env.xpcall = function(...) return checked(xpcall(...)) end
@@ -415,7 +415,7 @@ if host.width then
   env.getModuleSize = function(name) return host.moduleSize(name) end
   env.targetIs64Bit = function() return host.width == 8 end
   env.readString = function(address, limit, wide)
-    local at = env.getAddressSafe(address)
+    local at = math.type(address) == 'integer' and address or env.getAddressSafe(address)
     if not at or at <= 0 then return nil end
     return host.text(at, limit or 50, not not wide)
   end
@@ -584,22 +584,33 @@ if host.debugSetBreakpoint then
 end
 
 if host.width or host.localBytes then
-  local integer = math.tointeger
+  local integer, mtype = math.tointeger, math.type
   local unpack, byte = string.unpack, string.byte
+  local hostBytes, hostLocalBytes = host.bytes, host.localBytes
   local function bytes(address, count)
-    if host.localBytes then
+    if readOwner == nil and not hostLocalBytes and mtype(address) == 'integer' then
+      if address <= 0 then return nil end
+      return hostBytes(address, count)
+    end
+    if hostLocalBytes then
       local cycle = readOwner and readOwner.cycle
       if not cycle or cycle.closed or not cycle.localLine or type(address) ~= 'string' then return nil end
       if type(count) ~= 'number' or not integer(count) then error('Expected integer byte count', 3) end
-      return host.localBytes(readOwner.index, cycle.localLine, address, count)
+      return hostLocalBytes(readOwner.index, cycle.localLine, address, count)
     end
     local at = env.getAddressSafe(address)
     if not at or at <= 0 then return nil end
-    return host.bytes(at, count)
+    return hostBytes(at, count)
   end
   local function scalar(width, format, signedFormat)
     return function(address, signed)
-      local data = bytes(address, width)
+      local data
+      if readOwner == nil and not hostLocalBytes and mtype(address) == 'integer' then
+        if address <= 0 then return nil end
+        data = hostBytes(address, width)
+      else
+        data = bytes(address, width)
+      end
       if not data then return nil end
       return (unpack(signed and signedFormat or format, data))
     end
@@ -787,7 +798,7 @@ local function makeRecord(row, index, nested)
         success, err = callAs(nil, row.OnValueChanged, record, old, result)
       end
       notifying = false
-      host.check()
+      host.check(not success and err)
       if not success then error(err, 0) end
     end
     if numerical then return tonumber(decimal or result) end
@@ -933,7 +944,7 @@ invoke = function(owner, callback, sender, event)
   end)
   env.memrec, env.syntaxcheck, current = caller, syntax, previous
   host.leave()
-  host.check()
+  host.check(not ok and result)
   if not ok or scope.failure then
     scope.raise(event..' ('..origin(owner)..')', result)
   end
@@ -978,7 +989,7 @@ local function execute(index, wanted)
       if program.localData then cycle.localLine = part.line end
       ok, result = callAs(current, part.run)
     end
-    host.check()
+    host.check(not ok and result)
     if not ok or scope.failure then scope.raise(part.label, result) end
     if result ~= nil then
       if not host.execLuaAA then
@@ -1001,7 +1012,7 @@ end
 local function notify(target, key, stage, ...)
   local owner, prior = scope.owner(target, key), scope.failure
   local ok, result = callAs(owner, target[key], ...)
-  host.check()
+  host.check(not ok and result)
   if not ok or scope.failure ~= prior then
     local source = owner and (' ('..origin(owner)..')') or ''
     local frame = key..stage..source
@@ -1059,7 +1070,7 @@ local function perform(index, wanted, callerID, callerIndex, changed)
   local ok, err = pcall(executeTree, index, wanted, changed)
   local veto = ok and err
   if veto then ok=false end
-  host.check()
+  host.check(not ok and err)
   env.memrec, env.syntaxcheck = record, false
   if ok then
     row.Active = wanted
@@ -1078,7 +1089,7 @@ local function perform(index, wanted, callerID, callerIndex, changed)
     -- Post hooks must see the failed state, but cannot replace its cause.
     local primary = scope.failure or tostring(err)
     local notified, secondary = pcall(post)
-    host.check()
+    host.check(not notified and secondary)
     if not notified and secondary ~= primary then
       primary = primary..'\nAlso failed: '..tostring(secondary)
     end
@@ -1152,7 +1163,7 @@ change = function(index, wanted, internal, changed)
     pcall(scope.close, cycle)
   end
   path[depth], busy[index], depth = nil, nil, depth-1
-  host.check()
+  host.check(not ok and result)
   if depth == 0 and started then
     if not ok or not result or scope.failure then rollbackStarts() end
     started = nil
@@ -1260,7 +1271,7 @@ if host.persistentLive then
       for _, tab in ipairs(host.init or {}) do
         chunks = chunks + 1
         local ok, err = pcall(tab.run)
-        host.check()
+        host.check(not ok and err)
         if not ok or scope.failure then scope.raise('Table block at line '..tab.line, err) end
       end
       scope.check()

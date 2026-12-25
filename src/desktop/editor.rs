@@ -674,7 +674,11 @@ impl Editor {
                 );
             }
             if let Some(err) = script_err {
-                ui.colored_label(Color32::LIGHT_RED, err);
+                let (detail, _) = i18n::split_native_profile(&err);
+                let summary = detail
+                    .split_once("\nstack traceback:")
+                    .map_or(detail, |(text, _)| text);
+                ui.colored_label(Color32::LIGHT_RED, i18n::lua_diagnostic(summary));
             }
         });
     }

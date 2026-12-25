@@ -3,7 +3,9 @@
 use super::{
     Backend, Fatal, MAX_SYMBOLS, WriteReport, check_fatal, clock, compile, environment,
     host::{HostContext, install_common_host},
-    lookup, lua_error_is_read_only, records, vm,
+    lookup, lua_error_is_read_only,
+    profile::{HostApi, LuaProfile, LuaProfiles, NativeProfile, ThreadCpu, ms},
+    records, vm,
 };
 use crate::{
     Table,
@@ -310,10 +312,159 @@ pub struct LivePulseReport {
 }
 
 const MAX_LIVE_PROMPTS_PER_CMD: usize = 64;
+const HOOK_INTERVAL: u32 = 1000;
+const HOOK_BUDGET: u32 = 10_000;
+
+struct RunCounters {
+    remaining: Cell<u32>,
+    native: NativeProfile,
+    profiles: LuaProfiles,
+    sleep: Cell<(u64, Duration)>,
+}
+
+impl RunCounters {
+    fn new(profiles: LuaProfiles) -> Self {
+        Self {
+            profiles,
+            remaining: Cell::new(HOOK_BUDGET),
+            native: NativeProfile::default(),
+            sleep: Cell::default(),
+        }
+    }
+
+    fn reset(&self) {
+        self.remaining.set(HOOK_BUDGET);
+        self.native.reset();
+        self.sleep.set((0, Duration::ZERO));
+    }
+}
+
+// Use the watchdog's start instant and mark the handoff to Lua before calling it.
+struct RunTiming<'a> {
+    start: Instant,
+    timeout: Duration,
+    preparation: Duration,
+    cpu_start: Option<ThreadCpu>,
+    counters: &'a RunCounters,
+}
+
+impl<'a> RunTiming<'a> {
+    fn enter(start: Instant, timeout: Duration, counters: &'a RunCounters) -> Self {
+        Self {
+            start,
+            timeout,
+            preparation: start.elapsed(),
+            cpu_start: ThreadCpu::now(),
+            counters,
+        }
+    }
+
+    fn finish(
+        self,
+        phase: impl std::fmt::Display,
+        progress: &Progress,
+        reason: Option<&Fatal>,
+        failed: bool,
+    ) -> Arc<LuaProfile> {
+        let cpu = self.cpu_start.and_then(ThreadCpu::elapsed);
+        let split = cpu.and_then(|c| c.split);
+        let elapsed = self.start.elapsed();
+        let paused = progress
+            .deadline()
+            .map(|end| {
+                end.saturating_duration_since(self.start)
+                    .saturating_sub(self.timeout)
+            })
+            .unwrap_or_default();
+        let wall = elapsed.saturating_sub(self.preparation);
+        let (sleep_calls, sleep) = self.counters.sleep.get();
+        let outcome = match reason {
+            Some(Fatal::WallTime) => "timeout",
+            Some(Fatal::InstructionLimit) => "instruction_limit",
+            Some(Fatal::Cancelled) => "cancelled",
+            Some(Fatal::PartialWrite { .. }) => "partial_write",
+            None if failed => "error",
+            None => "ok",
+        };
+        self.counters.profiles.push(LuaProfile {
+            phase: phase.to_string(),
+            outcome,
+            elapsed_ms: ms(elapsed),
+            timeout_ms: ms(self.timeout),
+            execution_wall_ms: ms(wall),
+            execution_cpu_ms: cpu.map(|c| ms(c.total)),
+            execution_cpu_user_ms: split.map(|c| ms(c.user)),
+            execution_cpu_kernel_ms: split.map(|c| ms(c.kernel)),
+            preparation_ms: ms(self.preparation),
+            ui_wait_ms: ms(paused),
+            sleep_calls,
+            sleep_ms: ms(sleep),
+            estimated_instructions: (HOOK_BUDGET - self.counters.remaining.get()) * HOOK_INTERVAL,
+            apis: self.counters.native.rows(wall),
+        })
+    }
+}
+
+impl LuaProfile {
+    fn describe(&self, reason: &Fatal) -> String {
+        let phase = &self.phase;
+        let calls = self.sleep_calls;
+        let instructions = self.estimated_instructions;
+        let estimate = if instructions == 0 {
+            format!("<{HOOK_INTERVAL}")
+        } else {
+            format!("~{instructions}")
+        };
+        let mut text = format!(
+            "{} · {phase} · elapsed {} ms · limit {} ms",
+            reason.message(),
+            self.elapsed_ms as u64,
+            self.timeout_ms as u64
+        );
+        if self.ui_wait_ms > 0. {
+            text.push_str(&format!(
+                " · UI wait {} ms · counted {} ms",
+                self.ui_wait_ms as u64,
+                (self.elapsed_ms - self.ui_wait_ms) as u64
+            ));
+        }
+        text.push_str(&format!(
+            " · preparation {} ms · execution {} ms · sleep {} ms · sleep calls {calls} · instructions {estimate}",
+            self.preparation_ms as u64,
+            (self.execution_wall_ms-self.ui_wait_ms) as u64,
+            self.sleep_ms as u64,
+        ));
+        if matches!(reason, Fatal::InstructionLimit) {
+            text.push_str(&format!(
+                " · instruction limit {}",
+                HOOK_BUDGET * HOOK_INTERVAL
+            ));
+        }
+        if let Some(cpu) = self.execution_cpu_ms {
+            text.push_str(&format!(" · execution CPU {cpu:.3} ms"));
+        }
+        if let (Some(user), Some(kernel)) =
+            (self.execution_cpu_user_ms, self.execution_cpu_kernel_ms)
+        {
+            text.push_str(&format!(
+                " · CPU user {user:.3} ms · CPU kernel {kernel:.3} ms"
+            ));
+        }
+        text
+    }
+}
+
+fn terminal_reason(fatal: &RefCell<Option<Fatal>>, progress: &Progress) -> Option<Fatal> {
+    fatal
+        .borrow()
+        .clone()
+        .or_else(|| progress.cancelled().then(|| Fatal::stop_reason(progress)))
+}
 
 type NotifyCallback = Box<dyn FnOnce() + Send>;
 
 enum WorkerCmd {
+    SetTimeout(Duration),
     ExecuteEntry {
         index: usize,
         enable: bool,
@@ -349,6 +500,7 @@ pub struct PersistentLiveLua {
     ui_bridge: Option<Arc<dyn UiBridge>>,
     init_output: Vec<String>,
     init_symbols: BTreeMap<String, u64>,
+    profiles: LuaProfiles,
 }
 
 impl PersistentLiveLua {
@@ -375,6 +527,28 @@ impl PersistentLiveLua {
         ui_bridge: Option<Arc<dyn UiBridge>>,
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
+        Self::start_profiled(
+            table,
+            session,
+            write_policy,
+            timeout,
+            ui_bridge,
+            cancel_flag,
+            LuaProfiles::default(),
+        )
+    }
+
+    /// Retain the supplied history even if initialization returns an error.
+    pub fn start_profiled(
+        table: Table,
+        session: Arc<LiveSession>,
+        write_policy: WritePolicy,
+        timeout: Duration,
+        ui_bridge: Option<Arc<dyn UiBridge>>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        profiles: LuaProfiles,
+    ) -> Result<Self> {
+        let worker_profiles = profiles.clone();
         let pid = session.process().pid;
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (init_tx, init_rx) = mpsc::channel();
@@ -399,6 +573,7 @@ impl PersistentLiveLua {
                     Arc::clone(&worker_timers),
                     worker_changes,
                     worker_shutdown,
+                    worker_profiles,
                     init_tx,
                     cmd_rx,
                 );
@@ -422,7 +597,11 @@ impl PersistentLiveLua {
                         }
                         drop(cmd_tx);
                         let _ = handle.join();
-                        return Err(anyhow!("Persistent live Lua startup cancelled"));
+                        // Prefer the worker's measured startup diagnostic if available.
+                        if let Ok(Err(err)) = init_rx.try_recv() {
+                            return Err(err);
+                        }
+                        return Err(anyhow!("Lua execution cancelled · initialization"));
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -441,7 +620,12 @@ impl PersistentLiveLua {
             ui_bridge,
             init_output: init.output,
             init_symbols: init.symbols,
+            profiles,
         })
+    }
+
+    pub fn profiles(&self) -> &LuaProfiles {
+        &self.profiles
     }
 
     pub fn init_output(&self) -> &[String] {
@@ -466,6 +650,16 @@ impl PersistentLiveLua {
     /// Lock-free count of currently armed real-time timers.
     pub fn active_timers(&self) -> usize {
         self.active_timers.load(Relaxed)
+    }
+
+    /// Queue a timeout change without interrupting the active command.
+    /// Commands already submitted keep their deadline and instruction budget.
+    pub fn set_command_timeout(&self, timeout: Duration) -> Result<()> {
+        ensure!(
+            !timeout.is_zero() && Instant::now().checked_add(timeout).is_some(),
+            "Invalid Lua command timeout"
+        );
+        self.send_cmd(WorkerCmd::SetTimeout(timeout))
     }
 
     /// Execute `[ENABLE]` or `[DISABLE]` for `table.entries[index]` synchronously.
@@ -686,6 +880,7 @@ fn worker_main(
     active_timers: Arc<AtomicUsize>,
     entry_changes: Arc<Mutex<BTreeMap<usize, bool>>>,
     shutdown_flag: Arc<AtomicBool>,
+    profiles: LuaProfiles,
     init_tx: mpsc::Sender<Result<InitOutcome>>,
     cmd_rx: mpsc::Receiver<WorkerCmd>,
 ) {
@@ -743,7 +938,7 @@ fn worker_main(
     let copied = Cell::new(0usize);
     let ui_prompts = Cell::new(0usize);
     let lua_env_slot: RefCell<Option<mlua::Table>> = RefCell::new(None);
-    let hook_budget = Rc::new(Cell::new(2000_u32));
+    let counters = Rc::new(RunCounters::new(profiles));
     let writable = backend.is_writable(false);
 
     let ctx = HostContext {
@@ -766,27 +961,27 @@ fn worker_main(
         simulate: false,
         extended: true,
         run_start,
+        sleep_stats: Some(&counters.sleep),
     };
 
     let _ = lua.scope(|scope| -> mlua::Result<()> {
         let host = lua.create_table()?;
         host.set("persistentLive", true)?;
-        host.set(
-            "recordState",
-            lua.create_function(move |_, (index, active): (usize, bool)| {
-                entry_changes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(index, active);
-                Ok(())
-            })?,
-        )?;
-        install_common_host(&lua, scope, &host, ctx)?;
-        host.set("dependency", lua.create_function(|_, ()| Ok(()))?)?;
-        host.set(
-            "bind",
-            lua.create_function(|_, (_i, _p): (usize, usize)| Ok(()))?,
-        )?;
+        let api = HostApi {
+            host: &host,
+            scope,
+            profile: Some(&counters.native),
+        };
+        api.bind("recordState", move |_, (index, active): (usize, bool)| {
+            entry_changes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(index, active);
+            Ok(())
+        })?;
+        install_common_host(&api, ctx)?;
+        api.bind("dependency", |_, ()| Ok(()))?;
+        api.bind("bind", |_, (_i, _p): (usize, usize)| Ok(()))?;
         host.set("hotkeySlots", lua.create_table()?)?;
         let programs_tbl = lua.create_table()?;
         host.set("programs", programs_tbl.clone())?;
@@ -796,114 +991,108 @@ fn worker_main(
             let prompt_fatal = fatal.clone();
             let prompt_progress = progress.clone();
             let prompt_count = &ui_prompts;
-            host.set(
+            api.bind(
                 "uiPrompt",
-                scope.create_function(
-                    move |lua,
-                          (kind, a1, a2, a3, a4): (
-                        String,
-                        mlua::Value,
-                        mlua::Value,
-                        mlua::Value,
-                        mlua::Value,
-                    )| {
-                        check_fatal(&prompt_fatal, &prompt_progress)?;
-                        let prompt = match kind.as_str() {
-                            "input" => UiPrompt::InputQuery {
-                                caption: lua_val_to_string(a1),
-                                prompt: lua_val_to_string(a2),
-                                default_value: lua_val_to_string(a3),
-                            },
-                            "message" => {
-                                let title = lua_val_to_string(a1);
-                                let message = lua_val_to_string(a2);
-                                let dlg_kind = match a3 {
-                                    mlua::Value::Integer(n) => u32::try_from(n).unwrap_or(2),
-                                    mlua::Value::Number(n) => n as u32,
-                                    _ => 2,
-                                };
-                                let mut buttons = Vec::new();
-                                if let mlua::Value::Table(tbl) = a4 {
-                                    for b in tbl.sequence_values::<String>() {
-                                        buttons.push(b?);
-                                    }
-                                }
-                                if buttons.is_empty() {
-                                    buttons.push("ok".to_owned());
-                                }
-                                UiPrompt::MessageDialog {
-                                    title,
-                                    message,
-                                    kind: dlg_kind,
-                                    buttons,
+                move |lua,
+                      (kind, a1, a2, a3, a4): (
+                    String,
+                    mlua::Value,
+                    mlua::Value,
+                    mlua::Value,
+                    mlua::Value,
+                )| {
+                    check_fatal(&prompt_fatal, &prompt_progress)?;
+                    let prompt = match kind.as_str() {
+                        "input" => UiPrompt::InputQuery {
+                            caption: lua_val_to_string(a1),
+                            prompt: lua_val_to_string(a2),
+                            default_value: lua_val_to_string(a3),
+                        },
+                        "message" => {
+                            let title = lua_val_to_string(a1);
+                            let message = lua_val_to_string(a2);
+                            let dlg_kind = match a3 {
+                                mlua::Value::Integer(n) => u32::try_from(n).unwrap_or(2),
+                                mlua::Value::Number(n) => n as u32,
+                                _ => 2,
+                            };
+                            let mut buttons = Vec::new();
+                            if let mlua::Value::Table(tbl) = a4 {
+                                for b in tbl.sequence_values::<String>() {
+                                    buttons.push(b?);
                                 }
                             }
-                            "selection" => {
-                                let title = lua_val_to_string(a1);
-                                let caption = lua_val_to_string(a2);
-                                let mut items = Vec::new();
-                                if let mlua::Value::Table(tbl) = a3 {
-                                    for item in tbl.sequence_values::<String>() {
-                                        items.push(item?);
-                                    }
-                                }
-                                UiPrompt::SelectionList {
-                                    title,
-                                    caption,
-                                    items,
-                                }
+                            if buttons.is_empty() {
+                                buttons.push("ok".to_owned());
                             }
-                            "read_clipboard" => UiPrompt::ReadClipboard,
-                            "write_clipboard" => UiPrompt::WriteClipboard(lua_val_to_string(a1)),
-                            other => {
-                                return Err(Error::runtime(format!(
-                                    "Unknown UI prompt kind: {other}"
-                                )));
+                            UiPrompt::MessageDialog {
+                                title,
+                                message,
+                                kind: dlg_kind,
+                                buttons,
                             }
-                        };
-                        let interactive = matches!(
-                            prompt,
-                            UiPrompt::InputQuery { .. }
-                                | UiPrompt::MessageDialog { .. }
-                                | UiPrompt::SelectionList { .. }
-                        ) || (matches!(prompt, UiPrompt::ReadClipboard)
-                            && bridge.confirms_clipboard_reads());
-                        let answer = if interactive {
-                            let next = prompt_count.get() + 1;
-                            if next > MAX_LIVE_PROMPTS_PER_CMD {
-                                return Err(Error::runtime(
-                                    "Interactive Lua dialog limit exceeded",
-                                ));
-                            }
-                            prompt_count.set(next);
-                            // Pause cooperative watchdog deadline only while waiting on human input.
-                            let (paused_at, saved_deadline) = prompt_progress.pause_deadline();
-                            let ans = bridge.prompt(prompt);
-                            prompt_progress.resume_deadline(paused_at, saved_deadline);
-                            ans
-                        } else {
-                            // Automatic clipboard calls never extend the cooperative watchdog deadline.
-                            bridge.prompt(prompt)
-                        };
-                        check_fatal(&prompt_fatal, &prompt_progress)?;
-                        match answer {
-                            Some(UiAnswer::Input(Some(s))) => {
-                                Ok(mlua::Value::String(lua.create_string(s)?))
-                            }
-                            Some(UiAnswer::Message(Some(s))) => {
-                                Ok(mlua::Value::String(lua.create_string(s)?))
-                            }
-                            Some(UiAnswer::Selection(Some(idx))) => {
-                                Ok(mlua::Value::Integer(i64::try_from(idx).unwrap_or(-1)))
-                            }
-                            Some(UiAnswer::Clipboard(s)) => {
-                                Ok(mlua::Value::String(lua.create_string(s)?))
-                            }
-                            Some(UiAnswer::Ack) => Ok(mlua::Value::Boolean(true)),
-                            _ => Ok(mlua::Value::Nil),
                         }
-                    },
-                )?,
+                        "selection" => {
+                            let title = lua_val_to_string(a1);
+                            let caption = lua_val_to_string(a2);
+                            let mut items = Vec::new();
+                            if let mlua::Value::Table(tbl) = a3 {
+                                for item in tbl.sequence_values::<String>() {
+                                    items.push(item?);
+                                }
+                            }
+                            UiPrompt::SelectionList {
+                                title,
+                                caption,
+                                items,
+                            }
+                        }
+                        "read_clipboard" => UiPrompt::ReadClipboard,
+                        "write_clipboard" => UiPrompt::WriteClipboard(lua_val_to_string(a1)),
+                        other => {
+                            return Err(Error::runtime(format!("Unknown UI prompt kind: {other}")));
+                        }
+                    };
+                    let interactive = matches!(
+                        prompt,
+                        UiPrompt::InputQuery { .. }
+                            | UiPrompt::MessageDialog { .. }
+                            | UiPrompt::SelectionList { .. }
+                    ) || (matches!(prompt, UiPrompt::ReadClipboard)
+                        && bridge.confirms_clipboard_reads());
+                    let answer = if interactive {
+                        let next = prompt_count.get() + 1;
+                        if next > MAX_LIVE_PROMPTS_PER_CMD {
+                            return Err(Error::runtime("Interactive Lua dialog limit exceeded"));
+                        }
+                        prompt_count.set(next);
+                        // Pause cooperative watchdog deadline only while waiting on human input.
+                        let (paused_at, saved_deadline) = prompt_progress.pause_deadline();
+                        let ans = bridge.prompt(prompt);
+                        prompt_progress.resume_deadline(paused_at, saved_deadline);
+                        ans
+                    } else {
+                        // Automatic clipboard calls never extend the cooperative watchdog deadline.
+                        bridge.prompt(prompt)
+                    };
+                    check_fatal(&prompt_fatal, &prompt_progress)?;
+                    match answer {
+                        Some(UiAnswer::Input(Some(s))) => {
+                            Ok(mlua::Value::String(lua.create_string(s)?))
+                        }
+                        Some(UiAnswer::Message(Some(s))) => {
+                            Ok(mlua::Value::String(lua.create_string(s)?))
+                        }
+                        Some(UiAnswer::Selection(Some(idx))) => {
+                            Ok(mlua::Value::Integer(i64::try_from(idx).unwrap_or(-1)))
+                        }
+                        Some(UiAnswer::Clipboard(s)) => {
+                            Ok(mlua::Value::String(lua.create_string(s)?))
+                        }
+                        Some(UiAnswer::Ack) => Ok(mlua::Value::Boolean(true)),
+                        _ => Ok(mlua::Value::Nil),
+                    }
+                },
             )?;
         }
 
@@ -926,16 +1115,13 @@ fn worker_main(
         let prep_env = env.clone();
         let prep_programs = programs_tbl.clone();
         let table_ref = &table;
-        host.set(
-            "prepareProgram",
-            scope.create_function(move |lua, index: usize| {
-                if !prep_programs.contains_key(index)? {
-                    prepare_entry_program(lua, table_ref, &prep_env, &prep_programs, index)
-                        .map_err(Error::external)?;
-                }
-                Ok(())
-            })?,
-        )?;
+        api.bind("prepareProgram", move |lua, index: usize| {
+            if !prep_programs.contains_key(index)? {
+                prepare_entry_program(lua, table_ref, &prep_env, &prep_programs, index)
+                    .map_err(Error::external)?;
+            }
+            Ok(())
+        })?;
 
         // Compile table-level <LuaScript> initializer tabs once.
         let initializers = lua.create_table()?;
@@ -968,19 +1154,31 @@ fn worker_main(
         // Install cooperative instruction & wall-time watchdog hook.
         let hook_fatal = fatal.clone();
         let hook_progress = progress.clone();
-        let hook_budget_ref = hook_budget.clone();
+        let hook_counters = counters.clone();
         lua.set_hook(
-            HookTriggers::new().every_nth_instruction(1000),
-            move |_, _| {
-                hook_budget_ref.set(hook_budget_ref.get().saturating_sub(1));
+            HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
+            move |lua, _| {
+                hook_counters
+                    .remaining
+                    .set(hook_counters.remaining.get().saturating_sub(1));
                 if hook_fatal.borrow().is_none() {
                     if hook_progress.cancelled() {
-                        *hook_fatal.borrow_mut() = Some(Fatal::WallTime);
-                    } else if hook_budget_ref.get() == 0 {
+                        *hook_fatal.borrow_mut() = Some(Fatal::stop_reason(&hook_progress));
+                    } else if hook_counters.remaining.get() == 0 {
                         *hook_fatal.borrow_mut() = Some(Fatal::InstructionLimit);
                     }
                 }
-                check_fatal(&hook_fatal, &hook_progress)?;
+                // Hook failures do not get mlua's normal callback traceback.
+                // Capture it here, before pcall unwinds the user's script.
+                check_fatal(&hook_fatal, &hook_progress).map_err(|cause| {
+                    match lua.traceback(None, 0) {
+                        Ok(traceback) => Error::CallbackError {
+                            traceback: traceback.to_string_lossy(),
+                            cause: Arc::new(cause),
+                        },
+                        Err(_) => cause,
+                    }
+                })?;
                 Ok(VmState::Continue)
             },
         )?;
@@ -992,8 +1190,16 @@ fn worker_main(
         let clear_failure_fn: mlua::Function = live_ops.get("clearFailure")?;
 
         // Run table-level <LuaScript> initializers once.
+        counters.native.reset();
+        let timing = RunTiming::enter(run_start, timeout, &counters);
         let init_res = init_fn.call::<usize>(());
-        let startup_err = extract_error(init_res.map(|_| ()), &fatal, &progress);
+        let startup_err = extract_error(
+            init_res.map(|_| ()),
+            &fatal,
+            &progress,
+            timing,
+            "initialization",
+        );
         let init_output = drain_output(&output, &output_bytes);
         if let Some(err) = startup_err {
             let _ = init_tx.send(Err(err));
@@ -1011,12 +1217,14 @@ fn worker_main(
         }
 
         // Command loop: shares the same VM, globals, symbols, AddressList, and timers.
+        let mut timeout = timeout;
         while let Ok(cmd) = cmd_rx.recv() {
             if shutdown_flag.load(SeqCst) {
                 break;
             }
             match cmd {
                 WorkerCmd::Shutdown => break,
+                WorkerCmd::SetTimeout(next) => timeout = next,
                 WorkerCmd::SyncSymbols {
                     symbols,
                     remove,
@@ -1050,7 +1258,7 @@ fn worker_main(
                         &live_budget,
                         &fatal,
                         &progress,
-                        &hook_budget,
+                        &counters,
                         &output,
                         &output_bytes,
                         &shutdown_flag,
@@ -1078,7 +1286,7 @@ fn worker_main(
                         &live_budget,
                         &fatal,
                         &progress,
-                        &hook_budget,
+                        &counters,
                         &output,
                         &output_bytes,
                         &shutdown_flag,
@@ -1111,28 +1319,29 @@ fn reset_command_budgets(
     live_budget: &RefCell<crate::scan::LiveBudget>,
     fatal: &RefCell<Option<Fatal>>,
     progress: &Progress,
-    hook_budget: &Cell<u32>,
+    counters: &RunCounters,
     shutdown_flag: &AtomicBool,
     timeout: Duration,
-) -> Result<()> {
+) -> Result<Instant> {
     ensure!(
         !shutdown_flag.load(SeqCst),
         "Persistent live Lua VM is shutting down"
     );
-    let deadline = Instant::now()
+    let start = Instant::now();
+    let deadline = start
         .checked_add(timeout)
         .ok_or_else(|| anyhow!("Lua timeout exceeds supported range"))?;
     progress.reset_deadline(Some(deadline));
     if shutdown_flag.load(SeqCst) {
         anyhow::bail!("Persistent live Lua VM is shutting down");
     }
-    hook_budget.set(2000);
+    counters.reset();
     *fatal.borrow_mut() = None;
     writes.set(WriteReport::default());
     copied.set(0);
     ui_prompts.set(0);
     *live_budget.borrow_mut() = crate::scan::LiveBudget::default();
-    Ok(())
+    Ok(start)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1143,7 +1352,7 @@ fn recover_after_command(
     stack: &RefCell<Vec<BTreeMap<String, String>>>,
     fatal: &RefCell<Option<Fatal>>,
     progress: &Progress,
-    hook_budget: &Cell<u32>,
+    counters: &RunCounters,
     shutdown_flag: &AtomicBool,
     had_error: bool,
 ) {
@@ -1158,7 +1367,7 @@ fn recover_after_command(
     // Give `clearFailure` a clean mini-budget so it can reset `busy`/cycles
     // even when the preceding command exhausted its instruction/wall-time cap.
     if !shutdown_flag.load(SeqCst) {
-        hook_budget.set(500);
+        counters.remaining.set(500);
         progress.reset_deadline(Instant::now().checked_add(Duration::from_millis(250)));
         let _ = clear_failure_fn.call::<()>(());
         *fatal.borrow_mut() = None;
@@ -1169,12 +1378,35 @@ fn extract_error(
     call_res: mlua::Result<()>,
     fatal: &RefCell<Option<Fatal>>,
     progress: &Progress,
+    timing: RunTiming<'_>,
+    phase: impl std::fmt::Display,
 ) -> Option<anyhow::Error> {
-    if let Some(terminal) = fatal.borrow().clone() {
-        return Some(terminal.into_anyhow());
-    }
-    if progress.cancelled() {
-        return Some(anyhow!("Lua wall time limit exceeded"));
+    let reason = terminal_reason(fatal, progress);
+    let profile = timing.finish(phase, progress, reason.as_ref(), call_res.is_err());
+    if let Some(reason) = reason {
+        return Some(match reason {
+            Fatal::PartialWrite { .. } => reason.into_anyhow(),
+            _ => {
+                let mut summary = profile.describe(&reason);
+                if let Err(err) = call_res {
+                    let original = reason.normalize_stop(err).to_string();
+                    let context = original
+                        .strip_prefix("runtime error: ")
+                        .unwrap_or(&original);
+                    let detail = match context.split_once('\n') {
+                        Some((first, rest)) if first == reason.message() => rest,
+                        _ if context == reason.message() => "",
+                        _ => &original,
+                    };
+                    if !detail.is_empty() {
+                        summary.push('\n');
+                        summary.push_str(detail);
+                    }
+                }
+                profile.append_to(&mut summary);
+                anyhow!(summary)
+            }
+        });
     }
     match call_res {
         Ok(()) => None,
@@ -1210,7 +1442,7 @@ fn handle_execute_entry(
     live_budget: &RefCell<crate::scan::LiveBudget>,
     fatal: &RefCell<Option<Fatal>>,
     progress: &Progress,
-    hook_budget: &Cell<u32>,
+    counters: &RunCounters,
     output: &RefCell<Vec<String>>,
     output_bytes: &Cell<usize>,
     shutdown_flag: &AtomicBool,
@@ -1224,14 +1456,14 @@ fn handle_execute_entry(
         "Invalid table entry index {index}"
     );
     merge_external_symbols(offline, names, external_symbols, &[]);
-    reset_command_budgets(
+    let start = reset_command_budgets(
         writes,
         copied,
         ui_prompts,
         live_budget,
         fatal,
         progress,
-        hook_budget,
+        counters,
         shutdown_flag,
         timeout,
     )?;
@@ -1239,8 +1471,16 @@ fn handle_execute_entry(
         prepare_entry_program(lua, table, env, programs_tbl, index)?;
     }
 
+    let timing = RunTiming::enter(start, timeout, counters);
     let call_res = exec_fn.call::<bool>((index, enable)).map(|_| ());
-    let err = extract_error(call_res, fatal, progress);
+    let action = if enable { "[ENABLE]" } else { "[DISABLE]" };
+    let err = extract_error(
+        call_res,
+        fatal,
+        progress,
+        timing,
+        format_args!("{action} #{}@{index}", table.entries[index].id),
+    );
     recover_after_command(
         backend,
         clear_failure_fn,
@@ -1248,7 +1488,7 @@ fn handle_execute_entry(
         stack,
         fatal,
         progress,
-        hook_budget,
+        counters,
         shutdown_flag,
         err.is_some(),
     );
@@ -1282,25 +1522,26 @@ fn handle_pulse_timers(
     live_budget: &RefCell<crate::scan::LiveBudget>,
     fatal: &RefCell<Option<Fatal>>,
     progress: &Progress,
-    hook_budget: &Cell<u32>,
+    counters: &RunCounters,
     output: &RefCell<Vec<String>>,
     output_bytes: &Cell<usize>,
     shutdown_flag: &AtomicBool,
     timeout: Duration,
 ) -> Result<LivePulseReport> {
-    reset_command_budgets(
+    let start = reset_command_budgets(
         writes,
         copied,
         ui_prompts,
         live_budget,
         fatal,
         progress,
-        hook_budget,
+        counters,
         shutdown_flag,
         timeout,
     )?;
     let before_callbacks = clock_ud.borrow_mut::<clock::Clock>()?.begin_live_pulse();
     let mut errors = Vec::new();
+    let timing = RunTiming::enter(start, timeout, counters);
     match pump_fn.call::<mlua::Table>(()) {
         Ok(tbl) => {
             for msg in tbl.sequence_values::<String>().flatten() {
@@ -1308,19 +1549,47 @@ fn handle_pulse_timers(
             }
         }
         Err(err) => {
-            errors.push(format!("{err}"));
+            let err = match terminal_reason(fatal, progress) {
+                Some(reason) => reason.normalize_stop(err),
+                None => err,
+            };
+            errors.push(err.to_string());
         }
     }
-    if let Some(terminal) = fatal.borrow_mut().take() {
-        let msg = format!("{:#}", terminal.into_anyhow());
-        if !errors.iter().any(|e| e.contains(&msg)) {
-            errors.push(msg);
+    let reason = terminal_reason(fatal, progress);
+    let fired = clock_ud
+        .borrow::<clock::Clock>()?
+        .report
+        .callbacks
+        .saturating_sub(before_callbacks);
+    let profile = (fired > 0 || !errors.is_empty() || reason.is_some())
+        .then(|| timing.finish("timers", progress, reason.as_ref(), !errors.is_empty()));
+    match reason {
+        Some(reason @ Fatal::PartialWrite { .. }) => {
+            let message = format!("{:#}", reason.into_anyhow());
+            if !errors.iter().any(|e| e.contains(&message)) {
+                errors.push(message);
+            }
         }
-    } else if progress.cancelled() {
-        let msg = "Lua wall time limit exceeded".to_owned();
-        if !errors.iter().any(|e| e.contains(&msg)) {
-            errors.push(msg);
+        Some(reason) => {
+            let profile = profile.expect("terminal timer pulse was profiled");
+            let message = profile.describe(&reason);
+            // Lua may have caught and annotated the same watchdog error. Keep
+            // its timer context without reporting the interruption twice.
+            if let Some(error) = errors
+                .iter_mut()
+                .rev()
+                .find(|e| e.contains(reason.message()))
+            {
+                *error = error.replacen(reason.message(), &message, 1);
+                profile.append_to(error);
+            } else {
+                let mut message = message;
+                profile.append_to(&mut message);
+                errors.push(message);
+            }
         }
+        None => {}
     }
     recover_after_command(
         backend,
@@ -1329,17 +1598,13 @@ fn handle_pulse_timers(
         stack,
         fatal,
         progress,
-        hook_budget,
+        counters,
         shutdown_flag,
         !errors.is_empty(),
     );
 
     let out = drain_output(output, output_bytes);
-    let (after_callbacks, active_timers) = {
-        let c = clock_ud.borrow::<clock::Clock>()?;
-        (c.report.callbacks, c.active_timer_count())
-    };
-    let fired = after_callbacks.saturating_sub(before_callbacks);
+    let active_timers = clock_ud.borrow::<clock::Clock>()?.active_timer_count();
     let symbols = (fired > 0).then(|| offline.borrow().symbols.clone());
     Ok(LivePulseReport {
         fired,
@@ -1348,4 +1613,72 @@ fn handle_pulse_timers(
         active_timers,
         symbols,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_cancellation_keeps_the_trace_and_only_the_actual_stop_reason() {
+        let counters = RunCounters::new(LuaProfiles::default());
+        let progress = Progress::default();
+        for reason in [Fatal::WallTime, Fatal::Cancelled] {
+            for source in [
+                Error::external(crate::scan::AccessError::Cancelled),
+                Error::external(anyhow::Error::new(crate::scan::AccessError::Cancelled)),
+            ] {
+                let err = Error::CallbackError {
+                    traceback: "stack traceback:\n\tEnable:9: in main chunk".into(),
+                    cause: Arc::new(source),
+                };
+                let message = extract_error(
+                    Err(err),
+                    &RefCell::new(Some(reason.clone())),
+                    &progress,
+                    RunTiming::enter(Instant::now(), Duration::from_secs(5), &counters),
+                    "[ENABLE] #42@0",
+                )
+                .unwrap()
+                .to_string();
+                assert!(message.starts_with(reason.message()), "{message}");
+                assert!(message.contains("Enable:9:"), "{message}");
+                assert!(!message.contains("Scan cancelled"), "{message}");
+                assert_eq!(message.matches(reason.message()).count(), 1);
+            }
+            let script = Error::runtime("Scan cancelled");
+            assert!(
+                reason
+                    .normalize_stop(script)
+                    .to_string()
+                    .contains("Scan cancelled")
+            );
+        }
+    }
+
+    #[test]
+    fn extract_error_preserves_distinct_lua_context_and_handles_missing_context() {
+        let counters = RunCounters::new(LuaProfiles::default());
+        let progress = Progress::default();
+        let fatal = RefCell::new(Some(Fatal::Cancelled));
+        let describe = |result| {
+            extract_error(
+                result,
+                &fatal,
+                &progress,
+                RunTiming::enter(Instant::now(), Duration::from_secs(5), &counters),
+                "initialization",
+            )
+            .unwrap()
+            .to_string()
+        };
+        let detail = "example.lua:42: interrupted\nstack traceback:\n\tother.lua:3";
+        let message = describe(Err(Error::runtime(detail)));
+        assert!(message.starts_with("Lua execution cancelled · initialization"));
+        assert!(message.ends_with(detail));
+        let bare = describe(Ok(()));
+        assert!(!bare.contains('\n'));
+        let repeated = describe(Err(Error::runtime("Lua execution cancelled")));
+        assert_eq!(repeated.matches("Lua execution cancelled").count(), 1);
+    }
 }

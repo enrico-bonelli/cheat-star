@@ -35,6 +35,32 @@ fn config_location_and_invalid_files_are_safe() {
 }
 
 #[test]
+fn lua_timeout_defaults_validates_and_round_trips() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    for (json, value) in [
+        ("{}", 5),
+        (r#"{"lua_timeout_secs":0}"#, 5),
+        (r#"{"lua_timeout_secs":61}"#, 5),
+        (r#"{"lua_timeout_secs":1}"#, 1),
+        (r#"{"lua_timeout_secs":60}"#, 60),
+    ] {
+        fs::write(&path, json).unwrap();
+        assert_eq!(
+            start(&path).settings.lua_timeout().duration(),
+            Duration::from_secs(value)
+        );
+    }
+    let mut app = start(&path);
+    app.settings.prefs.lua_timeout_secs = LuaTimeout(12);
+    app.settings.flush();
+    assert_eq!(
+        start(&path).settings.lua_timeout().duration(),
+        Duration::from_secs(12)
+    );
+}
+
+#[test]
 fn recent_tables_are_bounded_and_only_successful_opens_are_recorded() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("config/settings.json");
@@ -120,6 +146,14 @@ fn italian_ui_switches_language_and_restores_layout() {
     app.workspace = serde_json::from_str(r#"{"fraction":0.65,"tools_width":475}"#).unwrap();
     click(&ctx, &mut app, "⚙");
     frame(&ctx, &mut app, vec![]);
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(label(&output, "Tempo limite Lua").is_some());
+    app.settings.prefs.lua_timeout_secs = LuaTimeout(12);
+    click(&ctx, &mut app, "Predefinito");
+    assert_eq!(
+        app.settings.lua_timeout().duration(),
+        Duration::from_secs(5)
+    );
     click(&ctx, &mut app, "English");
     frame(&ctx, &mut app, vec![]);
     click(&ctx, &mut app, "Done");

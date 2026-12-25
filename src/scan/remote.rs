@@ -154,6 +154,7 @@ impl Session {
         if let Ok(mut guard) = self.watch_maps.lock() {
             *guard = None;
         }
+        self.invalidate_read_maps();
     }
 
     /// Allocate `size` bytes of `RWX` memory in the attached process (optionally

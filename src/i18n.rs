@@ -98,6 +98,32 @@ pub fn tr(s: &str) -> &str {
         "Error" => "Errore",
         "1 script active" => "1 script attivo",
         "Script error" => "Errore script",
+        "Copy error" => "Copia errore",
+        "Lua profiler" => "Profiler Lua",
+        "Copy JSON" => "Copia JSON",
+        "Export JSON" => "Esporta JSON",
+        "Latest command" => "Ultimo comando",
+        "Timers" => "Timer",
+        "Initialization" => "Inizializzazione",
+        "Cancelled" => "Annullato",
+        "Instruction limit" => "Limite di istruzioni",
+        "Time limit" => "Tempo scaduto",
+        "Profile saved" => "Profilo salvato",
+        "CPU user" => "CPU utente",
+        "Execution wall time" => "Tempo reale di esecuzione",
+        "Preparation" => "Preparazione",
+        "Dialog wait" => "Attesa dialoghi",
+        "Total" => "Totale",
+        "Mean" => "Media",
+        "Inclusive times in ms. Percentages use execution wall time." => {
+            "Tempi inclusivi in ms. Percentuali sul tempo reale di esecuzione."
+        }
+        "μ = mean in ms · % of execution wall time" => {
+            "μ = media in ms · % sul tempo reale di esecuzione"
+        }
+        "Native API timings" => "Tempi API native",
+        "API | calls | total ms | max ms" => "API | chiamate | totale ms | max ms",
+        "Lua stack trace" => "Traccia delle chiamate Lua",
         "Script input" => "Input script",
         "Session ended without running [DISABLE]. Script effects may remain." => {
             "Sessione chiusa senza eseguire [DISABLE]. Gli effetti dello script potrebbero persistere."
@@ -407,6 +433,11 @@ pub fn tr(s: &str) -> &str {
         "Clear recent tables" => "Svuota l’elenco dei recenti",
         "Restore window and panel layout" => "Ricorda dimensioni e disposizione dei pannelli",
         "Reset layout" => "Ripristina disposizione",
+        "Lua timeout" => "Tempo limite Lua",
+        "Default" => "Predefinito",
+        "Applies to the next Lua command or timer pulse. Dialog waits are excluded." => {
+            "Vale dal prossimo comando Lua o ciclo dei timer. Le attese nei dialoghi sono escluse."
+        }
         "Snapshot limit" => "Limite per istantanea",
         "Remember recent tables" => "Ricorda le tabelle recenti",
         "Only file paths are remembered. Games and tables never reopen automatically." => {
@@ -858,11 +889,72 @@ pub fn tr(s: &str) -> &str {
 }
 
 mod diagnostics;
-pub use diagnostics::{diagnostic, engine};
+pub use diagnostics::{
+    diagnostic, engine, lua_diagnostic, native_profile_rows, split_native_profile,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_profile_keeps_trace_and_measurements() {
+        let detail =
+            "Lua execution cancelled · timers · elapsed 15 ms\nstack traceback:\n\tExample:12";
+        let rows = "liveSleep | 2 | 10.245 | 5.138\nprint | 1 | 0.001 | 0.001";
+        let message = format!("{detail}\nNative APIs (calls | total ms | max ms)\n{rows}");
+        assert_eq!(split_native_profile(&message), (detail, rows));
+        assert_eq!(split_native_profile(detail), (detail, ""));
+        with_language(Language::Italian, || {
+            assert_eq!(
+                lua_diagnostic(&message),
+                format!(
+                    "Esecuzione Lua annullata · timer · tempo trascorso 15 ms\nstack traceback:\n\tExample:12\nAPI native (chiamate | totale ms | max ms)\n{rows}"
+                )
+            );
+        });
+        with_language(Language::English, || {
+            assert_eq!(lua_diagnostic(&message), message)
+        });
+    }
+
+    #[test]
+    fn cpu_breakdown_is_localized_without_altering_stack_frames() {
+        let message = "Lua execution cancelled · timers · execution CPU 3.000 ms · CPU user 2.000 ms · CPU kernel 1.000 ms\nstack traceback:\n\tExample · CPU user 17\nNative APIs (calls | total ms | max ms)\nprint | 1 | 2.000 | 2.000\n  CPU 1.000 ms · CPU user 0.750 ms · CPU kernel 0.250 ms";
+        with_language(Language::Italian, || {
+            let text = lua_diagnostic(message);
+            assert!(text.contains(
+                "CPU di esecuzione 3.000 ms · CPU utente 2.000 ms · CPU kernel 1.000 ms"
+            ));
+            assert!(text.contains("Example · CPU user 17"));
+            assert!(text.ends_with("CPU utente 0.750 ms · CPU kernel 0.250 ms"));
+        });
+        with_language(Language::English, || {
+            assert_eq!(lua_diagnostic(message), message)
+        });
+    }
+
+    #[test]
+    fn watchdog_diagnostics_keep_entry_id_and_times() {
+        let message = "Lua wall time limit exceeded · [ENABLE] #73@2 · elapsed 5200 ms · limit 5000 ms · UI wait 190 ms · counted 5010 ms";
+        with_language(Language::Italian, || {
+            assert_eq!(
+                lua_diagnostic(message),
+                "Tempo limite Lua superato · [ENABLE] #73@2 · tempo trascorso 5200 ms · limite 5000 ms · attesa dialoghi 190 ms · tempo conteggiato 5010 ms"
+            );
+            assert_eq!(
+                lua_diagnostic(
+                    "Timer #2: Lua execution cancelled · timers · preparation 2 ms · execution 20 ms · sleep 15 ms · sleep calls 3 · instructions <1000\nstack traceback:\n\tExample · elapsed 12 ms"
+                ),
+                "Timer #2: Esecuzione Lua annullata · timer · preparazione 2 ms · esecuzione 20 ms · sleep 15 ms · chiamate a sleep 3 · istruzioni <1000\nstack traceback:\n\tExample · elapsed 12 ms"
+            );
+            let script = "Example · elapsed 5200 ms";
+            assert_eq!(lua_diagnostic(script), script);
+        });
+        with_language(Language::English, || {
+            assert_eq!(lua_diagnostic(message), message)
+        });
+    }
+
     #[test]
     fn translation_scope_keeps_data_and_technical_names() {
         with_language(Language::Italian, || {

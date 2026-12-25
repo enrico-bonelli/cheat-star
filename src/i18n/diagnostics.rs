@@ -92,6 +92,78 @@ pub fn diagnostic(message: &str) -> String {
     message.to_owned()
 }
 
+const NATIVE_HEADER: &str = "\nNative APIs (calls | total ms | max ms)\n";
+
+pub fn split_native_profile(message: &str) -> (&str, &str) {
+    message.rsplit_once(NATIVE_HEADER).unwrap_or((message, ""))
+}
+
+pub fn native_profile_rows(rows: &str) -> String {
+    if italian() {
+        rows.replace(" · CPU user ", " · CPU utente ")
+    } else {
+        rows.to_owned()
+    }
+}
+
+/// Only localize the runtime's watchdog fields. Ordinary Lua errors and
+/// script output can contain arbitrary table text.
+pub fn lua_diagnostic(message: &str) -> String {
+    if !italian() {
+        return message.to_owned();
+    }
+    let Some(start) = [
+        "Lua wall time limit exceeded · ",
+        "Lua instruction limit exceeded · ",
+        "Lua execution cancelled · ",
+    ]
+    .iter()
+    .filter_map(|prefix| message.find(prefix))
+    .min() else {
+        return message.to_owned();
+    };
+    // A timer may prefix the diagnostic. Keep that prefix and the original
+    // stack trace verbatim, including strings that resemble timing fields.
+    let (prefix, rest) = message.split_at(start);
+    let (summary, context) = rest.split_at(rest.find('\n').unwrap_or(rest.len()));
+    let mut text = summary.to_owned();
+    for (en, it) in [
+        (
+            "Lua wall time limit exceeded · ",
+            "Tempo limite Lua superato · ",
+        ),
+        (
+            "Lua instruction limit exceeded · ",
+            "Limite di istruzioni Lua superato · ",
+        ),
+        ("Lua execution cancelled · ", "Esecuzione Lua annullata · "),
+        (" · initialization", " · inizializzazione"),
+        (" · timers · ", " · timer · "),
+        (" · elapsed ", " · tempo trascorso "),
+        (" · limit ", " · limite "),
+        (" · UI wait ", " · attesa dialoghi "),
+        (" · counted ", " · tempo conteggiato "),
+        (" · preparation ", " · preparazione "),
+        (" · CPU user ", " · CPU utente "),
+        (" · execution CPU ", " · CPU di esecuzione "),
+        (" · execution ", " · esecuzione "),
+        (" · sleep calls ", " · chiamate a sleep "),
+        (" · instructions ", " · istruzioni "),
+        (" · instruction limit ", " · limite di istruzioni "),
+    ] {
+        if text.contains(en) {
+            text = text.replace(en, it);
+        }
+    }
+    let (context, rows) = split_native_profile(context);
+    let mut localized = format!("{prefix}{text}{context}");
+    if !rows.is_empty() {
+        localized.push_str("\nAPI native (chiamate | totale ms | max ms)\n");
+        localized.push_str(&native_profile_rows(rows));
+    }
+    localized
+}
+
 pub fn engine(error: &anyhow::Error) -> String {
     use cheat_star::scan::AccessError::*;
     if italian()

@@ -29,6 +29,8 @@ mod host;
 mod lookup;
 mod packed;
 mod persistent;
+mod profile;
+pub use profile::{LuaProfile, LuaProfiles, NativeApiProfile};
 mod program;
 mod selector;
 pub use persistent::{
@@ -198,6 +200,7 @@ pub(super) fn globals(mode: super::Availability) -> mlua::Result<Vec<(String, bo
 enum Fatal {
     InstructionLimit,
     WallTime,
+    Cancelled,
     PartialWrite {
         address: u64,
         written: usize,
@@ -207,18 +210,51 @@ enum Fatal {
 }
 
 impl Fatal {
-    fn to_lua_error(&self) -> Error {
-        match self {
-            Self::InstructionLimit => Error::runtime("Lua instruction or time limit exceeded"),
-            Self::WallTime => Error::runtime("Lua wall time limit exceeded"),
-            Self::PartialWrite { detail, .. } => Error::runtime(detail.clone()),
+    fn stop_reason(progress: &Progress) -> Self {
+        if progress.external_cancelled() || progress.deadline().is_none_or(|d| Instant::now() < d) {
+            Self::Cancelled
+        } else {
+            Self::WallTime
         }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::InstructionLimit => "Lua instruction limit exceeded",
+            Self::WallTime => "Lua wall time limit exceeded",
+            Self::Cancelled => "Lua execution cancelled",
+            Self::PartialWrite { detail, .. } => detail,
+        }
+    }
+
+    fn to_lua_error(&self) -> Error {
+        Error::runtime(self.message().to_owned())
+    }
+
+    // Progress reports an expired deadline to a native callback as Cancelled.
+    // Replace only that external cause, leaving Lua messages and frames intact.
+    fn normalize_stop(&self, mut err: Error) -> Error {
+        if !matches!(self, Self::WallTime | Self::Cancelled) {
+            return err;
+        }
+        let mut cause = &mut err;
+        while let Error::CallbackError { cause: inner, .. } = cause {
+            cause = std::sync::Arc::make_mut(inner);
+        }
+        if let Error::ExternalError(external) = cause {
+            let cancelled = crate::scan::AccessError::Cancelled;
+            // Boxed anyhow errors may no longer downcast to the concrete variant.
+            if external.downcast_ref::<crate::scan::AccessError>() == Some(&cancelled)
+                || external.to_string() == cancelled.to_string()
+            {
+                *cause = self.to_lua_error();
+            }
+        }
+        err
     }
 
     fn into_anyhow(self) -> anyhow::Error {
         match self {
-            Self::InstructionLimit => anyhow::anyhow!("Lua instruction or time limit exceeded"),
-            Self::WallTime => anyhow::anyhow!("Lua wall time limit exceeded"),
             Self::PartialWrite {
                 address,
                 written,
@@ -229,6 +265,7 @@ impl Fatal {
                 written,
                 total,
             }),
+            other => anyhow::anyhow!("{}", other.message()),
         }
     }
 }
@@ -238,7 +275,7 @@ fn check_fatal(fatal: &RefCell<Option<Fatal>>, progress: &Progress) -> mlua::Res
         return Err(f.to_lua_error());
     }
     if progress.cancelled() {
-        let f = Fatal::WallTime;
+        let f = Fatal::stop_reason(progress);
         let err = f.to_lua_error();
         *fatal.borrow_mut() = Some(f);
         return Err(err);
@@ -1198,11 +1235,19 @@ impl Table {
             simulate,
             extended,
             run_start,
+            sleep_stats: None,
         };
 
         let scope_result = lua.scope(|scope| {
             let host = lua.create_table()?;
-            host::install_common_host(&lua, scope, &host, ctx)?;
+            host::install_common_host(
+                &profile::HostApi {
+                    host: &host,
+                    scope,
+                    profile: None,
+                },
+                ctx,
+            )?;
             if !plan.locals.is_empty() {
                 host.set(
                     "localState",

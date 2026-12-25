@@ -6,7 +6,7 @@
 use cheat_star::{
     Table,
     lua::{FnUiBridge, PersistentLiveLua, UiAnswer, UiPrompt, ui_channel},
-    scan::{Process, Session, WatchAccess, WritePolicy},
+    scan::{AccessError, Process, Session, WatchAccess, WritePolicy},
 };
 use serde_json::Value;
 use std::{
@@ -1126,6 +1126,416 @@ mod lifecycle {
         assert!(vm.take_entry_changes().is_empty());
     }
 
+    fn metric(err: &str, label: &str) -> u64 {
+        err.split_once(label)
+            .unwrap_or_else(|| panic!("missing {label} in {err}"))
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    fn native_metrics(err: &str, name: &str) -> (u64, f64, f64) {
+        let (_, profile) = err
+            .split_once("\nNative APIs (calls | total ms | max ms)\n")
+            .unwrap_or_else(|| panic!("missing profile in {err}"));
+        let row = profile
+            .lines()
+            .find(|line| line.split(" | ").next() == Some(name))
+            .unwrap_or_else(|| panic!("missing {name} in {err}"));
+        let fields: Vec<_> = row.split(" | ").collect();
+        assert_eq!(fields.len(), 4, "{row}");
+        (
+            fields[1].parse().unwrap(),
+            fields[2].parse().unwrap(),
+            fields[3].parse().unwrap(),
+        )
+    }
+
+    fn assert_interrupted_sleep(err: &str, calls: u64) {
+        let sleep = metric(err, " · sleep ");
+        assert!(sleep > 0 && sleep < 600, "{err}");
+        assert!(sleep <= metric(err, " · execution "), "{err}");
+        assert_eq!(metric(err, " · sleep calls "), calls, "{err}");
+        let (measured, total, max) = native_metrics(err, "liveSleep");
+        assert_eq!(measured, calls, "{err}");
+        assert!(total >= sleep as f64 && max > 0. && max <= total, "{err}");
+        if calls == 1 {
+            assert_eq!(max, total, "{err}");
+        } else {
+            assert!(max < total, "{err}");
+        }
+        assert_eq!(
+            err.matches("Lua wall time limit exceeded").count(),
+            1,
+            "{err}"
+        );
+        assert!(
+            err.contains("stack traceback:") && err.contains("liveSleep"),
+            "{err}"
+        );
+    }
+
+    fn assert_cpu_components(profile: &cheat_star::lua::LuaProfile) {
+        let json = serde_json::to_value(profile).unwrap();
+        let check = |obj: &Value, prefix: &str| {
+            let time = |key| obj[format!("{prefix}cpu_{key}")].as_f64().unwrap();
+            let (total, user, kernel) = (time("ms"), time("user_ms"), time("kernel_ms"));
+            // The thread clock and getrusage are sampled independently.
+            assert!(total >= 0. && user >= 0. && kernel >= 0., "{obj}");
+        };
+        check(&json, "execution_");
+        for api in json["apis"].as_array().unwrap() {
+            check(api, "");
+        }
+    }
+
+    #[test]
+    fn successful_profiles_include_wall_cpu_and_json_without_script_output() {
+        let (_child, vm) = start(scripts(
+            "print('private initializer')",
+            &[(
+                "sleep(20); sleep(10); print('private output')",
+                "print('done')",
+            )],
+        ));
+        let history = vm.profiles();
+        assert_eq!(history.snapshots()[0].phase, "initialization");
+        assert_eq!(toggle(&vm, 0, true), ["private output"]);
+        let selected = history.snapshots()[0].clone();
+        assert_eq!(selected.phase, "[ENABLE] #1@0");
+        assert_eq!(selected.outcome, "ok");
+        assert!(selected.execution_wall_ms >= 30.);
+        assert_cpu_components(&selected);
+        assert_cpu_components(&history.snapshots()[1]);
+        let sleep = selected
+            .apis
+            .iter()
+            .find(|r| r.name == "liveSleep")
+            .unwrap();
+        assert_eq!(sleep.calls, 2);
+        assert!(sleep.p50_ms <= sleep.mean_ms && sleep.mean_ms <= sleep.max_ms);
+        assert_eq!(sleep.p95_ms, sleep.p99_ms);
+        assert!((sleep.p99_ms - sleep.max_ms).abs() < 1e-6);
+        assert!(sleep.cpu_ms.unwrap() < sleep.total_ms);
+        assert!(
+            (sleep.wall_percent - 100. * sleep.total_ms / selected.execution_wall_ms).abs() < 1e-6
+        );
+        let json = selected.to_json().unwrap();
+        assert!(!json.contains("private"));
+        let doc: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(doc["outcome"], "ok");
+        assert!(doc["apis"][0]["p99_ms"].is_number());
+        assert_eq!(toggle(&vm, 0, false), ["done"]);
+        let latest = history.snapshots();
+        assert_eq!(latest.len(), 3);
+        assert!(latest[0].apis.iter().all(|r| r.name != "liveSleep"));
+        vm.pulse_timers().unwrap();
+        assert_eq!(history.snapshots().len(), 3);
+        for _ in 0..10 {
+            toggle(&vm, 0, true);
+            toggle(&vm, 0, false);
+        }
+        assert_eq!(history.snapshots().len(), 20);
+        assert_eq!(selected.to_json().unwrap(), json);
+    }
+
+    #[test]
+    fn recurring_timers_keep_latest_snapshot_without_evicting_commands() {
+        let (_child, vm) = start(scripts(
+            "",
+            &[(
+                "timer=createTimer(); timer.Interval=1; timer.OnTimer=function() print('tick') end; timer.Enabled=true",
+                "",
+            )],
+        ));
+        toggle(&vm, 0, true);
+        for _ in 0..3 {
+            thread::sleep(Duration::from_millis(10));
+            let report = vm.pulse_timers().unwrap();
+            assert!(report.fired > 0 && report.errors.is_empty(), "{report:?}");
+        }
+        let profiles = vm.profiles().snapshots();
+        assert_eq!(profiles.len(), 3);
+        assert_eq!(profiles[0].phase, "timers");
+        assert_cpu_components(&profiles[0]);
+        assert_eq!(profiles[0].outcome, "ok");
+        assert!(profiles[0].apis.iter().any(|r| r.name == "print"));
+        assert_eq!(profiles[1].phase, "[ENABLE] #1@0");
+    }
+
+    #[test]
+    fn changing_timeout_preserves_queued_work_and_recovers_timers_after_abort() {
+        let (_child, vm) = start(scripts(
+            "shared=createTimer(nil,false); shared.Interval=5; attempts=0",
+            &[
+                (
+                    "sleep(140); createTimer(5, function() print('existing') end)",
+                    "",
+                ),
+                (
+                    r#"
+                    attempts=attempts+1
+                    if attempts==1 then
+                        shared.OnTimer=function() print('stale callback') end
+                        shared.Enabled=true
+                        createTimer(5, function() print('stale timer') end)
+                        getAddressList().getMemoryRecordByID(3).Active=true
+                        sleep(500)
+                    else
+                        assert(shared.OnTimer==nil)
+                        print('retry '..attempts)
+                    end
+                "#,
+                    "print('disabled')",
+                ),
+                ("createTimer(5, function() print('stale child') end)", ""),
+            ],
+        ));
+        assert!(vm.set_command_timeout(Duration::ZERO).is_err());
+        assert!(vm.set_command_timeout(Duration::MAX).is_err());
+        let first = vm
+            .submit_execute_entry(0, true, BTreeMap::new(), None)
+            .unwrap();
+        vm.set_command_timeout(Duration::from_millis(100)).unwrap();
+        let first = first.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        assert_eq!(first.error, None);
+        assert_eq!(vm.profiles().snapshots()[0].timeout_ms, 2000.);
+        assert_eq!(vm.take_entry_changes().get(&0), Some(&true));
+        let aborted = vm.execute_entry(1, true, &BTreeMap::new()).unwrap();
+        let error = aborted.error.unwrap();
+        assert!(
+            error.contains("wall time limit exceeded") && error.contains("limit 100 ms"),
+            "{error}"
+        );
+        assert_eq!(aborted.active_timers, 1);
+        assert_eq!(
+            vm.take_entry_changes(),
+            BTreeMap::from([(1, false), (2, false)])
+        );
+        let pulse = vm.pulse_timers().unwrap();
+        assert_eq!(pulse.output, ["existing"]);
+        assert!(pulse.errors.is_empty(), "{pulse:?}");
+        assert_eq!(pulse.active_timers, 0);
+        assert_eq!(vm.profiles().snapshots()[0].timeout_ms, 100.);
+        vm.set_command_timeout(Duration::from_millis(350)).unwrap();
+        assert_eq!(toggle(&vm, 1, true), ["retry 2"]);
+        assert_eq!(vm.profiles().snapshots()[0].timeout_ms, 350.);
+        assert_eq!(toggle(&vm, 1, false), ["disabled"]);
+        assert_eq!(vm.active_timers(), 0);
+    }
+
+    #[test]
+    fn timer_timeout_does_not_repeat_or_block_the_next_callback() {
+        let (_child, vm) = start(scripts(
+            "",
+            &[
+                (
+                    "slow=createTimer(nil,false); slow.Interval=1; slow.OnTimer=function() sleep(500) end; slow.Enabled=true",
+                    "",
+                ),
+                ("createTimer(5, function() print('alive') end)", ""),
+            ],
+        ));
+        vm.set_command_timeout(Duration::from_millis(100)).unwrap();
+        toggle(&vm, 0, true);
+        thread::sleep(Duration::from_millis(10));
+        let failed = vm.pulse_timers().unwrap();
+        assert!(
+            failed.errors.join(" ").contains("wall time limit exceeded"),
+            "{failed:?}"
+        );
+        assert_eq!(failed.active_timers, 0);
+        toggle(&vm, 1, true);
+        thread::sleep(Duration::from_millis(15));
+        let next = vm.pulse_timers().unwrap();
+        assert!(next.errors.is_empty(), "{next:?}");
+        assert_eq!(next.output, ["alive"]);
+        assert_eq!(next.active_timers, 0);
+    }
+
+    #[test]
+    fn diagnostic_instruction_limit_and_next_command() {
+        let (_child, vm) = start(scripts(
+            "",
+            &[("while true do end", ""), ("print('ok')", "")],
+        ));
+        let err = vm
+            .execute_entry(0, true, &BTreeMap::new())
+            .unwrap()
+            .error
+            .unwrap();
+        assert!(
+            err.contains("Lua instruction limit exceeded · [ENABLE] #1@0"),
+            "{err}"
+        );
+        assert!(
+            err.contains("instructions ~10000000 · instruction limit 10000000"),
+            "{err}"
+        );
+        assert_eq!(
+            err.matches("Lua instruction limit exceeded").count(),
+            1,
+            "{err}"
+        );
+        assert!(err.contains("Enable:1:"), "{err}");
+        assert_eq!(metric(&err, " · sleep calls "), 0);
+        assert!(!err.contains("wall time"), "{err}");
+        assert_eq!(toggle(&vm, 1, true), ["ok"]);
+    }
+
+    #[test]
+    fn diagnostic_external_cancel_is_not_a_timeout() {
+        let child = Launched::spawn(Command::new("sleep").arg("15")).unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let stop = flag.clone();
+        let bridge = Arc::new(FnUiBridge(move |_| {
+            stop.store(true, SeqCst);
+            None
+        }));
+        let vm = PersistentLiveLua::start_cancellable(
+            scripts("", &[("inputQuery('title','value','')", "")]),
+            Arc::new(child.attach().unwrap()),
+            WritePolicy::PrivateData,
+            Duration::from_secs(5),
+            Some(bridge),
+            Some(flag),
+        )
+        .unwrap();
+        let err = vm
+            .execute_entry(0, true, &BTreeMap::new())
+            .unwrap()
+            .error
+            .unwrap();
+        assert!(
+            err.contains("Lua execution cancelled · [ENABLE] #1@0"),
+            "{err}"
+        );
+        assert!(err.contains("limit 5000 ms"), "{err}");
+        assert_eq!(native_metrics(&err, "uiPrompt").0, 1);
+        assert_eq!(vm.profiles().snapshots()[0].outcome, "cancelled");
+        assert!(!err.contains("wall time"), "{err}");
+    }
+
+    #[test]
+    fn diagnostic_startup_disable_and_timer_have_separate_clocks() {
+        let child = Launched::spawn(Command::new("sleep").arg("15")).unwrap();
+        let session = Arc::new(child.attach().unwrap());
+        let timeout = Duration::from_millis(150);
+        let err = PersistentLiveLua::start(
+            scripts("sleep(600)", &[]),
+            session.clone(),
+            WritePolicy::PrivateData,
+            timeout,
+            None,
+        )
+        .err()
+        .expect("initialization should time out")
+        .to_string();
+        assert!(
+            err.contains("Lua wall time limit exceeded · initialization · elapsed "),
+            "{err}"
+        );
+        assert!(err.contains("limit 150 ms"), "{err}");
+        assert_interrupted_sleep(&err, 1);
+
+        let vm = PersistentLiveLua::start(
+            scripts(
+                "",
+                &[(
+                    "sleep(5); createTimer(1, function() sleep(600) end)",
+                    "sleep(5); sleep(600)",
+                )],
+            ),
+            session,
+            WritePolicy::PrivateData,
+            timeout,
+            None,
+        )
+        .unwrap();
+        toggle(&vm, 0, true);
+        thread::sleep(Duration::from_millis(15));
+        let report = vm.pulse_timers().unwrap();
+        let err = report.errors.join(" | ");
+        assert_interrupted_sleep(&err, 1);
+        assert!(err.contains(" · timers · elapsed "), "{err}");
+        assert!(err.contains("limit 150 ms"), "{err}");
+        let err = vm
+            .execute_entry(0, false, &BTreeMap::new())
+            .unwrap()
+            .error
+            .unwrap();
+        assert!(
+            err.contains("Lua wall time limit exceeded · [DISABLE] #1@0"),
+            "{err}"
+        );
+        assert_interrupted_sleep(&err, 2);
+        assert!(
+            err.contains("P50/P95/P99") && err.contains("execution CPU"),
+            "{err}"
+        );
+        let snapshots = vm.profiles().snapshots();
+        assert!(err.matches(" · CPU user ").count() >= 2, "{err}");
+        assert!(err.matches(" · CPU kernel ").count() >= 2, "{err}");
+        assert_cpu_components(&snapshots[0]);
+        assert_cpu_components(&snapshots[1]);
+        assert_eq!(snapshots[0].outcome, "timeout");
+        assert_eq!(
+            snapshots[0]
+                .apis
+                .iter()
+                .find(|r| r.name == "liveSleep")
+                .unwrap()
+                .calls,
+            2
+        );
+        assert_eq!(snapshots[1].phase, "timers");
+        assert_eq!(snapshots[1].outcome, "timeout");
+    }
+
+    #[test]
+    fn diagnostic_separates_human_wait_from_counted_time() {
+        let child = Launched::spawn(Command::new("sleep").arg("15")).unwrap();
+        let bridge = Arc::new(FnUiBridge(|_| {
+            thread::sleep(Duration::from_millis(220));
+            Some(UiAnswer::Input(Some(String::new())))
+        }));
+        let vm = PersistentLiveLua::start(
+            scripts(
+                "",
+                &[(
+                    "inputQuery('title','value','')\npcall(function() sleep(600) end)",
+                    "",
+                )],
+            ),
+            Arc::new(child.attach().unwrap()),
+            WritePolicy::PrivateData,
+            Duration::from_millis(150),
+            Some(bridge),
+        )
+        .unwrap();
+        let err = vm
+            .execute_entry(0, true, &BTreeMap::new())
+            .unwrap()
+            .error
+            .unwrap();
+        let waited = metric(&err, "UI wait ");
+        let counted = metric(&err, "counted ");
+        assert!(waited >= 220 && counted >= 150, "{err}");
+        assert!(
+            metric(&err, "elapsed ").abs_diff(counted + waited) <= 1,
+            "{err}"
+        );
+        assert!(
+            counted.abs_diff(metric(&err, " · preparation ") + metric(&err, " · execution ")) <= 1,
+            "{err}"
+        );
+        assert_interrupted_sleep(&err, 1);
+        assert!(err.contains("Enable:2:"), "{err}");
+    }
+
     #[test]
     fn startup_cancel_flag_releases_an_unanswered_prompt() {
         let child = Launched::spawn(Command::new("sleep").arg("15")).unwrap();
@@ -1142,7 +1552,9 @@ mod lifecycle {
                 Some(Arc::new(bridge)),
                 Some(flag),
             )
-            .is_err()
+            .err()
+            .expect("startup should be cancelled")
+            .to_string()
         });
         let request = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         cancel.store(true, SeqCst);
@@ -1152,7 +1564,160 @@ mod lifecycle {
         }
         let exited = worker.is_finished();
         drop(request);
-        assert!(worker.join().unwrap());
+        let err = worker.join().unwrap();
+        assert!(
+            err.contains("Lua execution cancelled · initialization"),
+            "{err}"
+        );
+        assert!(!err.contains("wall time"), "{err}");
         assert!(exited, "startup waited for a reply after cancellation");
     }
+}
+
+#[test]
+fn live_lua_32k_consecutive_read_bytes_fast_and_cache_safe() {
+    let mut target = Target::start();
+    let session = target.attach_writable();
+
+    const SPAN_LEN: usize = 32_768;
+    let buf_addr = session.allocate_memory(SPAN_LEN, None).unwrap();
+    let expected: Vec<u8> = (0..SPAN_LEN)
+        .map(|i| ((i.wrapping_mul(131).wrapping_add(17)) & 0xFF) as u8)
+        .collect();
+    session.write_bytes(buf_addr, &expected).unwrap();
+
+    let table = Table::parse(format!(
+        r#"<CheatTable CheatEngineTableVersion="45">
+  <CheatEntries>
+    <CheatEntry>
+      <ID>1</ID>
+      <Description>"Same 32 KiB Loop"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript><![CDATA[{{$lua}}
+[ENABLE]
+local function same(base, n)
+  for i = 0, n - 1 do
+    local b = readByte(base + i)
+    if b ~= ((i * 131 + 17) & 0xFF) then
+      return false, i, b
+    end
+  end
+  return true
+end
+local ok, bad_i, bad_b = same(0x{buf_addr:X}, {SPAN_LEN})
+assert(ok, 'mismatch at ' .. tostring(bad_i) .. ': ' .. tostring(bad_b))
+print('matched', {SPAN_LEN})
+[DISABLE]
+]]></AssemblerScript>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>2</ID>
+      <Description>"Read Dynamic Address"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript><![CDATA[{{$lua}}
+[ENABLE]
+local addr = getAddress('dyn_target')
+local v = readByte(addr)
+assert(v ~= nil, 'expected readable byte at ' .. string.format('%X', addr))
+print('byte=' .. tostring(v))
+[DISABLE]
+]]></AssemblerScript>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>3</ID>
+      <Description>"Read After Exit"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript><![CDATA[{{$lua}}
+[ENABLE]
+local v = readByte(0x{buf_addr:X})
+print('unexpected=' .. tostring(v))
+[DISABLE]
+]]></AssemblerScript>
+    </CheatEntry>
+  </CheatEntries>
+</CheatTable>"#
+    ))
+    .unwrap();
+
+    let vm = PersistentLiveLua::start(
+        table,
+        Arc::clone(&session),
+        WritePolicy::CodePatch,
+        Duration::from_secs(5),
+        None,
+    )
+    .unwrap();
+    let empty = BTreeMap::new();
+
+    // 1. 32,768 consecutive readByte(base + i) calls must all match and complete well under 2000 ms.
+    let t0 = Instant::now();
+    let step = vm.execute_entry(0, true, &empty).unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(step.error.is_none(), "{:?}", step.error);
+    assert_eq!(step.output, vec![format!("matched\t{SPAN_LEN}")]);
+    eprintln!(
+        "live_lua_32k_consecutive_read_bytes_fast_and_cache_safe: 32768 readByte calls completed in {elapsed_ms} ms"
+    );
+    assert!(
+        elapsed_ms < 2000,
+        "32,768 consecutive readByte calls took {elapsed_ms} ms (expected < 2000 ms)"
+    );
+
+    // 2a. Cache invalidation on remote_mmap right after warming read_maps:
+    //     immediately readable via readByte without waiting for the 250 ms TTL.
+    let fresh_page = session.allocate_memory(4096, None).unwrap();
+    session.write_bytes(fresh_page, &[0xAB]).unwrap();
+    let dyn_syms = BTreeMap::from([("dyn_target".to_owned(), fresh_page)]);
+    let t_mmap = Instant::now();
+    let mmap_step = vm.execute_entry(1, true, &dyn_syms).unwrap();
+    assert!(mmap_step.error.is_none(), "{:?}", mmap_step.error);
+    assert_eq!(mmap_step.output, vec!["byte=171"]);
+    assert!(
+        t_mmap.elapsed() < Duration::from_millis(200),
+        "fresh remote_mmap read took unexpectedly long: {:?}",
+        t_mmap.elapsed()
+    );
+    assert!(vm.execute_entry(1, false, &empty).unwrap().error.is_none());
+
+    // 2b. Cache miss refresh when target process maps memory directly (no Session invalidation):
+    //     warm read_maps, trigger BIGBUF in child, and read immediately via readByte.
+    assert_eq!(session.read_bytes(buf_addr, 1).unwrap(), vec![expected[0]]);
+    let big: Value = serde_json::from_str(&target.send("BIGBUF")).unwrap();
+    let boundary_hit = u64::from_str_radix(
+        big["boundary_hit"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("0x")
+            .unwrap(),
+        16,
+    )
+    .unwrap();
+    let big_syms = BTreeMap::from([("dyn_target".to_owned(), boundary_hit)]);
+    let big_step = vm.execute_entry(1, true, &big_syms).unwrap();
+    assert!(big_step.error.is_none(), "{:?}", big_step.error);
+    assert_eq!(big_step.output, vec!["byte=94"]); // 0x5E == 94
+
+    // 3. Exit detection: warm read_maps, stop the child (QUIT), and verify the very next
+    //    readByte immediately fails with Closed (zero stale reads).
+    assert_eq!(session.read_bytes(buf_addr, 1).unwrap(), vec![expected[0]]);
+    target.quit();
+    let after_exit = vm.execute_entry(2, true, &empty).unwrap();
+    assert!(
+        after_exit
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Game no longer available")),
+        "expected Closed error on first readByte after child exit, got {:?}",
+        after_exit.error
+    );
+    let direct_err = session
+        .read_bytes(buf_addr, 1)
+        .expect_err("direct Session::read_bytes must fail with Closed after child exit");
+    assert_eq!(
+        direct_err.downcast_ref::<AccessError>(),
+        Some(&AccessError::Closed),
+        "unexpected error: {direct_err:#}"
+    );
+
+    drop(vm);
 }
