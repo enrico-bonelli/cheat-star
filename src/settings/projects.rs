@@ -16,7 +16,6 @@ const NAME_LEN: usize = 64;
 struct Panels {
     split: Workspace,
     hide_scanner: bool,
-    show_monitor: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -236,7 +235,6 @@ impl App {
         Panels {
             split: self.workspace,
             hide_scanner: self.scanner.hidden,
-            show_monitor: self.live.open,
         }
     }
 
@@ -309,17 +307,12 @@ impl App {
             Panels {
                 split: prefs.layout.panels,
                 hide_scanner: prefs.layout.hide_scanner,
-                show_monitor: prefs.layout.show_monitor,
             }
         };
         self.doc = None;
         self.error = None;
         self.workspace = panels.split;
         self.scanner.hidden = panels.hide_scanner;
-        self.live = Default::default();
-        if panels.show_monitor {
-            self.live.toggle();
-        }
         self.settings.flush();
     }
 }

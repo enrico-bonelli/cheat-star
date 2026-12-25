@@ -7,7 +7,7 @@
 The desktop app starts in Italian. Press **Ctrl+,** or click **⚙**, select **English**, then click **Done**. The language changes immediately. This guide uses the English control names. Table content, custom types, module names and script text keep their original spelling. Some technical diagnostics and native file dialogs use the underlying library or system language. Enter decimal numbers with a dot in either language.
 
 - **Recent** lists up to ten successfully opened or saved tables. Hover over a name for its path. Selecting a file uses the usual unsaved changes prompt. **×** removes one entry. **Clear recent tables** clears the list. Turning off **Remember recent tables** clears it and stops recording new paths.
-- **Restore window and panel layout** remembers window size, maximization, both dividers, scanner visibility and the Dominions panel. On desktops that report a window position, the app requests a position within the available screen. Wayland normally controls placement. **Reset layout** restores the default size and dividers and shows the scanner.
+- **Restore window and panel layout** remembers window size, maximization, both dividers and scanner visibility. On desktops that report a window position, the app requests a position within the available screen. Wayland normally controls placement. **Reset layout** restores the default size and dividers and shows the scanner.
 - **Snapshot limit** shares the scanner's 1–4096 MiB setting. The default is 512 MiB.
 - Preferences are saved locally in `$XDG_CONFIG_HOME/cheat-star/settings.json` or `~/.config/cheat-star/settings.json` when the variable is missing or relative. The file is replaced atomically with owner-only permissions. Recent paths are stored in plain text where possible. No process IDs, memory, scan inputs, results, watch bindings or CT contents are saved in preferences. Restarting never reopens a table or attaches to a process automatically.
 
@@ -80,9 +80,11 @@ Press **Ctrl+I** or choose **Compatibility** in the status bar. Cheat Star analy
 | Unsupported | The type or expression cannot be interpreted. Hover over the diagnostic to read the full reason. |
 | Scripts | Script records are kept for preview and export. Table Lua is indicated separately. |
 | Groups | Containers organize child entries and may provide a parent address. |
-| Live | This additional filter appears when active watches or the Dominions monitor have sampled values. These rows also count toward their original categories. |
+| Live | This additional filter appears when active watches have sampled values. These rows also count toward their original categories. |
 
 Search the entries by name, ID, address, type or diagnostic. Click a row to reveal it in the inspector, including inside a collapsed group. **Symbols** lists table definitions, unquoted external names and quoted modules separately. Counts include indirect dependencies of successfully compiled entries and count each row once per symbol. Select a name to show its dependent entries. With a process connected, **Bind** and **Unbind** manage unquoted external names for the current session. Bindings never enter the saved XML.
+
+When an explicitly enabled script publishes a symbol, the desktop starts read-only watches on matching table entries up to the shared limit of 256. The table defines each row’s type and offset. A manual binding takes precedence. You can stop individual watches or use **Stop all**. Changing an address refreshes the displayed values without restarting stopped watches. Removing the symbol or ending the script session clears its automatic watches.
 
 ### Auto Assembler declarations
 
@@ -673,7 +675,7 @@ For a range query send `{"op":"query","request":{"range":{"start":4096,"end":410
 
 ### Watch addresses and pointers
 
-Choose the game in **Process**, click **Use for table**, then select **Watch value** in the inspector or the row menu. Watches refresh once per second. Click **Resolved** or use **Copy resolved address** to copy the current hexadecimal location. **Copy address** keeps the expression as written in the table.
+Choose the game in **Process** to attach immediately in read-only mode, then select **Watch value** in the inspector or the row menu. Watches refresh once per second. Click **Resolved** or use **Copy resolved address** to copy the current hexadecimal location. **Copy address** keeps the expression as written in the table.
 
 The following forms work with the supported numeric and text types.
 
@@ -699,7 +701,7 @@ Opening a file never starts generic watches. Newly added direct addresses are wa
 
 ## Memory viewer
 
-Select a game in **Process** and click **Use for table** or complete a scan. Click a **Current** value to open the memory browser. **Memory** and **Ctrl+M** use the single checked result, the only match or the last clicked result address. Alternatively, right-click an address or table row and choose **Browse memory**. For symbolic or pointer entries, start **Watch value** and wait for a resolved address.
+Select a game in **Process** to attach immediately in read-only mode; the live session bar stays visible even when the scanner is hidden and gives 1-click access to **Memory browser** (**Ctrl+M**), **Enable writes**, and **Allow scripts**. Opening **Memory browser** without a specific address automatically jumps to a readable/executable address in the attached process. Double-click a scan result’s **Current** value (or choose **Change value** in the toolbar or right-click menu) to edit it directly—if the session is read-only, a quick confirmation modal lets you enable writes and edit in one step. **Memory** and **Ctrl+M** use the single checked result, the only match or the last clicked result address. Alternatively, right-click an address or table row and choose **Browse memory**. For symbolic or pointer entries, start **Watch value** and wait for a resolved address.
 
 - Enter a hexadecimal address and press **Enter** or **Go**. Scroll through a page of 16-byte rows. Choose a page size from 1 to 64 KiB (default 4 KiB). **Previous page** and **Next page** keep the position within the page. Signed hexadecimal offsets are relative to the address you opened.
 - Select a byte in the hex or ASCII column. The address column selects the first byte of a row. Type changes update the highlighted range and little-endian preview. Click the preview to copy its value. **Copy address** or **Ctrl+C** with the grid focused copies the exact address.
@@ -710,9 +712,9 @@ Select a game in **Process** and click **Use for table** or complete a scan. Cli
   - Hover over a row to see the full instruction. The decoder reads across adjacent readable mappings and stops at gaps. A red `db` row represents one invalid byte (`valid: false` in JSONL). It cannot be replaced with NOP. Incomplete trailing instructions are omitted.
   - **Previous page** returns to a previously decoded page. **Back** remains available after a failed read. **Change value** in the scanner opens the typed editor in **Hex**.
   - The viewer checks the selected bytes again before writing. If they have changed, it refreshes the sample and requires you to select the instruction again. This check is not atomic. Pausing the viewer only pauses sampling, and the process can still change its memory.
-- In a writable session, double-click the table’s **Value** column or choose **Change value** to edit it in the inspector. Use **Write** for a single change or **Freeze** to hold it. Writes still require an eligible writable mapping. Disconnecting or switching games clears the browser.
+- Double-click the table’s **Value** column or choose **Change value** / **Freeze value** from the row right-click menu (confirming write access in the quick modal if the session is read-only). In the inspector, use **Write** for a single change or **Freeze** to hold it. Writes still require an eligible writable mapping. Disconnecting or switching games clears the browser.
 - On any live Linux session, right-click a scan result or resolved table row and choose **Find what writes to this address** or **Find what accesses this address** to open the non-blocking **Hardware watchpoint** window. Backed by multi-slot `DR0–DR3` debug registers in `cheat-star-ptrace` (supporting up to 4 simultaneous watchpoints via `Session::watch_access_multi` and Lua `debug_setBreakpoint`), it polls hits across all current and newly spawned threads, resolves each triggering instruction and module offset, displays a **Registers** inspector for the selected hit, and offers **Open in Disassembly**, **Copy**, and **Stop**. Closing the window, disconnecting, or switching processes automatically clears debug registers and detaches cleanly.
-- **Opt-in desktop `.CT` script execution & persistent live Lua VM:** Opening a table never activates or executes scripts automatically. On an attached writable session (**Enable writes**), enable the explicit per-session **Allow scripts** toggle to activate or deactivate `.CT` script entries (`[ENABLE]`/`[DISABLE]`) and group activation options (`moActivateChildrenAsWell`, `moDeactivateChildrenAsWell`, `moHideChildren`, `moAlwaysHideChildren`) asynchronously with automatic reverse rollback on failure. Lua and mixed scripts run inside a single persistent live Lua 5.3 VM (`PersistentLiveLua`) per `(session, table)`, preserving `<LuaScript>` initializers, shared globals, helper functions, `AddressList` state, `disableInfo`, and live real-time `createTimer` timers (pumped non-blockingly only while armed) across toggles, with interactive modals for `inputQuery`, `messageDialog`, and `showSelectionList` (pausing the cooperative timeout while waiting for user input), clipboard bridging, and an Inspector **Lua output** log. Disconnecting, switching processes, downgrading to read-only, unchecking **Allow scripts**, or reloading the table automatically cancels any open modal, resets **Allow scripts**, and shuts down the persistent VM cleanly (resuming any paused target and detaching hardware watchpoints).
+- **Opt-in desktop `.CT` script execution & persistent live Lua VM:** Opening a table never activates or executes scripts automatically, and attaching always starts read-only with scripts disabled. Click a row’s `[ ]` checkbox, right-click and choose **Activate script**, or toggle **Allow scripts** in the live session bar or Inspector—if the session is still read-only or scripts are not yet enabled, a quick confirmation modal lets you enable writes and activate in one step (never executing before you confirm). `.CT` script entries (`[ENABLE]`/`[DISABLE]`) and group activation options (`moActivateChildrenAsWell`, `moDeactivateChildrenAsWell`, `moHideChildren`, `moAlwaysHideChildren`) run asynchronously with automatic reverse rollback on failure. Lua and mixed scripts run inside a single persistent live Lua 5.3 VM (`PersistentLiveLua`) per `(session, table)`, preserving `<LuaScript>` initializers, shared globals, helper functions, `AddressList` state, `disableInfo`, and live real-time `createTimer` timers (pumped non-blockingly only while armed) across toggles, with interactive modals for `inputQuery`, `messageDialog`, and `showSelectionList` (pausing the cooperative timeout while waiting for user input), clipboard bridging, and an Inspector **Lua output** log. Disconnecting, switching processes, downgrading to read-only, unchecking **Allow scripts**, or reloading the table automatically cancels any open modal, resets **Allow scripts**, and shuts down the persistent VM cleanly (resuming any paused target and detaching hardware watchpoints).
 
   In the GUI, `writeToClipboard` copies text to the system clipboard. Each `readFromClipboard` call opens an empty field. Use **Paste** or **Ctrl+V**, review the text and click **Share**. **Cancel** returns an empty string.
 
@@ -720,7 +722,7 @@ Select a game in **Process** and click **Use for table** or complete a scan. Cli
 
 ## Value scanner
 
-Open the **Process** menu above the results. Type a name or PID to filter the list and choose a local game. **Refresh** updates the list while the menu is open. If a nonempty filter leaves one process, **Enter** selects it and focuses the value field. Selecting a process alone does not attach or start a scan.
+Open the **Process** menu above the results. Type a name or PID to filter the list and choose a local game. **Refresh** updates the list while the menu is open. If a nonempty filter leaves one process, **Enter** selects it, attaches read-only immediately, and focuses the value field without starting a scan. If Linux denies access, **Reconnect** lets you retry.
 
 **Ctrl+L** shows the idle scanner and selects the current value for replacement. It focuses the minimum for **Between** and switches comparisons or an unknown initial value to **Exact**. Comparison modes hide unused value fields. To restart from a comparison, choose **Exact**, **Between** or **Unknown initial value**.
 
@@ -789,32 +791,7 @@ Cargo builds [cheat-star-fixture](tests/fixtures/scan_target.rs) from the source
 - `REPOINT` switches the two-step chain between `score` and `reserve`. `TOUCH` increments `score`. `DECAY` starts a background thread that decrements `score` and `reserve` every ~5 ms until `STOP_DECAY` or `QUIT`. `QUIT` exits after acknowledgement. EOF also stops the child.
 - Successful commands other than `READ` return `OK`. Unknown fields, malformed inputs, overflow and non-finite results return `ERR`.
 
-Sessions open targets in read-only mode by default, while live write and freeze tests explicitly opt in to writable access (restricted by default to private non-executable `rw-p` mappings, matching the desktop **Enable writes** toggle and CLI `--launch --allow-write` / `--pid --allow-write`). A restrictive CI environment can still deny access to `/proc`. That fails the test explicitly. Tests for the game-specific profile remain opt-in.
-
-## Dominions 6 live monitor
-
-Open **Dominions 6** on the toolbar, select a running Linux instance and click **Connect**. The panel updates gold, fire gems, air gems and blood slaves once a second. Choose a nation when multiple human players are present. Closing the panel or clicking **Disconnect** releases the read-only game handle.
-
-No table is required. With a compatible table open, the same values appear beside direct 4-byte entries using `dp6_nation`, `dp6_nation+F04`, `dp6_nation+F08` and `dp6_nation+F24`. The inspector shows the resolved location of each supported resource. Live values are never written to the table.
-
-This profile checks the native x86-64 ELF build ID and only reads the supported fields and controller flags from the selected game. Access is subject to Linux process permissions. Other builds are unsupported by this profile. The generic scanner works independently. When connected to the same game, the scanner labels matching resource addresses for the selected nation.
-
-For a one-time check, supply the game PID and optionally four expected decimal values in the order shown above. The opt-in UI test requires a single running game with a human player and a compatible table.
-
-```sh
-cargo run --locked --example dom6 -- "$PID"
-DOM6_TABLE=/path/to/table.ct cargo test --locked --bin cheat-star live_dominions_table -- --ignored
-# Open read-only viewer pages around the four resource addresses and compare the bytes.
-DOM6_PID="$PID" cargo test --locked --bin cheat-star live_memory_viewer -- --ignored --nocapture
-# Compare module and table-symbol resolution with the four known resource fields.
-DOM6_PID="$PID" cargo test --locked --lib verify_module_watches -- --ignored --nocapture
-# Requires a single human nation with four nonzero resources.
-DOM6_PID="$PID" cargo test --locked --lib verify_independent_numeric_scans -- --ignored --nocapture
-# Search every byte for a narrow interval around gold and refine to its exact value.
-DOM6_PID="$PID" cargo test --locked --lib verify_unaligned_gold_interval -- --ignored --nocapture
-# Optional unknown baseline with a 3072 MiB data limit.
-DOM6_PID="$PID" cargo test --locked --lib verify_unknown_gold -- --ignored --nocapture
-```
+Sessions open targets in read-only mode by default, while live write and freeze tests explicitly opt in to writable access (restricted by default to private non-executable `rw-p` mappings, matching the desktop **Enable writes** toggle and CLI `--launch --allow-write` / `--pid --allow-write`). A restrictive CI environment can still deny access to `/proc`. That fails the test explicitly.
 
 ## Compatibility
 

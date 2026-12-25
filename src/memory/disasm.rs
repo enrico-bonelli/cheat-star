@@ -2,12 +2,16 @@
 use super::*;
 use cheat_star::scan::{Instruction, format_ce_disassembly};
 
-pub(super) const COUNT: usize = 24;
+pub(super) const COUNT: usize = 64;
 const MAX_HISTORY: usize = 64;
 const H: f32 = 20.;
 const ADDR_W: f32 = 132.;
 const BYTES_W: f32 = 176.;
-const TEXT_W: f32 = 220.;
+
+fn instruction_column_width(total_width: f32) -> f32 {
+    let remaining = (total_width - ADDR_W - BYTES_W).max(160.);
+    (remaining * 0.56).max(160.)
+}
 
 pub(super) enum Event {
     Select(u64),
@@ -77,6 +81,13 @@ impl View {
     #[cfg(test)]
     pub(super) fn is_loaded_for(&self, start: u64) -> bool {
         self.start == start && self.last.is_some() && self.instructions.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed(&mut self, start: u64, instructions: Vec<Instruction>) {
+        self.start = start;
+        self.instructions = Some(instructions);
+        self.last = Some(Instant::now());
     }
 
     pub(super) fn refresh(
@@ -162,6 +173,7 @@ impl View {
         };
         let stale = self.start != start || self.last.is_none();
         let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), H), Sense::hover());
+        let text_w = instruction_column_width(header.width());
         let hp = ui.painter_at(header);
         let hx = header.left();
         let hy = header.center().y;
@@ -170,20 +182,28 @@ impl View {
         draw_cell(
             &hp,
             hx + ADDR_W + BYTES_W + 4.,
-            TEXT_W - 8.,
+            text_w - 8.,
             hy,
             tr("Instruction"),
             MUTED,
         );
-        let sym_x = hx + ADDR_W + BYTES_W + TEXT_W + 4.;
+        let sym_x = hx + ADDR_W + BYTES_W + text_w + 4.;
         let sym_w = (header.right() - sym_x - 4.).max(40.);
         draw_cell(&hp, sym_x, sym_w, hy, tr("Target / Symbol"), MUTED);
 
+        let footer_h = if stale {
+            if has_error { 64. } else { 32. }
+        } else {
+            let status_h = if self.reselect && has_error { 56. } else { 40. };
+            5. + 31. + if writable { 31. } else { 0. } + status_h
+        };
+        let scroll_h = (ui.available_height() - footer_h).max(6. * H);
         let mut event = None;
         let scroll = egui::ScrollArea::vertical()
             .id_salt("memory-disasm")
             .auto_shrink([false, false])
-            .max_height((ui.ctx().content_rect().height() - 270.).clamp(6. * H, 16. * H));
+            .min_scrolled_height(scroll_h)
+            .max_height(scroll_h);
         scroll.show(ui, |ui| {
             if insns.is_empty() {
                 ui.label(tr("No instructions decoded at this address."));
@@ -224,7 +244,7 @@ impl View {
                 draw_cell(
                     &painter,
                     x + ADDR_W + BYTES_W + 4.,
-                    TEXT_W - 8.,
+                    text_w - 8.,
                     y,
                     &insn.text,
                     if !insn.valid {
@@ -241,7 +261,7 @@ impl View {
                     (None, None) => String::new(),
                 };
                 if !target_text.is_empty() {
-                    let sx = x + ADDR_W + BYTES_W + TEXT_W + 4.;
+                    let sx = x + ADDR_W + BYTES_W + text_w + 4.;
                     let sw = (rect.right() - sx - 4.).max(40.);
                     draw_cell(&painter, sx, sw, y, &target_text, CHANGED);
                 }
@@ -311,11 +331,12 @@ impl View {
 
         if writable {
             ui.horizontal(|ui| {
+                let input_w = (ui.available_width() - 120.).clamp(220., 480.);
                 let field = ui.add_enabled(
                     editable.is_some(),
                     egui::TextEdit::singleline(&mut self.assemble_input)
                         .font(egui::TextStyle::Monospace)
-                        .desired_width(220.)
+                        .desired_width(input_w)
                         .hint_text(tr("e.g. mov eax, 1")),
                 );
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));

@@ -2,11 +2,6 @@ use crate::desktop::i18n::tr;
 #[macro_use]
 mod i18n;
 mod capabilities;
-#[cfg(feature = "dom6")]
-mod live;
-#[cfg(not(feature = "dom6"))]
-#[path = "no_profile.rs"]
-mod live;
 mod memory;
 mod organize;
 mod report;
@@ -16,7 +11,6 @@ mod settings;
 mod value_editor;
 mod watch;
 mod workspace;
-use live::Live;
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]
@@ -139,6 +133,26 @@ enum Pending {
     Close,
 }
 
+#[derive(Clone)]
+enum ConsentAction {
+    Scripts { toggle_key: Option<usize> },
+    EditScanValue { address: u64, kind: Kind },
+    EditTableValue { key: usize },
+    FreezeTableValue { key: usize },
+}
+
+struct QuickConsent {
+    session: std::sync::Weak<cheat_star::scan::Session>,
+    process_name: String,
+    needs_writes: bool,
+    action: ConsentAction,
+}
+
+struct PendingAfterWrite {
+    process: cheat_star::scan::Process,
+    action: ConsentAction,
+}
+
 #[derive(Default)]
 struct App {
     settings: settings::Settings,
@@ -146,11 +160,13 @@ struct App {
     library: Option<settings::library::Dialog>,
     project_dialog: Option<settings::projects::Dialog>,
     workspace: workspace::Workspace,
-    live: Live,
     scanner: scanner::Scanner,
     doc: Option<Editor>,
     pending: Option<Pending>,
+    consent: Option<QuickConsent>,
+    after_write: Option<PendingAfterWrite>,
     draft: Option<watch::Draft>,
+    last_draft_kind: Option<(Kind, usize)>,
     error: Option<String>,
     closing: bool,
     #[cfg(test)]
@@ -158,6 +174,23 @@ struct App {
 }
 
 impl App {
+    fn new_draft(&self) -> watch::Draft {
+        match self.last_draft_kind {
+            Some((kind, units)) => watch::Draft::with_kind(kind, units),
+            None => watch::Draft::default(),
+        }
+    }
+
+    fn remember_draft_kind(&mut self, address: &cheat_star::Address) {
+        let units = if address.kind.text() {
+            address.units()
+        } else {
+            16
+        };
+        self.last_draft_kind = Some((address.kind, units));
+        self.scanner.viewer.remember_added_kind(address);
+    }
+
     fn transfer(&mut self, records: Vec<impl Into<TableRecord>>) -> bool {
         let doc = self
             .doc
@@ -312,10 +345,311 @@ impl App {
         }
     }
 
+    fn request_consent(&mut self, action: ConsentAction) {
+        let Some(session) = self.scanner.session.as_ref() else {
+            self.scanner.focus_process();
+            self.error = Some(tr("Connect a process in Scanner first").into());
+            return;
+        };
+        let proc = session.process();
+        self.consent = Some(QuickConsent {
+            session: std::sync::Arc::downgrade(session),
+            process_name: format!("{} · PID {}", proc.name, proc.pid),
+            needs_writes: !session.is_writable(),
+            action,
+        });
+    }
+
+    fn execute_consent_action(&mut self, ctx: &Context, action: ConsentAction) {
+        match action {
+            ConsentAction::Scripts { toggle_key } => {
+                if let Some(doc) = &mut self.doc {
+                    doc.watches.bind(self.scanner.session.as_ref());
+                    doc.scripts.bind(self.scanner.session.as_ref());
+                    doc.scripts.set_allow_scripts(true);
+                    if let Some(key) = toggle_key
+                        && let Some(idx) = doc.table.entries.iter().position(|e| e.key() == key)
+                    {
+                        doc.selected = Some(idx);
+                        doc.organization.reset_selection();
+                        doc.show_lua = false;
+                        let _ = doc.scripts.toggle(ctx, &doc.table, idx);
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            ConsentAction::EditScanValue { address, kind } => {
+                self.scanner.viewer.edit(address, kind);
+                ctx.request_repaint();
+            }
+            ConsentAction::EditTableValue { key } => {
+                if let Some(doc) = &mut self.doc {
+                    doc.watches.bind(self.scanner.session.as_ref());
+                    if let Some(idx) = doc.table.entries.iter().position(|e| e.key() == key) {
+                        doc.selected = Some(idx);
+                        doc.organization.reset_selection();
+                        doc.show_lua = false;
+                        doc.watches.request_edit(key);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            ConsentAction::FreezeTableValue { key } => {
+                if let Some(doc) = &mut self.doc
+                    && let Some(session) = self.scanner.session.as_ref()
+                {
+                    doc.watches.bind(Some(session));
+                    if let Some(idx) = doc.table.entries.iter().position(|e| e.key() == key)
+                        && let Ok(plan) = doc.table.watch(idx)
+                    {
+                        doc.selected = Some(idx);
+                        doc.organization.reset_selection();
+                        doc.show_lua = false;
+                        if !doc.watches.contains(idx) {
+                            doc.watches.add(idx, plan.clone());
+                        }
+                        let value = doc
+                            .watches
+                            .editable(idx)
+                            .map(str::to_owned)
+                            .or_else(|| doc.watches.sample_editable_now(&plan));
+                        if let Some(val) = value {
+                            if let Err(err) = doc.watches.freeze(key, plan, val) {
+                                self.error = Some(i18n::engine(&err));
+                            }
+                        } else {
+                            self.error = Some(tr("Enter or watch a value first").into());
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_consent_and_after_write(&mut self, ctx: &Context) {
+        if let Some(consent) = &self.consent {
+            let still_same_session = self.scanner.session.as_ref().is_some_and(|s| {
+                consent
+                    .session
+                    .upgrade()
+                    .is_some_and(|c| std::sync::Arc::ptr_eq(s, &c))
+            });
+            if !still_same_session {
+                self.consent = None;
+            }
+        }
+        if !self.scanner.busy()
+            && let Some(pending) = self.after_write.take()
+            && self
+                .scanner
+                .session
+                .as_ref()
+                .is_some_and(|s| s.is_writable() && *s.process() == pending.process)
+        {
+            self.execute_consent_action(ctx, pending.action);
+        }
+    }
+
+    fn draw_session_bar(&mut self, ui: &mut Ui, ctx: &Context) {
+        let Some(session) = self.scanner.session.as_ref().cloned() else {
+            return;
+        };
+        let proc = session.process();
+        let writable = session.is_writable();
+        let busy = self.scanner.busy();
+        let mut request_scripts_consent = false;
+        Panel::top("session-bar")
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(Color32::from_rgb(20, 28, 39))
+                    .inner_margin(egui::Margin::symmetric(9, 3)),
+            )
+            .show(ui, |ui| {
+                ui.spacing_mut().button_padding = vec2(6., 2.);
+                ui.spacing_mut().interact_size.y = 20.;
+                ui.spacing_mut().item_spacing.x = 6.;
+                ui.horizontal(|ui| {
+                    let dot_color = if writable { AMBER } else { ACCENT };
+                    ui.colored_label(dot_color, "●");
+                    let badge = format!("{} · PID {}", proc.name, proc.pid);
+                    let mode_label = if busy {
+                        tr("Attaching…")
+                    } else if writable {
+                        tr("Writable")
+                    } else {
+                        tr("Read only")
+                    };
+                    let reserve = if self.doc.is_some() { 470. } else { 355. };
+                    ui.add_sized(
+                        [(ui.available_width() - reserve).clamp(72., 240.), 22.],
+                        egui::Label::new(RichText::new(&badge).strong().color(TEXT)).truncate(),
+                    )
+                    .on_hover_text(&badge);
+                    ui.colored_label(dot_color, mode_label);
+                    if busy {
+                        ui.spinner();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .button(tr("Memory browser"))
+                            .on_hover_text(tr("Open memory viewer · Ctrl+M"))
+                            .clicked()
+                        {
+                            self.scanner.browse_result();
+                        }
+                        let mode_btn = if busy {
+                            tr("Attaching…")
+                        } else if writable {
+                            tr("Switch to read-only")
+                        } else {
+                            tr("Enable writes")
+                        };
+                        let mode_hint = if writable {
+                            tr("Re-attach read-only and stop active freezes")
+                        } else {
+                            tr("Re-attach with write access to edit or freeze live values")
+                        };
+                        if ui
+                            .add_enabled(!busy, Button::new(mode_btn))
+                            .on_hover_text(mode_hint)
+                            .clicked()
+                        {
+                            let next_mode = if writable {
+                                cheat_star::scan::AccessMode::ReadOnly
+                            } else {
+                                cheat_star::scan::AccessMode::ReadWrite
+                            };
+                            self.scanner.change_access(ctx, next_mode);
+                        }
+                        if let Some(doc) = &mut self.doc {
+                            doc.scripts.bind(Some(&session));
+                            let mut allow = doc.scripts.allow_scripts();
+                            let enabled = !doc.scripts.busy() || doc.scripts.modal_open();
+                            let resp = ui
+                                .add_enabled(
+                                    enabled,
+                                    egui::Checkbox::new(&mut allow, tr("Allow scripts")),
+                                )
+                                .on_hover_text(if writable {
+                                    tr("Allow executing Auto Assembler and Lua scripts on the connected process")
+                                } else {
+                                    tr("Click to enable writes and allow scripts on the connected process")
+                                });
+                            if resp.changed() {
+                                if writable {
+                                    doc.scripts.set_allow_scripts(allow);
+                                } else {
+                                    request_scripts_consent = true;
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        if request_scripts_consent {
+            self.request_consent(ConsentAction::Scripts { toggle_key: None });
+        }
+    }
+
+    fn draw_consent_modal(&mut self, ctx: &Context) {
+        let Some(consent) = &self.consent else {
+            return;
+        };
+        let (heading, message, confirm_label) = match (&consent.action, consent.needs_writes) {
+            (
+                ConsentAction::Scripts {
+                    toggle_key: Some(_),
+                },
+                true,
+            ) => (
+                tr("Enable writes and scripts?"),
+                localized_format!(
+                    "Enable writes and scripts for {}?",
+                    "Abilitare scritture e script per {}?",
+                    consent.process_name
+                ),
+                tr("Enable & activate"),
+            ),
+            (ConsentAction::Scripts { toggle_key: None }, true) => (
+                tr("Enable writes and scripts?"),
+                localized_format!(
+                    "Enable writes and scripts for {}?",
+                    "Abilitare scritture e script per {}?",
+                    consent.process_name
+                ),
+                tr("Enable writes & scripts"),
+            ),
+            (ConsentAction::Scripts { .. }, false) => (
+                tr("Enable scripts?"),
+                localized_format!(
+                    "Allow running scripts on {}?",
+                    "Consentire l’esecuzione di script su {}?",
+                    consent.process_name
+                ),
+                tr("Enable & activate"),
+            ),
+            (ConsentAction::EditScanValue { .. } | ConsentAction::EditTableValue { .. }, _) => (
+                tr("Enable writes?"),
+                localized_format!(
+                    "Enable writes for {} to edit this value?",
+                    "Abilitare le scritture per {} per modificare questo valore?",
+                    consent.process_name
+                ),
+                tr("Enable writes & edit"),
+            ),
+            (ConsentAction::FreezeTableValue { .. }, _) => (
+                tr("Enable writes?"),
+                localized_format!(
+                    "Enable writes for {} to freeze this value?",
+                    "Abilitare le scritture per {} per bloccare questo valore?",
+                    consent.process_name
+                ),
+                tr("Enable writes & freeze"),
+            ),
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new("quick-consent".into()).show(ctx, |ui| {
+            ui.set_width(380.);
+            ui.heading(heading);
+            ui.label(message);
+            ui.add_space(6.);
+            ui.horizontal(|ui| {
+                confirm = primary(ui, confirm_label).clicked();
+                cancel = ui.button(tr("Cancel")).clicked();
+            });
+        });
+        if confirm {
+            let consent = self.consent.take().unwrap();
+            if consent.needs_writes {
+                if let Some(session) = self.scanner.session.as_ref() {
+                    self.after_write = Some(PendingAfterWrite {
+                        process: session.process().clone(),
+                        action: consent.action,
+                    });
+                    self.scanner
+                        .change_access(ctx, cheat_star::scan::AccessMode::ReadWrite);
+                }
+            } else {
+                self.execute_consent_action(ctx, consent.action);
+            }
+        } else if cancel || modal.should_close() {
+            self.consent = None;
+        }
+    }
+
     fn draw_localized(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.scanner.watchpoint.poll_state(&ctx);
         self.collect_watchpoint_error(&ctx);
+        if self.scanner.session.is_some()
+            && self.error.as_deref() == Some(tr("Connect a process in Scanner first"))
+        {
+            self.error = None;
+        }
+        self.poll_consent_and_after_write(&ctx);
         if !self.closing
             && ctx.input(|i| i.viewport().close_requested())
             && self.doc.as_ref().is_some_and(|d| d.table.changed())
@@ -329,6 +663,7 @@ impl App {
             && self.project_dialog.is_none()
             && self.library.is_none()
             && self.pending.is_none()
+            && self.consent.is_none()
             && self.draft.is_none()
             && self.doc.as_ref().is_none_or(|doc| {
                 doc.dialog.is_none() && doc.report.is_none() && !doc.scripts.modal_open()
@@ -433,14 +768,6 @@ impl App {
                                 .button(tr("New"))
                                 .on_hover_text(tr("New table · Ctrl+N"))
                                 .clicked();
-                            #[cfg(feature = "dom6")]
-                            if ui
-                                .selectable_label(self.live.open, "Dominions 6")
-                                .on_hover_text(tr("Toggle the read-only resource monitor"))
-                                .clicked()
-                            {
-                                self.live.toggle();
-                            }
                             if ui
                                 .selectable_label(!self.scanner.hidden, "Scanner")
                                 .on_hover_text(tr("Show or hide the scanner"))
@@ -452,7 +779,7 @@ impl App {
                     });
                 });
 
-            self.live.draw(ui);
+            self.draw_session_bar(ui, &ctx);
         }
         if let Some(doc) = &mut self.doc {
             doc.watches.bind(self.scanner.session.as_ref());
@@ -558,30 +885,45 @@ impl App {
 
         let was_busy = self.scanner.busy();
         self.scanner.poll(ui);
+        self.poll_consent_and_after_write(&ctx);
         if active && !was_busy {
             self.scanner.shortcuts(&ctx);
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let mut panes = self.workspace.panes(ui, !self.scanner.hidden);
             if let Some(scan) = &mut panes.scan {
-                self.scanner.draw(scan, &self.live);
+                self.scanner.draw(scan);
                 if let Some(request) = self.scanner.transfer.take() {
                     use scanner::Transfer;
-                    let (records, single) = match request {
-                        Transfer::Connect => (Vec::new(), None),
-                        Transfer::Batch(records) => (records, None),
-                        Transfer::Single(index, record) => (vec![record], Some(index)),
-                    };
-                    if self.transfer(records) {
-                        self.scanner.transferred(single);
+                    match request {
+                        Transfer::Connect => {
+                            if let Some(doc) = &mut self.doc {
+                                doc.watches.bind(self.scanner.session.as_ref());
+                                doc.scripts.bind(self.scanner.session.as_ref());
+                            }
+                        }
+                        Transfer::Batch(records) => {
+                            if self.transfer(records) {
+                                self.scanner.transferred(None);
+                            }
+                        }
+                        Transfer::Single(index, record) => {
+                            if self.transfer(vec![record]) {
+                                self.scanner.transferred(Some(index));
+                            }
+                        }
                     }
                 }
             }
+            if let Some((address, kind)) = self.scanner.take_edit_request() {
+                self.request_consent(ConsentAction::EditScanValue { address, kind });
+            }
+            let mut pending_consent: Option<ConsentAction> = None;
+            let mut add_requested = false;
             if let Some(doc) = &mut self.doc {
                 doc.watches.bind(self.scanner.session.as_ref());
                 doc.scripts.bind(self.scanner.session.as_ref());
-                if doc.scripts.poll(&ctx, &doc.table, &mut doc.collapsed) {
-                    doc.watches.refresh();
+                if doc.poll_scripts(&ctx) {
                     self.scanner.visible.invalidate();
                 }
                 doc.watches.tick(&panes.table.list);
@@ -591,7 +933,6 @@ impl App {
                 doc.draw(
                     &mut panes.table,
                     find,
-                    &self.live,
                     active && !self.scanner.viewer.is_open() && !self.scanner.watchpoint.is_open(),
                 );
                 if let Some(command) = doc.organization.pending.take() {
@@ -614,9 +955,17 @@ impl App {
                         .watchpoint
                         .start(std::sync::Arc::clone(session), at, access, size);
                 }
-                if std::mem::take(&mut doc.add_requested) {
-                    self.draft = Some(watch::Draft::default());
+                if let Some(idx) = doc.request_script_toggle.take() {
+                    let key = doc.table.entries.get(idx).map(cheat_star::Entry::key);
+                    pending_consent = Some(ConsentAction::Scripts { toggle_key: key });
+                } else if std::mem::take(&mut doc.request_allow_scripts) {
+                    pending_consent = Some(ConsentAction::Scripts { toggle_key: None });
+                } else if let Some(key) = doc.request_value_edit.take() {
+                    pending_consent = Some(ConsentAction::EditTableValue { key });
+                } else if let Some(key) = doc.request_value_freeze.take() {
+                    pending_consent = Some(ConsentAction::FreezeTableValue { key });
                 }
+                add_requested = std::mem::take(&mut doc.add_requested);
             } else {
                 let ui = &mut panes.table.list;
                 ui.horizontal(|ui| {
@@ -630,7 +979,7 @@ impl App {
                         }
                     }
                     if ui.button(tr("Add address")).clicked() {
-                        self.draft = Some(watch::Draft::default());
+                        add_requested = true;
                     }
                 });
                 ui.separator();
@@ -649,11 +998,18 @@ impl App {
                     tr("Select a table entry to view its address, type and live value."),
                 );
             }
+            if add_requested {
+                self.draft = Some(self.new_draft());
+            }
+            if let Some(action) = pending_consent {
+                self.request_consent(action);
+            }
         });
         if !self.settings.open
             && self.project_dialog.is_none()
             && self.library.is_none()
             && self.pending.is_none()
+            && self.consent.is_none()
             && self.draft.is_none()
             && self.doc.as_ref().is_none_or(|doc| {
                 doc.dialog.is_none() && doc.report.is_none() && !doc.scripts.modal_open()
@@ -668,6 +1024,7 @@ impl App {
             && self.project_dialog.is_none()
             && self.library.is_none()
             && self.pending.is_none()
+            && self.consent.is_none()
             && self.draft.is_none()
             && self.doc.as_ref().is_none_or(|doc| {
                 doc.dialog.is_none() && doc.report.is_none() && !doc.scripts.modal_open()
@@ -675,7 +1032,10 @@ impl App {
             && let Some(session) = self.scanner.session.as_ref()
             && let Some(record) = self.scanner.viewer.draw(&ctx, session)
         {
-            self.transfer(vec![record]);
+            let address = record.address;
+            if self.transfer(vec![record]) {
+                self.remember_draft_kind(&address);
+            }
         }
         if let Some(draft) = self.scanner.viewer.draft.take() {
             self.draft = Some(draft);
@@ -691,15 +1051,20 @@ impl App {
             }
         }
         if self.pending.is_none()
+            && self.consent.is_none()
             && let Some(draft) = &mut self.draft
             && let Some(action) = draft.draw(&ctx)
         {
             self.draft = None;
             if let watch::Action::Add(record) = action {
-                self.transfer(vec![record]);
+                let address = record.address;
+                if self.transfer(vec![record]) {
+                    self.remember_draft_kind(&address);
+                }
             }
         }
         if self.pending.is_none()
+            && self.consent.is_none()
             && self.draft.is_none()
             && let Some(doc) = &mut self.doc
         {
@@ -707,21 +1072,26 @@ impl App {
                 doc.report = Some(report::Dialog::new(&doc.table));
             }
             doc.draw_dialog(&ctx);
-            doc.draw_report(&ctx, &self.live);
+            doc.draw_report(&ctx);
             doc.scripts.draw_dialogs(&ctx);
         }
         self.settings_ui(&ctx);
         self.project_ui(&ctx);
         self.library_ui(&ctx);
         if self.pending.is_none()
+            && self.consent.is_none()
             && let Some(record) = self.scanner.range_dialog(&ctx)
         {
             self.transfer(vec![record]);
         }
         if self.pending.is_none()
+            && self.consent.is_none()
             && let Some(record) = self.scanner.pointer_dialog(&ctx)
         {
             self.transfer(vec![record]);
+        }
+        if self.pending.is_none() {
+            self.draw_consent_modal(&ctx);
         }
         if self.pending.is_some() {
             let mut discard = false;
@@ -778,6 +1148,10 @@ struct Editor {
     browse: Option<(u64, Kind)>,
     find_pointers: Option<(u64, Kind)>,
     find_access: Option<(u64, Kind, cheat_star::scan::WatchAccess)>,
+    request_script_toggle: Option<usize>,
+    request_allow_scripts: bool,
+    request_value_edit: Option<usize>,
+    request_value_freeze: Option<usize>,
     reveal_added: bool,
 }
 

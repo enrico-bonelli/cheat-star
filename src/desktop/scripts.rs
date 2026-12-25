@@ -253,6 +253,7 @@ impl ScriptRunner {
         self.last_timer_pulse = None;
         self.timer_error = None;
         self.vm_key_to_index.clear();
+        self.symbols.clear();
         if let Some(vm) = self.live_vm.take() {
             vm.shutdown();
         }
@@ -296,7 +297,6 @@ impl ScriptRunner {
             self.allow_scripts = false;
             self.active.clear();
             self.errors.clear();
-            self.symbols.clear();
             self.lua_log.clear();
         }
     }
@@ -309,6 +309,10 @@ impl ScriptRunner {
         self.session.upgrade().is_some_and(|s| s.is_writable())
     }
 
+    pub(super) fn symbols(&self) -> &BTreeMap<String, u64> {
+        &self.symbols
+    }
+
     pub(super) fn allow_scripts(&self) -> bool {
         self.allow_scripts && self.writable()
     }
@@ -318,7 +322,6 @@ impl ScriptRunner {
         if self.allow_scripts && !next {
             self.shutdown_vm();
             self.errors.clear();
-            self.symbols.clear();
             self.lua_log.clear();
             for key in std::mem::take(&mut self.active) {
                 self.errors.insert(
@@ -1071,30 +1074,34 @@ impl ScriptRunner {
     }
 
     /// Inspector header opt-in toggle (`"Allow scripts"` / `"Consenti script"`).
-    pub(super) fn header_controls(&mut self, ui: &mut Ui) {
+    /// Returns `true` when the user clicked the toggle while the session is read-only
+    /// (requiring a quick-consent confirmation before switching to read-write).
+    pub(super) fn header_controls(&mut self, ui: &mut Ui) -> bool {
         if !self.connected() {
-            return;
+            return false;
         }
         let writable = self.writable();
+        let mut request_consent = false;
         ui.horizontal_wrapped(|ui| {
             let mut allow = self.allow_scripts && writable;
-            let checkbox_enabled =
-                writable && (self.pending.is_none() || self.active_modal.is_some());
+            let checkbox_enabled = self.pending.is_none() || self.active_modal.is_some();
             let resp = ui
                 .add_enabled(
                     checkbox_enabled,
                     egui::Checkbox::new(&mut allow, tr("Allow scripts")),
                 )
-                .on_hover_text(tr(
-                    "Allow executing Auto Assembler and Lua scripts on the connected process",
-                ))
-                .on_disabled_hover_text(if !writable {
-                    tr("Enable writes on the connected process first")
+                .on_hover_text(if writable {
+                    tr("Allow executing Auto Assembler and Lua scripts on the connected process")
                 } else {
-                    tr("Script execution in progress")
-                });
-            if writable && resp.changed() {
-                self.set_allow_scripts(allow);
+                    tr("Click to enable writes and allow scripts on the connected process")
+                })
+                .on_disabled_hover_text(tr("Script execution in progress"));
+            if resp.changed() {
+                if writable {
+                    self.set_allow_scripts(allow);
+                } else {
+                    request_consent = true;
+                }
             }
             if !writable {
                 ui.colored_label(MUTED, tr("Read-only session"));
@@ -1114,6 +1121,7 @@ impl ScriptRunner {
                 }
             }
         });
+        request_consent
     }
 
     /// Inspector live Lua output log and timer error banner.
@@ -1163,15 +1171,19 @@ impl ScriptRunner {
     }
 
     /// Per-entry activation button, group flag summary, and full error banner in Inspector.
-    pub(super) fn entry_controls(&mut self, ui: &mut Ui, table: &Table, index: usize) {
+    /// Returns `true` when the user clicked Activate while disconnected, read-only, or
+    /// without `allow_scripts` so the caller can guide them through process selection or consent.
+    pub(super) fn entry_controls(&mut self, ui: &mut Ui, table: &Table, index: usize) -> bool {
         if !is_toggleable(table, index) {
-            return;
+            return false;
         }
         let entry = &table.entries[index];
         let key = entry.key();
         let active = self.is_active(key);
         let running = self.is_running(key);
         let can_toggle = self.can_execute();
+        let clickable = !self.busy() && !self.modal_open();
+        let mut needs_consent = false;
 
         ui.horizontal_wrapped(|ui| {
             let label = if running {
@@ -1181,16 +1193,25 @@ impl ScriptRunner {
             } else {
                 tr("Activate")
             };
+            let hover = if active {
+                tr("Deactivate script")
+            } else if can_toggle {
+                tr("Activate script")
+            } else if !self.connected() {
+                tr("Click to select a process and activate")
+            } else {
+                tr("Click to enable scripts and activate")
+            };
             let btn = ui
-                .add_enabled(can_toggle, Button::new(label))
-                .on_hover_text(if active {
-                    tr("Deactivate script")
-                } else {
-                    tr("Activate script")
-                })
+                .add_enabled(clickable, Button::new(label))
+                .on_hover_text(hover)
                 .on_disabled_hover_text(self.disabled_hint());
             if btn.clicked() {
-                let _ = self.toggle(ui.ctx(), table, index);
+                if can_toggle {
+                    let _ = self.toggle(ui.ctx(), table, index);
+                } else {
+                    needs_consent = true;
+                }
             }
             if running {
                 ui.spinner();
@@ -1216,6 +1237,7 @@ impl ScriptRunner {
                 }
             });
         }
+        needs_consent
     }
 
     /// Compact bottom status bar summary.
@@ -3227,5 +3249,258 @@ print('all-modals-ok')
             doc.scripts.lua_log().iter().cloned().collect::<Vec<_>>(),
             vec!["all-modals-ok"]
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn row_checkbox_hit_test_and_quick_consent_activates_live_script_at_760x480() {
+        use crate::desktop::i18n::Language;
+        use crate::desktop::tests::click_with;
+        use cheat_star::scan::Launched;
+        use std::{
+            io::{BufRead, BufReader, Write},
+            process::{Command, Stdio},
+            sync::atomic::{AtomicI32, Ordering::SeqCst},
+        };
+
+        if std::env::var_os("CHEAT_STAR_GUI_ROW_CHECKBOX_FIXTURE").is_some() {
+            let value = AtomicI32::new(77);
+            println!("\nready {:x}", value.as_ptr() as usize);
+            let mut out = std::io::stdout().lock();
+            for line in std::io::stdin().lock().lines() {
+                let line = line.unwrap();
+                match line.trim() {
+                    "READ" => {
+                        writeln!(out, "{}", value.load(SeqCst)).unwrap();
+                        out.flush().unwrap();
+                    }
+                    "QUIT" => {
+                        writeln!(out, "OK").unwrap();
+                        out.flush().unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            std::hint::black_box(&value);
+            return;
+        }
+
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "desktop::scripts::tests::row_checkbox_hit_test_and_quick_consent_activates_live_script_at_760x480",
+            "--nocapture",
+        ])
+        .env("CHEAT_STAR_GUI_ROW_CHECKBOX_FIXTURE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+
+        let mut launched = Launched::spawn(&mut cmd).unwrap();
+        let mut lines = BufReader::new(launched.child_mut().stdout.take().unwrap()).lines();
+        let data_addr = lines
+            .by_ref()
+            .map(Result::unwrap)
+            .find_map(|s| u64::from_str_radix(s.strip_prefix("ready ")?, 16).ok())
+            .unwrap();
+        let mut stdin = launched.child_mut().stdin.take().unwrap();
+        let mut send = |req: &str| {
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+            lines.next().unwrap().unwrap()
+        };
+        assert_eq!(send("READ"), "77");
+
+        let xml = format!(
+            r#"<CheatTable CheatEngineTableVersion="45">
+  <CheatEntries>
+    <CheatEntry>
+      <ID>1</ID>
+      <Description>"Boost Script"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript><![CDATA[{{$lua}}
+[ENABLE]
+writeInteger(0x{data_addr:X}, 4242)
+[DISABLE]
+writeInteger(0x{data_addr:X}, 77)
+]]></AssemblerScript>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>2</ID>
+      <Description>"Live Counter"</Description>
+      <VariableType>4 Bytes</VariableType>
+      <Address>{data_addr:X}</Address>
+    </CheatEntry>
+  </CheatEntries>
+</CheatTable>"#
+        );
+
+        let ctx = Context::default();
+        style(&ctx);
+        let mut app = App::default();
+        app.scanner.hidden = true;
+        app.doc = Some(Editor::new(Table::parse(xml).unwrap(), None));
+
+        // 1. Disconnected: clicking "[ ]" on the script row opens Scanner + focuses Process picker, never activates.
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "[ ]").is_some());
+        click(&ctx, &mut app, "[ ]");
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(!app.scanner.hidden);
+        assert!(label(&out, "Connect a process in Scanner first").is_some());
+        assert!(!app.doc.as_ref().unwrap().rename);
+        assert_eq!(send("READ"), "77");
+
+        // 2. Attach ReadOnly (Scanner hidden): clicking actual "[ ]" coordinates opens QuickConsent (never swallowed by row!).
+        let ro = Arc::new(launched.attach().unwrap());
+        app.scanner.session = Some(ro);
+        app.scanner.hidden = true;
+        frame(&ctx, &mut app, vec![]);
+
+        click(&ctx, &mut app, "[ ]");
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "Enable writes and scripts?").is_some());
+        assert!(label(&out, "Enable & activate").is_some());
+        assert!(label(&out, "Cancel").is_some());
+        assert!(!app.doc.as_ref().unwrap().rename);
+        assert!(!app.scanner.session.as_ref().unwrap().is_writable());
+        assert!(!app.doc.as_ref().unwrap().scripts.allow_scripts());
+        assert_eq!(send("READ"), "77");
+
+        // Verify Italian consent modal + session bar at 760x480 have zero clipped labels.
+        app.settings.test_language(Language::Italian);
+        let out_it = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out_it, "Abilitare scritture e script?").is_some());
+        assert!(label(&out_it, "Abilita e attiva").is_some());
+        assert!(label(&out_it, "Browser memoria").is_some());
+        app.settings.test_language(Language::English);
+        frame(&ctx, &mut app, vec![]);
+
+        // Cancel leaves ReadOnly and script inactive.
+        click(&ctx, &mut app, "Cancel");
+        frame(&ctx, &mut app, vec![]);
+        assert!(!app.scanner.session.as_ref().unwrap().is_writable());
+        assert!(!app.doc.as_ref().unwrap().scripts.allow_scripts());
+        assert_eq!(send("READ"), "77");
+
+        // 3. Right-click script row in the table (x < 400, not the Inspector description field) -> "Activate script" -> QuickConsent -> "Enable & activate" runs script live!
+        let row_pos = {
+            let out = frame(&ctx, &mut app, vec![]);
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Boost Script" && t.pos.x < 400. => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .expect("table row for Boost Script")
+        };
+        for pressed in [true, false] {
+            frame(
+                &ctx,
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(row_pos),
+                    egui::Event::PointerButton {
+                        pos: row_pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "Activate script").is_some());
+        click(&ctx, &mut app, "Activate script");
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "Enable & activate").is_some());
+        click(&ctx, &mut app, "Enable & activate");
+
+        for _ in 0..400 {
+            frame(&ctx, &mut app, vec![]);
+            let doc = app.doc.as_ref().unwrap();
+            let key0 = doc.table.entries[0].key();
+            if doc.scripts.is_active(key0) && !doc.scripts.busy() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let out = frame(&ctx, &mut app, vec![]);
+        let doc = app.doc.as_ref().unwrap();
+        let key0 = doc.table.entries[0].key();
+        assert!(app.scanner.session.as_ref().unwrap().is_writable());
+        assert!(doc.scripts.allow_scripts());
+        assert!(
+            doc.scripts.is_active(key0),
+            "script activation failed: {:?}",
+            doc.scripts.error(key0)
+        );
+        assert!(label(&out, "[x]").is_some());
+        assert_eq!(send("READ"), "4242");
+
+        // 4. Click "[x]" directly on the row to deactivate and restore 77!
+        click(&ctx, &mut app, "[x]");
+        for _ in 0..400 {
+            frame(&ctx, &mut app, vec![]);
+            let doc = app.doc.as_ref().unwrap();
+            if !doc.scripts.is_active(key0) && !doc.scripts.busy() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.doc.as_ref().unwrap().scripts.is_active(key0));
+        assert_eq!(send("READ"), "77");
+
+        // 5. Switch back to ReadOnly, right-click value row -> "Change value" & "Freeze value" present, confirm freezes live!
+        click(&ctx, &mut app, "Switch to read-only");
+        for _ in 0..200 {
+            frame(&ctx, &mut app, vec![]);
+            if app
+                .scanner
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.is_writable())
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.scanner.session.as_ref().unwrap().is_writable());
+        click_with(
+            &ctx,
+            &mut app,
+            "Live Counter",
+            egui::PointerButton::Secondary,
+        );
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "Change value").is_some());
+        assert!(label(&out, "Freeze value").is_some());
+        click(&ctx, &mut app, "Freeze value");
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "Enable writes & freeze").is_some());
+        click(&ctx, &mut app, "Enable writes & freeze");
+        for _ in 0..400 {
+            frame(&ctx, &mut app, vec![]);
+            let doc = app.doc.as_ref().unwrap();
+            let key1 = doc.table.entries[1].key();
+            if app
+                .scanner
+                .session
+                .as_ref()
+                .is_some_and(|s| s.is_writable())
+                && doc.watches.is_frozen(key1)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let doc = app.doc.as_ref().unwrap();
+        let key1 = doc.table.entries[1].key();
+        assert!(doc.watches.is_frozen(key1));
+        assert_eq!(doc.watches.frozen_value(key1).as_deref(), Some("77"));
+
+        assert_eq!(send("QUIT"), "OK");
     }
 }

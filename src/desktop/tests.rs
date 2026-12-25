@@ -330,67 +330,6 @@ fn move_from_menu_and_restore_selection() {
 }
 
 #[test]
-#[cfg(feature = "dom6")]
-#[ignore = "Requires one running native Dominions 6.40 game and DOM6_TABLE"]
-fn live_dominions_table() {
-    let ctx = Context::default();
-    style(&ctx);
-    let mut app = App::default();
-    app.open(
-        std::env::var_os("DOM6_TABLE")
-            .expect("DOM6_TABLE must point to a compatible XML table")
-            .into(),
-    );
-    assert!(app.doc.is_some(), "{:?}", app.error);
-    frame(&ctx, &mut app, vec![]);
-    click(&ctx, &mut app, "Dominions 6");
-    frame(&ctx, &mut app, vec![]);
-    assert_eq!(cheat_star::dom6::Game::running().unwrap().len(), 1);
-    click(&ctx, &mut app, "Connect");
-    let out = frame(&ctx, &mut app, vec![]);
-    let nation = app.live.current().expect("No nation connected");
-    let doc = app.doc.as_ref().unwrap();
-    for (resource, value) in cheat_star::dom6::RESOURCES.iter().zip(nation.values) {
-        assert!(label(&out, &value.to_string()).is_some());
-        let row = doc
-            .table
-            .entries
-            .iter()
-            .find(|e| e.description.value == *resource)
-            .unwrap();
-        let (display, location) = app.live.resource(row).unwrap();
-        assert_eq!(display, value);
-        assert_ne!(location, 0);
-    }
-    assert!(!doc.table.changed());
-    let count = doc
-        .table
-        .entries
-        .iter()
-        .filter(|e| app.live.resource(e).is_some())
-        .count();
-    assert!(count >= 4);
-    click(&ctx, &mut app, "Compatibility");
-    frame(&ctx, &mut app, vec![]);
-    click(&ctx, &mut app, &format!("Live {count}"));
-    frame(&ctx, &mut app, vec![]);
-    let report = frame(&ctx, &mut app, vec![]);
-    assert!(label(&report, "Live").is_some());
-    click(&ctx, &mut app, "Close");
-    frame(&ctx, &mut app, vec![]);
-    shortcut(&ctx, &mut app, Key::Comma, Modifiers::COMMAND);
-    click(&ctx, &mut app, "Italiano");
-    frame(&ctx, &mut app, vec![]);
-    click(&ctx, &mut app, "Fine");
-    let out = frame(&ctx, &mut app, vec![]);
-    for name in ["Oro", "Gemme di fuoco", "Gemme d’aria", "Schiavi di sangue"] {
-        assert!(label(&out, name).is_some(), "{name}");
-    }
-    click(&ctx, &mut app, "Disconnetti");
-    assert!(app.live.current().is_none());
-}
-
-#[test]
 fn manual_address_can_create_and_remove_first_record() {
     let ctx = Context::default();
     style(&ctx);
@@ -1301,6 +1240,306 @@ fn pointer_scanner_dialog_finds_static_chain_and_adds_to_table() {
         .unwrap();
     assert_eq!(reading.location, target);
     assert_eq!(reading.value, "555");
+
+    writeln!(stdin, "QUIT").unwrap();
+    stdin.flush().unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "OK");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn auto_attach_session_bar_and_smart_memory_browser_at_760x480() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Command, Stdio},
+        sync::atomic::AtomicI32,
+        time::Duration,
+    };
+
+    if std::env::var_os("CHEAT_STAR_GUI_AUTO_ATTACH_FIXTURE").is_some() {
+        let marker = AtomicI32::new(713_942_875);
+        println!("\nready {}", marker.as_ptr() as usize);
+        let mut out = std::io::stdout().lock();
+        for line in std::io::stdin().lock().lines() {
+            if line.unwrap().trim() == "QUIT" {
+                writeln!(out, "OK").unwrap();
+                out.flush().unwrap();
+                break;
+            }
+        }
+        std::hint::black_box(&marker);
+        return;
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "desktop::tests::auto_attach_session_bar_and_smart_memory_browser_at_760x480",
+            "--nocapture",
+        ])
+        .env("CHEAT_STAR_GUI_AUTO_ATTACH_FIXTURE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let _addr = lines
+        .by_ref()
+        .map(Result::unwrap)
+        .find_map(|s| s.strip_prefix("ready ").and_then(|v| v.parse::<u64>().ok()))
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let pid = child.id();
+
+    let ctx = Context::default();
+    style(&ctx);
+    let mut app = App::default();
+    frame(&ctx, &mut app, vec![]);
+
+    // Select process from the Process picker -> attaches immediately in ReadOnly without "Use for table".
+    click(&ctx, &mut app, "Select a game");
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![Event::Text(pid.to_string())]);
+    shortcut(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+
+    let out = frame(&ctx, &mut app, vec![]);
+    let session = app
+        .scanner
+        .session
+        .as_ref()
+        .expect("process selection must attach immediately");
+    assert_eq!(session.process().pid, pid);
+    assert!(!session.is_writable(), "initial attach must stay ReadOnly");
+    assert!(label(&out, "Use for table").is_none());
+    assert!(label(&out, "Read only").is_some());
+    assert!(label(&out, "Enable writes").is_some());
+    assert!(label(&out, "Memory browser").is_some());
+
+    // Hide Scanner -> Live Session Bar STILL shows Memory browser and Enable writes at 760x480!
+    click(&ctx, &mut app, "Scanner");
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(app.scanner.hidden);
+    assert!(label(&out, "Memory browser").is_some());
+    assert!(label(&out, "Enable writes").is_some());
+
+    // Clicking Memory browser with no address auto-resolves a real readable/executable address!
+    click(&ctx, &mut app, "Memory browser");
+    assert!(app.scanner.viewer.is_open());
+    for _ in 0..300 {
+        let out = frame(&ctx, &mut app, vec![]);
+        if label(&out, "Add to table").is_some() && label(&out, "ASCII").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(label(&out, "Memory viewer").is_some());
+    assert!(label(&out, "ASCII").is_some());
+    assert!(label(&out, "Add to table").is_some());
+
+    // Switching to Disassembly immediately decodes real instructions at that smart default address!
+    click(&ctx, &mut app, "Disassembly");
+    for _ in 0..300 {
+        let out = frame(&ctx, &mut app, vec![]);
+        if label(&out, "Instruction").is_some() && label(&out, "Follow target").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(label(&out, "Instruction").is_some());
+    assert!(label(&out, "Follow target").is_some());
+
+    writeln!(stdin, "QUIT").unwrap();
+    stdin.flush().unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "OK");
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn scan_result_change_value_with_quick_consent_edits_live_memory() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Command, Stdio},
+        sync::atomic::{AtomicI32, Ordering::SeqCst},
+        time::Duration,
+    };
+
+    if std::env::var_os("CHEAT_STAR_GUI_SCAN_EDIT_FIXTURE").is_some() {
+        let score = AtomicI32::new(713_942_875);
+        println!("\nready {}", score.as_ptr() as usize);
+        let mut out = std::io::stdout().lock();
+        for line in std::io::stdin().lock().lines() {
+            let line = line.unwrap();
+            match line.trim() {
+                "READ" => {
+                    writeln!(out, "{}", score.load(SeqCst)).unwrap();
+                    out.flush().unwrap();
+                }
+                "QUIT" => {
+                    writeln!(out, "OK").unwrap();
+                    out.flush().unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        std::hint::black_box(&score);
+        return;
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "desktop::tests::scan_result_change_value_with_quick_consent_edits_live_memory",
+            "--nocapture",
+        ])
+        .env("CHEAT_STAR_GUI_SCAN_EDIT_FIXTURE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let address = lines
+        .by_ref()
+        .map(Result::unwrap)
+        .find_map(|s| s.strip_prefix("ready ").and_then(|v| v.parse::<u64>().ok()))
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut child_read = || {
+        writeln!(stdin, "READ").unwrap();
+        stdin.flush().unwrap();
+        lines.next().unwrap().unwrap()
+    };
+    let pid = child.id();
+
+    let ctx = Context::default();
+    style(&ctx);
+    let mut app = App::default();
+    frame(&ctx, &mut app, vec![]);
+
+    // Select process -> immediate ReadOnly attach, type value, run First scan.
+    click(&ctx, &mut app, "Select a game");
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![Event::Text(pid.to_string())]);
+    shortcut(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+    frame(&ctx, &mut app, vec![Event::Text("713942875".into())]);
+    click(&ctx, &mut app, "First scan");
+    for _ in 0..400 {
+        frame(&ctx, &mut app, vec![]);
+        if !app.scanner.busy() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.scanner.session.as_ref().unwrap().is_writable());
+
+    // Focus our target scan hit by clicking its address, then verify "Change value" is visible in ReadOnly.
+    let hex = format!("{address:X}");
+    click(&ctx, &mut app, &hex);
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(label(&out, "Change value").is_some());
+
+    // Clicking "Change value" while ReadOnly opens the QuickConsent modal and does NOT write yet.
+    click(&ctx, &mut app, "Change value");
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(label(&out, "Enable writes?").is_some());
+    assert!(label(&out, "Enable writes & edit").is_some());
+    assert!(label(&out, "Cancel").is_some());
+    assert!(!app.scanner.session.as_ref().unwrap().is_writable());
+    assert!(!app.scanner.viewer.is_open());
+    assert_eq!(child_read(), "713942875");
+
+    // Cancel keeps ReadOnly and leaves memory untouched.
+    click(&ctx, &mut app, "Cancel");
+    for _ in 0..5 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert!(!app.scanner.session.as_ref().unwrap().is_writable());
+    assert!(!app.scanner.viewer.is_open());
+
+    // Wait for visible Current value sample ("713942875"), then double-click the Current value column (cols[1], leftmost of Current & At scan)!
+    let mut current_pos = None;
+    for _ in 0..200 {
+        let out = frame(&ctx, &mut app, vec![]);
+        if let Some(hy) = label(&out, &hex).map(|p| p.y) {
+            let mut row_vals: Vec<Pos2> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t)
+                        if t.galley.text() == "713942875"
+                            && (t.pos.y + t.galley.size().y * 0.5 - hy).abs() < 12. =>
+                    {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if row_vals.len() >= 2 {
+                row_vals.sort_by(|a, b| a.x.total_cmp(&b.x));
+                current_pos = Some(row_vals[0]);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let val_pos = current_pos.expect("sampled Current value cell for target hit");
+    for _ in 0..2 {
+        click_at(
+            &ctx,
+            &mut app,
+            val_pos,
+            egui::PointerButton::Primary,
+            Modifiers::NONE,
+        );
+    }
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(label(&out, "Enable writes & edit").is_some());
+    click(&ctx, &mut app, "Cancel");
+    frame(&ctx, &mut app, vec![]);
+
+    // Right-click scan hit -> "Change value" is always present even in ReadOnly -> confirm switches to ReadWrite and opens editor!
+    click_with(&ctx, &mut app, &hex, egui::PointerButton::Secondary);
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(label(&out, "Change value").is_some());
+    let mut top = out;
+    top.shapes.reverse();
+    let menu_change_pos = label(&top, "Change value").unwrap();
+    click_at(
+        &ctx,
+        &mut app,
+        menu_change_pos,
+        egui::PointerButton::Primary,
+        Modifiers::NONE,
+    );
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(label(&out, "Enable writes & edit").is_some());
+
+    click(&ctx, &mut app, "Enable writes & edit");
+    for _ in 0..400 {
+        let out = frame(&ctx, &mut app, vec![]);
+        if app
+            .scanner
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_writable())
+            && label(&out, "Write value").is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.scanner.session.as_ref().unwrap().is_writable());
+    assert!(app.scanner.viewer.is_open());
+
+    // Value edit input is already focused: type new value and press Write value!
+    frame(&ctx, &mut app, vec![Event::Text("987654".into())]);
+    click(&ctx, &mut app, "Write value");
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(child_read(), "987654");
 
     writeln!(stdin, "QUIT").unwrap();
     stdin.flush().unwrap();

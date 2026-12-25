@@ -52,19 +52,12 @@ pub(super) struct Grid<'a> {
     pub width: usize,
     pub writable: bool,
     pub reveal: bool,
+    pub footer_height: f32,
 }
 
 impl Grid<'_> {
     pub fn draw(&self, ui: &mut Ui) -> Action {
         let mut action = Action::default();
-        let mut scroll = egui::ScrollArea::vertical()
-            .id_salt("memory-bytes")
-            .auto_shrink([false, false])
-            .max_height((ui.ctx().content_rect().height() - 270.).clamp(6. * H, 16. * H));
-        if self.reveal {
-            let row = self.at.saturating_sub(self.page.start()) as usize / ROW_BYTES;
-            scroll = scroll.vertical_scroll_offset(row.saturating_sub(3) as f32 * H);
-        }
         let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), H), Sense::hover());
         let p = ui.painter_at(header);
         let x = header.left();
@@ -74,6 +67,16 @@ impl Grid<'_> {
         label(&p, x + ASCII + CHAR * 8., y, "ASCII", MUTED);
         for col in 0..ROW_BYTES {
             label(&p, cell(x, col, false), y, format!("{col:02X}"), MUTED);
+        }
+        let scroll_h = (ui.available_height() - self.footer_height).max(6. * H);
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("memory-bytes")
+            .auto_shrink([false, false])
+            .min_scrolled_height(scroll_h)
+            .max_height(scroll_h);
+        if self.reveal {
+            let row = self.at.saturating_sub(self.page.start()) as usize / ROW_BYTES;
+            scroll = scroll.vertical_scroll_offset(row.saturating_sub(3) as f32 * H);
         }
         let rows = self.page.size() / ROW_BYTES;
         scroll.show_viewport(ui, |ui, view| {

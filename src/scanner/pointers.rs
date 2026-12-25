@@ -290,116 +290,131 @@ impl PointerScanner {
         if !self.open {
             return None;
         }
-        let mut close = false;
-        let modal = egui::Modal::new("pointer-scanner".into()).show(ctx, |ui| {
-            ui.set_width(560.);
-            ui.horizontal(|ui| {
-                ui.heading(tr("Pointer scanner"));
-                close = ui.button(tr("Close")).clicked();
-            });
-            if let Some(job) = &self.worker {
-                ctx.request_repaint_after(Duration::from_millis(40));
-                ui.horizontal(|ui| {
-                    let fraction = job.progress.fraction();
-                    let (label, part) = if job.rescan {
-                        (tr("Rescan"), fraction)
-                    } else if fraction < 0.5 {
-                        (tr("Indexing pointers"), fraction * 2.)
-                    } else {
-                        (tr("Search budget used"), fraction * 2. - 1.)
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(part)
-                            .desired_width(400.)
-                            .text(format!("{label} {:.0}%", part * 100.)),
-                    );
-                    if ui.button(tr("Cancel")).clicked() {
-                        job.progress.cancel();
-                    }
-                });
-            } else {
-                self.form(ui, session);
-            }
-            if let Some(reason) = &self.error {
-                ui.colored_label(Color32::LIGHT_RED, reason);
-            }
-            if self.scanned_pid.is_some() || !self.paths.is_empty() {
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(localized_format!(
-                        "{} paths",
-                        "{} percorsi",
-                        self.paths.len()
-                    ));
-                    if self.truncated_results {
-                        ui.colored_label(AMBER, tr("Results truncated"));
-                    }
-                    if self.truncated_search {
-                        ui.colored_label(AMBER, tr("Search budget exhausted"));
-                    }
-                    if self.truncated_edges {
-                        ui.colored_label(AMBER, tr("Edge index truncated"));
-                    }
-                });
-                if self.paths.is_empty() {
-                    ui.weak(tr("No pointer paths found."));
+        let mut open = true;
+        let viewport = ctx.content_rect();
+        let default_size =
+            vec2(620., 440.).min((viewport.size() - vec2(16., 16.)).max(vec2(320., 280.)));
+        let default_pos = egui::pos2(
+            (viewport.center().x - default_size.x * 0.5).max(viewport.left() + 4.),
+            (viewport.center().y - default_size.y * 0.5).max(viewport.top() + 4.),
+        );
+        egui::Window::new(tr("Pointer scanner"))
+            .default_pos(default_pos)
+            .default_size(default_size)
+            .min_size(vec2(500., 300.))
+            .constrain_to(viewport)
+            .fade_in(false)
+            .fade_out(false)
+            .frame(egui::Frame::window(&ctx.global_style()).fill(crate::desktop::SURFACE))
+            .resizable(true)
+            .collapsible(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if let Some(job) = &self.worker {
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                    ui.horizontal(|ui| {
+                        let fraction = job.progress.fraction();
+                        let (label, part) = if job.rescan {
+                            (tr("Rescan"), fraction)
+                        } else if fraction < 0.5 {
+                            (tr("Indexing pointers"), fraction * 2.)
+                        } else {
+                            (tr("Search budget used"), fraction * 2. - 1.)
+                        };
+                        let bar_w = (ui.available_width() - 80.).max(160.);
+                        ui.add(
+                            egui::ProgressBar::new(part)
+                                .desired_width(bar_w)
+                                .text(format!("{label} {:.0}%", part * 100.)),
+                        );
+                        if ui.button(tr("Cancel")).clicked() {
+                            job.progress.cancel();
+                        }
+                    });
                 } else {
-                    let bytes = if self.kind.text() {
-                        32
-                    } else {
-                        self.kind.width()
-                    };
-                    ScrollArea::both().max_height(180.).show_rows(
-                        ui,
-                        24.,
-                        self.paths.len(),
-                        |ui, range| {
-                            for idx in range {
-                                let path = &self.paths[idx];
-                                let base = path.base_expression();
-                                let offsets: String = path
-                                    .offsets
-                                    .iter()
-                                    .map(|o| format!("+{o:X}"))
-                                    .collect::<Vec<_>>()
-                                    .join("  ");
-                                let expr = path.expression();
-                                ui.push_id(idx, |ui| {
-                                    ui.horizontal(|ui| {
-                                        if ui.small_button(tr("Add to table")).clicked() {
-                                            self.added = Some(path.to_record(
-                                                String::new(),
-                                                self.kind,
-                                                bytes,
-                                            ));
-                                        }
-                                        let copy_label = if self.copied == Some(idx) {
-                                            "✓"
-                                        } else {
-                                            tr("Copy")
-                                        };
-                                        if ui
-                                            .small_button(copy_label)
-                                            .on_hover_text(&expr)
-                                            .clicked()
-                                        {
-                                            ui.ctx().copy_text(expr.clone());
-                                            self.copied = Some(idx);
-                                        }
-                                        ui.label(
-                                            RichText::new(format!("{base}   {offsets}"))
-                                                .monospace(),
-                                        )
-                                        .on_hover_text(&expr);
-                                    });
-                                });
-                            }
-                        },
-                    );
+                    self.form(ui, session);
                 }
-            }
-        });
-        if close || modal.should_close() {
+                if let Some(reason) = &self.error {
+                    ui.colored_label(Color32::LIGHT_RED, reason);
+                }
+                if self.scanned_pid.is_some() || !self.paths.is_empty() {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(localized_format!(
+                            "{} paths",
+                            "{} percorsi",
+                            self.paths.len()
+                        ));
+                        if self.truncated_results {
+                            ui.colored_label(AMBER, tr("Results truncated"));
+                        }
+                        if self.truncated_search {
+                            ui.colored_label(AMBER, tr("Search budget exhausted"));
+                        }
+                        if self.truncated_edges {
+                            ui.colored_label(AMBER, tr("Edge index truncated"));
+                        }
+                    });
+                    if self.paths.is_empty() {
+                        ui.weak(tr("No pointer paths found."));
+                    } else {
+                        let bytes = if self.kind.text() {
+                            32
+                        } else {
+                            self.kind.width()
+                        };
+                        let list_h = (ui.available_height() - 4.).max(120.);
+                        ScrollArea::both()
+                            .id_salt("pointer-scanner-results")
+                            .auto_shrink([false, false])
+                            .min_scrolled_height(list_h)
+                            .max_height(list_h)
+                            .show_rows(ui, 24., self.paths.len(), |ui, range| {
+                                for idx in range {
+                                    let path = &self.paths[idx];
+                                    let base = path.base_expression();
+                                    let offsets: String = path
+                                        .offsets
+                                        .iter()
+                                        .map(|o| format!("+{o:X}"))
+                                        .collect::<Vec<_>>()
+                                        .join("  ");
+                                    let expr = path.expression();
+                                    ui.push_id(idx, |ui| {
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button(tr("Add to table")).clicked() {
+                                                self.added = Some(path.to_record(
+                                                    String::new(),
+                                                    self.kind,
+                                                    bytes,
+                                                ));
+                                            }
+                                            let copy_label = if self.copied == Some(idx) {
+                                                "✓"
+                                            } else {
+                                                tr("Copy")
+                                            };
+                                            if ui
+                                                .small_button(copy_label)
+                                                .on_hover_text(&expr)
+                                                .clicked()
+                                            {
+                                                ui.ctx().copy_text(expr.clone());
+                                                self.copied = Some(idx);
+                                            }
+                                            ui.label(
+                                                RichText::new(format!("{base}   {offsets}"))
+                                                    .monospace(),
+                                            )
+                                            .on_hover_text(&expr);
+                                        });
+                                    });
+                                }
+                            });
+                    }
+                }
+            });
+        if !open {
             self.open = false;
         }
         self.added.take()
@@ -453,6 +468,126 @@ mod tests {
         scanner.accept(scan(false));
         assert!(
             !scanner.truncated_edges && !scanner.truncated_results && !scanner.truncated_search
+        );
+    }
+
+    #[test]
+    fn pointer_scanner_is_resizable_and_constrained_to_viewport() {
+        use egui::{Event, Pos2, RawInput, Rect, Shape};
+
+        let mut scanner = PointerScanner::default();
+        scanner.open_for(0x7FFF_1234, Kind::I32);
+        scanner.scanned_pid = Some(42);
+        scanner.paths = (0..40)
+            .map(|i| PointerPath {
+                module: Some("game".into()),
+                root: 0x40_0000,
+                base_offset: 0x1000 + i * 8,
+                offsets: vec![0x10, 0x20],
+            })
+            .collect();
+
+        let run = |ctx: &egui::Context,
+                   scanner: &mut PointerScanner,
+                   size: egui::Vec2,
+                   events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                predicted_dt: 0.05,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |_| {
+                let _ = scanner.draw(ctx, None);
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // 760x480 viewport constraint check
+        let small = vec2(760., 480.);
+        let ctx_small = egui::Context::default();
+        crate::desktop::style(&ctx_small);
+        run(&ctx_small, &mut scanner, small, vec![]);
+        run(&ctx_small, &mut scanner, small, vec![]);
+        let rect_small = ctx_small
+            .memory(|m| m.area_rect(egui::Id::new(Some(tr("Pointer scanner")))))
+            .expect("pointer scanner rect at 760x480");
+        assert!(
+            Rect::from_min_size(Pos2::ZERO, small)
+                .expand(1.0)
+                .contains_rect(rect_small),
+            "Pointer scanner must fit inside 760x480: {rect_small:?}"
+        );
+
+        // 1400x900 resize check
+        let large = vec2(1400., 900.);
+        let ctx = egui::Context::default();
+        crate::desktop::style(&ctx);
+        run(&ctx, &mut scanner, large, vec![]);
+        let out_before = run(&ctx, &mut scanner, large, vec![]);
+        let rect_before = ctx
+            .memory(|m| m.area_rect(egui::Id::new(Some(tr("Pointer scanner")))))
+            .unwrap();
+        let first_base = scanner.paths[0].base_expression();
+        let row_clip = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text().contains(&first_base) => Some(s.clip_rect),
+                    _ => None,
+                })
+                .expect("pointer path row")
+        };
+        let clip_before = row_clip(&out_before);
+
+        let start = rect_before.right_bottom() - vec2(2., 2.);
+        let end = start + vec2(320., 300.);
+        run(&ctx, &mut scanner, large, vec![Event::PointerMoved(start)]);
+        run(
+            &ctx,
+            &mut scanner,
+            large,
+            vec![
+                Event::PointerMoved(start),
+                Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run(&ctx, &mut scanner, large, vec![Event::PointerMoved(end)]);
+        run(
+            &ctx,
+            &mut scanner,
+            large,
+            vec![
+                Event::PointerMoved(end),
+                Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run(&ctx, &mut scanner, large, vec![]);
+        let out_after = run(&ctx, &mut scanner, large, vec![]);
+        let rect_after = ctx
+            .memory(|m| m.area_rect(egui::Id::new(Some(tr("Pointer scanner")))))
+            .unwrap();
+        let clip_after = row_clip(&out_after);
+        assert!(
+            rect_after.width() > 860. && rect_after.height() > 680.,
+            "Pointer scanner must expand when resized, got {rect_after:?}"
+        );
+        assert!(
+            clip_after.height() > clip_before.height() + 200. && clip_after.height() > 400.,
+            "Pointer scanner results scroll area must grow past 180px: before={} after={}",
+            clip_before.height(),
+            clip_after.height()
         );
     }
 }

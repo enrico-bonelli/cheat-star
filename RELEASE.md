@@ -81,7 +81,7 @@ Run `cargo test --locked --no-default-features --test linux_child sparse_unknown
 
 `packaging/build.sh` runs `packaging/check.sh` before packaging. The checks include a profile-free desktop build. Run `bash packaging/check.sh` from the source directory to check the desktop and CLI builds. The default binary includes the GUI. A CLI-only build uses `cargo build --locked --no-default-features`. The package checks exercise two independent Lua tabs and compare both guides with the source archive.
 
-The [scanner tests](src/scan/tests.rs) cover signed floating zero, dense refinements and fixed-point scaling. The [Linux integration suite](tests/linux_child.rs) compares watch results and page previews with a sparse memory image. It also checks read-only scans, table round trips, cancellation and process exit. The [child](tests/fixtures/scan_target.rs) updates its own named data on request. The package verifier checks that the source archive contains both Rust files and that the AppImage excludes the helper executable. Only the optional Dominions integration tests need an external game.
+The [scanner tests](src/scan/tests.rs) cover signed floating zero, dense refinements and fixed-point scaling. The [Linux integration suite](tests/linux_child.rs) compares watch results and page previews with a sparse memory image. It also checks read-only scans, table round trips, cancellation and process exit. The [child](tests/fixtures/scan_target.rs) updates its own named data on request. The package verifier checks that the source archive contains both Rust files and that the AppImage excludes the helper executable.
 
 ## Checking mixed Lua and AA records
 

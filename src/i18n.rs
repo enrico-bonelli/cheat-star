@@ -54,6 +54,7 @@ pub fn tr(s: &str) -> &str {
         "Unfreeze all" => "Sblocca tutto",
         "Write" => "Scrivi",
         "Freeze" => "Blocca",
+        "Freeze value" => "Blocca valore",
         "Unfreeze" => "Sblocca",
         "New value" => "Nuovo valore",
         "Enable writes on the connected process first" => {
@@ -63,6 +64,21 @@ pub fn tr(s: &str) -> &str {
         "Allow executing Auto Assembler and Lua scripts on the connected process" => {
             "Consenti l’esecuzione di script Auto Assembler e Lua sul processo collegato"
         }
+        "Click to enable writes and allow scripts on the connected process" => {
+            "Clicca per abilitare le scritture e consentire gli script sul processo collegato"
+        }
+        "Click to select a process and activate" => "Clicca per selezionare un processo e attivare",
+        "Click to enable scripts and activate" => "Clicca per abilitare gli script e attivare",
+        "Enable writes and scripts?" => "Abilitare scritture e script?",
+        "Enable scripts?" => "Abilitare gli script?",
+        "Enable writes?" => "Abilitare le scritture?",
+        "Enable & activate" => "Abilita e attiva",
+        "Enable writes & scripts" => "Abilita scritture e script",
+        "Enable writes & edit" => "Abilita scritture e modifica",
+        "Enable writes & freeze" => "Abilita scritture e blocca",
+        "Double-click to change value" => "Doppio clic per modificare il valore",
+        "Reconnect" => "Riconnetti",
+        "Retry attaching to the selected process" => "Riprova a collegarti al processo selezionato",
         "Scripts enabled" => "Script abilitati",
         "Read-only session" => "Sessione in sola lettura",
         "Running script…" => "Esecuzione script…",
@@ -404,9 +420,6 @@ pub fn tr(s: &str) -> &str {
         "Open table" => "Apri",
         "New" => "Nuova",
         "New table · Ctrl+N" => "Nuova tabella · Ctrl+N",
-        "Toggle the read-only resource monitor" => {
-            "Mostra o nascondi il monitor delle risorse in sola lettura"
-        }
         "Show or hide the scanner" => "Mostra o nascondi lo scanner",
         "Compatibility" => "Compatibilità",
         "Check entries and symbols · Ctrl+I" => "Verifica voci e simboli · Ctrl+I",
@@ -512,8 +525,8 @@ pub fn tr(s: &str) -> &str {
         "Use this address for this symbol across the current table until disconnect" => {
             "Usa questo indirizzo per il simbolo in tutta la tabella fino alla disconnessione"
         }
-        "Select a process in Scanner and click Use for table to watch this address." => {
-            "Seleziona un processo nello scanner e scegli Usa per tabella per monitorare l’indirizzo."
+        "Select a process in Scanner to watch this address." => {
+            "Seleziona un processo nello scanner per monitorare l’indirizzo."
         }
         "Absolute addresses can change when a game restarts." => {
             "Gli indirizzi assoluti possono cambiare al riavvio del gioco."
@@ -564,6 +577,7 @@ pub fn tr(s: &str) -> &str {
         "Select an address or check rows to add them." => {
             "Seleziona un indirizzo o spunta le righe da aggiungere."
         }
+        "Select a scan result first" => "Seleziona prima un risultato della scansione",
         "Current" => "Attuale",
         "Offset" => "Offset",
         "Memory viewer" => "Esplora memoria",
@@ -630,14 +644,14 @@ pub fn tr(s: &str) -> &str {
         "Quoted module" => "Modulo tra virgolette",
         "Session binding" => "Associazione di sessione",
         "Symbol or module" => "Simbolo o modulo",
-        "Use for table in Scanner enables session bindings." => {
-            "Scegli Usa per tabella nello scanner per associare i simboli."
+        "Select a process in Scanner to enable session bindings." => {
+            "Seleziona un processo nello scanner per associare i simboli."
         }
         "Quoted filenames require a unique mapped module." => {
             "Il nome tra virgolette deve indicare un solo modulo caricato."
         }
-        "Rows with a current value from an active watch or game monitor" => {
-            "Voci con un valore attuale dal monitoraggio o dal gioco"
+        "Rows with a current value from an active watch" => {
+            "Voci con un valore attuale dal monitoraggio"
         }
         "Select an entry to open it in the inspector." => {
             "Seleziona una voce per aprirne i dettagli."
@@ -676,7 +690,6 @@ pub fn tr(s: &str) -> &str {
         "Select a game" => "Seleziona gioco",
         "Game name or PID" => "Nome del gioco o PID",
         "No matching process" => "Nessun processo corrispondente",
-        "Use for table" => "Usa per tabella",
         "Memory" => "Memoria",
         "Open memory viewer · Ctrl+M" => "Esplora memoria · Ctrl+M",
         "Disconnect" => "Disconnetti",
@@ -726,7 +739,6 @@ pub fn tr(s: &str) -> &str {
         }
         "Previous" => "Prima",
         "At scan" => "Alla scansione",
-        "Resource" => "Risorsa",
         "Select for table · Shift+click for a range" => {
             "Seleziona per la tabella · Maiusc+clic per un intervallo"
         }
@@ -753,16 +765,6 @@ pub fn tr(s: &str) -> &str {
         "Select up to 256 results at a time." => {
             "Puoi selezionare fino a 256 risultati alla volta."
         }
-        "No human nation" => "Nessuna nazione umana",
-        "Connect" => "Connetti",
-        "Start the native Linux game, then refresh." => "Avvia il gioco Linux e aggiorna l’elenco.",
-        "Waiting for a game with a human player…" => {
-            "In attesa di una partita con un giocatore umano…"
-        }
-        "Gold" => "Oro",
-        "Fire gems" => "Gemme di fuoco",
-        "Air gems" => "Gemme d’aria",
-        "Blood slaves" => "Schiavi di sangue",
         "1 byte · signed" => "1 byte · con segno",
         "1 byte · unsigned" => "1 byte · senza segno",
         "2 bytes · signed" => "2 byte · con segno",

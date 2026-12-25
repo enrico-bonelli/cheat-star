@@ -76,7 +76,7 @@ impl VisibleValues {
     }
 }
 
-pub(super) fn button(ui: &mut Ui, current: &str, scanned: &str, editable: bool) -> egui::Response {
+pub(super) fn button(ui: &mut Ui, current: &str, scanned: &str, _editable: bool) -> egui::Response {
     let tint = if matches!(current, "…" | "—") {
         MUTED
     } else if current == scanned {
@@ -87,14 +87,13 @@ pub(super) fn button(ui: &mut Ui, current: &str, scanned: &str, editable: bool) 
     let value = RichText::new(current.replace(['\r', '\n'], " "))
         .monospace()
         .color(tint);
-    let hint = if editable {
-        "Change value"
-    } else {
-        "Browse memory"
-    };
     ui.add_sized(
         vec2(ui.available_width(), 28.),
         Button::new(value).frame(false).truncate(),
     )
-    .on_hover_text(format!("{} · {}", current, tr(hint)))
+    .on_hover_text(format!(
+        "{} · {}",
+        current,
+        tr("Double-click to change value")
+    ))
 }

@@ -304,21 +304,9 @@ impl Dialog {
         go
     }
 
-    fn entries(
-        &mut self,
-        ui: &mut Ui,
-        table: &Table,
-        watches: &mut Watches,
-        live: &crate::desktop::Live,
-    ) -> Option<usize> {
+    fn entries(&mut self, ui: &mut Ui, table: &Table, watches: &mut Watches) -> Option<usize> {
         // Use existing samples only. Opening a report never starts a watch.
-        let sampled = |i: usize, watches: &Watches| {
-            if watches.contains(i) {
-                watches.reading(i).is_some()
-            } else {
-                live.resource(&table.entries[i]).is_some()
-            }
-        };
+        let sampled = |i: usize, watches: &Watches| watches.reading(i).is_some();
         let selected = match self.page {
             Page::Dependencies(i) => Some(&self.report.symbols[i]),
             _ => None,
@@ -393,7 +381,9 @@ impl Dialog {
                 if watches.connected() {
                     watches.symbol_editor(ui, &symbol.name);
                 } else {
-                    ui.weak(tr("Use for table in Scanner enables session bindings."));
+                    ui.weak(tr(
+                        "Select a process in Scanner to enable session bindings.",
+                    ));
                 }
             } else {
                 ui.weak(tr("Quoted filenames require a unique mapped module."));
@@ -418,9 +408,7 @@ impl Dialog {
                         Filter::Live,
                         localized_format!("Live {count}", "Attive {count}"),
                     )
-                    .on_hover_text(tr(
-                        "Rows with a current value from an active watch or game monitor",
-                    ));
+                    .on_hover_text(tr("Rows with a current value from an active watch"));
                 }
             });
         }
@@ -493,7 +481,7 @@ impl Dialog {
 }
 
 impl Editor {
-    pub fn draw_report(&mut self, ctx: &Context, live: &crate::desktop::Live) {
+    pub fn draw_report(&mut self, ctx: &Context) {
         let Some(mut dialog) = self.report.take() else {
             return;
         };
@@ -519,7 +507,7 @@ impl Editor {
                 Page::Scripts => go = dialog.scripts(ui, &self.table),
                 Page::Lua => go = dialog.lua_list(ui, &self.table),
                 Page::Graph => go = dialog.graph_panel(ui, &self.table),
-                _ => go = dialog.entries(ui, &self.table, &mut self.watches, live),
+                _ => go = dialog.entries(ui, &self.table, &mut self.watches),
             }
         });
         if dialog.open_lua {

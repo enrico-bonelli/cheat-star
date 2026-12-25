@@ -17,6 +17,7 @@ pub const LIMIT: usize = 256;
 
 struct Item {
     plan: Watch,
+    automatic: bool,
     reading: Option<anyhow::Result<Reading>>,
 }
 
@@ -32,10 +33,17 @@ pub struct Watches {
     focus_edit: Option<usize>,
     edit_value: String,
     write_error: Option<String>,
+    // Manual bindings are independent of symbols published by a running script.
     symbols: BTreeMap<String, u64>,
+    script_symbols: BTreeMap<String, u64>,
     symbol_input: (String, String),
     last: Option<Instant>,
     error: Option<String>,
+}
+
+pub enum MenuRequest {
+    Edit(usize),
+    Freeze(usize),
 }
 
 impl Watches {
@@ -71,12 +79,78 @@ impl Watches {
                 index,
                 Item {
                     plan: address,
+                    automatic: false,
                     reading: None,
                 },
             );
             self.pending.invalidate();
             self.last = None;
         }
+    }
+
+    /// Only newly published names start watches. A timer changing a value or
+    /// another binding must not restart a watch stopped by the user.
+    pub fn sync_script_symbols(&mut self, table: &Table, published: &BTreeMap<String, u64>) {
+        if self.script_symbols == *published {
+            return;
+        }
+        let previous = &self.script_symbols;
+        self.items.retain(|_, item| {
+            let Some(name) = item.plan.symbol() else {
+                return true;
+            };
+            if self.symbols.contains_key(name) {
+                return true;
+            }
+            if previous.get(name) != published.get(name) {
+                item.reading = None;
+            }
+            !item.automatic || published.contains_key(name)
+        });
+        if published.keys().any(|name| !previous.contains_key(name)) {
+            for (index, entry) in table.entries.iter().enumerate() {
+                if self.items.len() >= LIMIT {
+                    break;
+                }
+                if entry.script.is_some() || self.items.contains_key(&index) {
+                    continue;
+                }
+                if let Ok(plan) = table.watch(index)
+                    && let Some(name) = plan.symbol()
+                    && published.contains_key(name)
+                    && !previous.contains_key(name)
+                    && !self.symbols.contains_key(name)
+                {
+                    self.items.insert(
+                        index,
+                        Item {
+                            plan,
+                            automatic: true,
+                            reading: None,
+                        },
+                    );
+                }
+            }
+        }
+        self.script_symbols.clone_from(published);
+        self.refresh();
+    }
+
+    // Only the display sampler uses script bindings. Explicit user bindings
+    // retain priority and their normal lifetime across table operations.
+    fn display_symbols(
+        script: &BTreeMap<String, u64>,
+        manual: &BTreeMap<String, u64>,
+    ) -> BTreeMap<String, u64> {
+        let mut symbols = script.clone();
+        symbols.extend(manual.iter().map(|(name, &value)| (name.clone(), value)));
+        symbols
+    }
+
+    pub fn script_bound(&self, plan: &Watch) -> bool {
+        plan.symbol().is_some_and(|name| {
+            self.script_symbols.contains_key(name) && !self.symbols.contains_key(name)
+        })
     }
 
     pub fn remove(&mut self, index: usize) {
@@ -122,24 +196,15 @@ impl Watches {
         self.revalidate(table);
     }
 
-    pub fn memory_target(
-        &self,
-        table: &Table,
-        index: usize,
-        live: &crate::desktop::Live,
-    ) -> Option<(u64, Kind)> {
-        let session = self.session.upgrade()?;
+    pub fn memory_target(&self, table: &Table, index: usize) -> Option<(u64, Kind)> {
+        self.session.upgrade()?;
         let entry = &table.entries[index];
         if let Some(reading) = self.reading(index) {
             return Some((reading.location, table.watch(index).ok()?.kind));
         }
-        if let Some(addr) = entry.direct_address() {
-            return Some((addr.location, addr.kind));
-        }
-        // The game monitor is independent of the scanner. Never pass a
-        // profile address across two different process sessions.
-        live.connected(session.process()).then_some(())?;
-        live.resource(entry).map(|(_, at)| (at, Kind::I32))
+        entry
+            .direct_address()
+            .map(|addr| (addr.location, addr.kind))
     }
 
     pub fn contains(&self, index: usize) -> bool {
@@ -283,7 +348,7 @@ impl Watches {
         }
         let Some(result) = self.pending.poll(ui.ctx(), || {
             let plans: Vec<_> = self.items.values().map(|item| item.plan.clone()).collect();
-            let symbols = self.symbols.clone();
+            let symbols = Self::display_symbols(&self.script_symbols, &self.symbols);
             move || session.observe(&plans.iter().collect::<Vec<_>>(), &symbols)
         }) else {
             return;
@@ -376,6 +441,16 @@ impl Watches {
         true
     }
 
+    pub fn sample_editable_now(&self, plan: &Watch) -> Option<String> {
+        let session = self.session.upgrade()?;
+        let readings = session.observe(&[plan], &self.symbols).ok()?;
+        readings
+            .into_iter()
+            .next()?
+            .ok()
+            .map(|reading| reading.editable)
+    }
+
     pub fn request_edit(&mut self, key: usize) -> bool {
         if self.session.upgrade().is_some_and(|s| s.is_writable()) {
             self.focus_edit = Some(key);
@@ -384,34 +459,51 @@ impl Watches {
         false
     }
 
-    pub fn menu(&mut self, ui: &mut Ui, index: usize, key: usize, address: Watch) {
-        let Some(session) = self.session.upgrade() else {
-            return;
-        };
-        if session.is_writable() && ui.button(tr("Change value")).clicked() {
-            self.request_edit(key);
+    pub fn menu(
+        &mut self,
+        ui: &mut Ui,
+        index: usize,
+        key: usize,
+        address: Watch,
+    ) -> Option<MenuRequest> {
+        let session = self.session.upgrade()?;
+        if self.script_bound(&address) {
+            if self.toggle_button(ui, index, address) {
+                ui.close();
+            }
+            return None;
+        }
+        let writable = session.is_writable();
+        if ui.button(tr("Change value")).clicked() {
             ui.close();
-            return;
+            if writable {
+                self.request_edit(key);
+                return None;
+            }
+            return Some(MenuRequest::Edit(key));
         }
         if self.toggle_button(ui, index, address.clone()) {
             ui.close();
-            return;
+            return None;
         }
-        let writable = session.is_writable();
         let frozen = self.is_frozen(key);
-        let label = if frozen { tr("Unfreeze") } else { tr("Freeze") };
-        let candidate = self.editable(index).map(str::to_owned);
-        let enabled = writable && (frozen || candidate.is_some());
-        let hint = if !writable {
-            tr("Enable writes on the connected process first")
+        let label = if frozen {
+            tr("Unfreeze")
         } else {
-            tr("Enter or watch a value first")
+            tr("Freeze value")
         };
+        let candidate = self.editable(index).map(str::to_owned);
+        let enabled = !writable || frozen || candidate.is_some();
+        let hint = tr("Enter or watch a value first");
         if ui
             .add_enabled(enabled, egui::Button::new(label))
             .on_disabled_hover_text(hint)
             .clicked()
         {
+            ui.close();
+            if !writable {
+                return Some(MenuRequest::Freeze(key));
+            }
             if frozen {
                 self.unfreeze(key);
             } else if let Some(val) = candidate {
@@ -421,12 +513,12 @@ impl Watches {
                     self.write_error = None;
                 }
             }
-            ui.close();
         }
+        None
     }
 
     pub fn bound(&self, name: &str) -> bool {
-        self.symbols.contains_key(name)
+        self.symbols.contains_key(name) || self.script_symbols.contains_key(name)
     }
 
     pub fn connected(&self) -> bool {
@@ -449,6 +541,12 @@ impl Watches {
                 self.symbols.remove(name);
             }
         } else {
+            if let Some(at) = self.script_symbols.get(name) {
+                ui.monospace(localized_format!(
+                    "Script · {name} = {at:X} (read only)",
+                    "Script · {name} = {at:X} (sola lettura)"
+                ));
+            }
             ui.label(localized_format!(
                 "Session symbol · {name}",
                 "Simbolo di sessione · {name}"
@@ -473,6 +571,7 @@ impl Watches {
                 .filter(|item| item.plan.symbol() == Some(name))
             {
                 item.reading = None;
+                item.automatic = false;
             }
             if let Some(freezer) = &self.freezer {
                 freezer.set_symbols(self.symbols.clone());
@@ -480,6 +579,22 @@ impl Watches {
             self.pending.invalidate();
             self.last = None;
             ui.ctx().request_repaint();
+        }
+    }
+
+    fn reading_details(&self, ui: &mut Ui, index: usize) {
+        if let Some(item) = self.items.get(&index) {
+            match &item.reading {
+                Some(Ok(r)) => {
+                    resolved_address(ui, r.location);
+                }
+                Some(Err(err)) => {
+                    ui.colored_label(Color32::LIGHT_RED, crate::desktop::i18n::engine(err));
+                }
+                None => {
+                    ui.spinner();
+                }
+            }
         }
     }
 
@@ -508,6 +623,13 @@ impl Watches {
                     .on_hover_text(value);
                 }
             });
+            if let Some(name) = symbol.as_deref()
+                && self.script_bound(&address)
+            {
+                self.reading_details(ui, index);
+                self.symbol_editor(ui, name);
+                return;
+            }
             let focus = self.focus_edit.take() == Some(key) && writable;
             if focus || self.edit_key != Some(key) {
                 self.edit_key = Some(key);
@@ -608,26 +730,12 @@ impl Watches {
             if let Some(err) = &self.write_error {
                 ui.colored_label(Color32::LIGHT_RED, err);
             }
-            if let Some(item) = self.items.get(&index) {
-                match &item.reading {
-                    Some(Ok(r)) => {
-                        resolved_address(ui, r.location);
-                    }
-                    Some(Err(err)) => {
-                        ui.colored_label(Color32::LIGHT_RED, crate::desktop::i18n::engine(err));
-                    }
-                    None => {
-                        ui.spinner();
-                    }
-                }
-            }
+            self.reading_details(ui, index);
             if let Some(name) = symbol {
                 self.symbol_editor(ui, &name);
             }
         } else {
-            ui.small(tr(
-                "Select a process in Scanner and click Use for table to watch this address.",
-            ));
+            ui.small(tr("Select a process in Scanner to watch this address."));
         }
     }
 }
@@ -672,15 +780,41 @@ pub enum Action {
 }
 
 impl Draft {
+    pub fn with_kind(kind: Kind, units: usize) -> Self {
+        let units = if kind.text() {
+            units.clamp(1, if kind == Kind::Utf16 { 2048 } else { 4096 })
+        } else {
+            16
+        };
+        Self {
+            kind,
+            units,
+            ..Default::default()
+        }
+    }
+
     pub fn from_address(address: Address) -> Self {
+        let units = if address.kind.text() {
+            let u = address.units();
+            if u == 0 {
+                16
+            } else {
+                u.clamp(
+                    1,
+                    if address.kind == Kind::Utf16 {
+                        2048
+                    } else {
+                        4096
+                    },
+                )
+            }
+        } else {
+            16
+        };
         Self {
             hex: format!("{:X}", address.location),
             kind: address.kind,
-            units: if address.kind.text() {
-                address.units()
-            } else {
-                16
-            },
+            units,
             ..Default::default()
         }
     }
@@ -709,16 +843,15 @@ impl Draft {
             crate::desktop::kind_picker(ui, "address-type", &mut self.kind, 208.);
             if self.kind.text() {
                 let utf16 = self.kind == Kind::Utf16;
+                let max = if utf16 { 2048 } else { 4096 };
+                self.units = self.units.clamp(1, max);
                 ui.horizontal(|ui| {
                     ui.label(if utf16 {
                         tr("Length in UTF-16 units")
                     } else {
                         tr("Length in bytes")
                     });
-                    ui.add(
-                        egui::DragValue::new(&mut self.units)
-                            .range(1..=if utf16 { 2048 } else { 4096 }),
-                    );
+                    ui.add(egui::DragValue::new(&mut self.units).range(1..=max));
                 });
             }
             if let Some(error) = &self.error {
@@ -743,5 +876,167 @@ impl Draft {
         } else {
             action
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cheat_star::scan::MemoryImage;
+
+    fn sample(watches: &mut Watches, image: &MemoryImage) {
+        let bindings = Watches::display_symbols(&watches.script_symbols, &watches.symbols);
+        let plans: Vec<_> = watches.items.values().map(|item| &item.plan).collect();
+        let readings = image.observe(&plans, &bindings);
+        for (item, reading) in watches.items.values_mut().zip(readings) {
+            item.reading = Some(reading);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn script_reports_drive_read_only_display_and_consent_cleanup() {
+        use crate::desktop::Editor;
+        use cheat_star::scan::Launched;
+        use std::{process::Command, thread};
+        let child = Launched::spawn(Command::new("sleep").arg("15")).unwrap();
+        let session = Arc::new(child.attach_writable().unwrap());
+        let table = Table::parse(r#"<CheatTable><CheatEntries>
+            <CheatEntry><ID>1</ID><VariableType>Auto Assembler Script</VariableType>
+            <AssemblerScript><![CDATA[{$lua}
+[ENABLE]
+registerSymbol('ExampleBase', 0x1000)
+[DISABLE]
+unregisterSymbol('ExampleBase')
+]]></AssemblerScript></CheatEntry>
+            <CheatEntry><ID>2</ID><VariableType>2 Bytes</VariableType><Address>exampleBase+2</Address></CheatEntry>
+        </CheatEntries></CheatTable>"#.into()).unwrap();
+        let ctx = egui::Context::default();
+        let mut doc = Editor::new(table, None);
+        doc.scripts.bind(Some(&session));
+        doc.scripts.set_allow_scripts(true);
+        let toggle = |doc: &mut Editor| {
+            doc.scripts.toggle(&ctx, &doc.table, 0).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while doc.scripts.busy() {
+                assert!(Instant::now() < deadline);
+                doc.poll_scripts(&ctx);
+                thread::sleep(Duration::from_millis(3));
+            }
+            assert_eq!(doc.scripts.error(doc.table.entries[0].key()), None);
+        };
+        // Feed the GUI sampler a synthetic image only. No process data is read.
+        let image = MemoryImage::parse(
+            br#"{"pointer_size":8,"segments":[{"address":"1000","bytes":"00002A00"}]}"#,
+        )
+        .unwrap();
+        toggle(&mut doc);
+        assert!(doc.watches.script_bound(&doc.table.watch(1).unwrap()));
+        sample(&mut doc.watches, &image);
+        assert_eq!(doc.watches.value(1), Some("42"));
+        toggle(&mut doc);
+        assert!(!doc.watches.contains(1));
+        toggle(&mut doc);
+        assert!(doc.watches.contains(1));
+        doc.scripts.set_allow_scripts(false);
+        doc.poll_scripts(&ctx);
+        assert!(!doc.watches.contains(1));
+        assert!(!doc.table.changed());
+    }
+
+    #[test]
+    fn published_symbols_display_generic_table_rows_and_expire() {
+        let table = Table::parse(r#"<CheatTable><CheatEntries>
+            <CheatEntry><VariableType>4 Bytes</VariableType><Address>Inventory</Address></CheatEntry>
+            <CheatEntry><VariableType>4 Bytes</VariableType><Address>inventory+BC</Address></CheatEntry>
+            <CheatEntry><VariableType>2 Bytes</VariableType><Address>Levels+A</Address></CheatEntry>
+            <CheatEntry><VariableType>4 Bytes</VariableType><Address>unrelated</Address></CheatEntry>
+            <CheatEntry><VariableType>4 Bytes</VariableType><Address>"inventory"+4</Address></CheatEntry>
+        </CheatEntries></CheatTable>"#.into()).unwrap();
+        let image = MemoryImage::parse(
+            br#"{"pointer_size":8,"segments":[
+            {"address":"1000","bytes":"2A000000"},
+            {"address":"10BC","bytes":"43000000"},
+            {"address":"200A","bytes":"0700"},
+            {"address":"3000","bytes":"99000000"}]}"#,
+        )
+        .unwrap();
+        let mut watches = Watches::default();
+        let mut published = BTreeMap::from([
+            ("inventory".to_owned(), 0x1000),
+            ("levels".to_owned(), 0x2000),
+        ]);
+        watches.sync_script_symbols(&table, &published);
+        assert_eq!(watches.items.len(), 3);
+        sample(&mut watches, &image);
+        assert_eq!(watches.value(0), Some("42"));
+        assert_eq!(watches.value(1), Some("67"));
+        assert_eq!(watches.value(2), Some("7"));
+        assert!(watches.symbols.is_empty());
+        watches.remove(1);
+        published.insert("inventory".to_owned(), 0x3000);
+        watches.sync_script_symbols(&table, &published);
+        assert!(!watches.contains(1));
+        assert_eq!(watches.value(0), None);
+        assert_eq!(watches.value(2), Some("7"));
+        sample(&mut watches, &image);
+        assert_eq!(watches.value(0), Some("153"));
+        published.remove("levels");
+        watches.sync_script_symbols(&table, &published);
+        assert!(!watches.contains(2));
+        watches.sync_script_symbols(&table, &BTreeMap::new());
+        assert!(watches.items.is_empty());
+        assert!(!table.changed());
+    }
+
+    #[test]
+    fn script_watches_respect_shared_limit_and_stop_all() {
+        let row =
+            "<CheatEntry><VariableType>4 Bytes</VariableType><Address>item</Address></CheatEntry>";
+        let table = Table::parse(format!(
+            "<CheatTable><CheatEntries>{}</CheatEntries></CheatTable>",
+            row.repeat(LIMIT + 1)
+        ))
+        .unwrap();
+        let mut watches = Watches::default();
+        let mut published = BTreeMap::from([("item".to_owned(), 0x1000)]);
+        watches.sync_script_symbols(&table, &published);
+        assert_eq!(watches.items.len(), LIMIT);
+        watches.items.clear();
+        published.insert("another".to_owned(), 0x2000);
+        watches.sync_script_symbols(&table, &published);
+        assert!(watches.items.is_empty());
+    }
+
+    #[test]
+    fn manual_watches_and_bindings_survive_script_changes() {
+        let table = Table::parse(
+            r#"<CheatTable><CheatEntries>
+            <CheatEntry><VariableType>4 Bytes</VariableType><Address>counter</Address></CheatEntry>
+        </CheatEntries></CheatTable>"#
+                .into(),
+        )
+        .unwrap();
+        let mut watches = Watches::default();
+        watches.items.insert(
+            0,
+            Item {
+                plan: table.watch(0).unwrap(),
+                automatic: false,
+                reading: None,
+            },
+        );
+        watches.symbols.insert("counter".to_owned(), 0x2000);
+        watches.sync_script_symbols(&table, &BTreeMap::from([("counter".to_owned(), 0x1000)]));
+        let image = MemoryImage::parse(
+            br#"{"pointer_size":8,"segments":[
+            {"address":"1000","bytes":"01000000"},{"address":"2000","bytes":"02000000"}]}"#,
+        )
+        .unwrap();
+        sample(&mut watches, &image);
+        assert_eq!(watches.value(0), Some("2"));
+        watches.sync_script_symbols(&table, &BTreeMap::new());
+        assert_eq!(watches.value(0), Some("2"));
+        assert!(watches.bound("counter"));
     }
 }

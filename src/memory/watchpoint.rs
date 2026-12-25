@@ -453,26 +453,26 @@ impl WatchpointWindow {
         let is_running = matches!(self.state, WatchState::Running(_));
 
         let viewport = ctx.content_rect();
-        let win_w = 680.0_f32.min((viewport.width() - 16.).max(320.));
+        let default_size =
+            vec2(696., 464.).min((viewport.size() - vec2(16., 16.)).max(vec2(320., 320.)));
+        let default_pos = pos2(
+            (viewport.center().x - default_size.x * 0.5).max(viewport.left() + 4.),
+            (viewport.center().y - default_size.y * 0.5).max(viewport.top() + 4.),
+        );
         let truncated = self.report.as_ref().is_some_and(|r| r.truncated);
-        let banner_h =
-            if self.error.is_some() { 26. } else { 0. } + if truncated { 22. } else { 0. };
-        let hits_height = (viewport.height() - 332. - banner_h).clamp(60., 200.);
 
         egui::Window::new(tr("Hardware watchpoint"))
-            .default_pos(pos2(
-                (viewport.center().x - win_w * 0.5).max(viewport.left() + 4.),
-                (viewport.top() + 4.).max(viewport.center().y - 220.),
-            ))
+            .default_pos(default_pos)
+            .default_size(default_size)
+            .min_size(vec2(580., 340.))
             .constrain_to(viewport)
             .fade_in(false)
             .fade_out(false)
             .frame(egui::Frame::window(&ctx.global_style()).fill(SURFACE))
-            .resizable(false)
+            .resizable(true)
             .collapsible(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.set_width(win_w);
                 ui.spacing_mut().item_spacing = vec2(6., 4.);
                 ui.spacing_mut().button_padding = vec2(8., 3.);
                 ui.spacing_mut().interact_size.y = 22.;
@@ -540,6 +540,7 @@ impl WatchpointWindow {
                 // Header row
                 let (header, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+                let addr_w = ADDR_W + (header.width() - 680.).max(0.) * 0.35;
                 let hp = ui.painter_at(header);
                 let hx = header.left();
                 let hy = header.center().y;
@@ -547,15 +548,18 @@ impl WatchpointWindow {
                 draw_cell(
                     &hp,
                     hx + COUNT_W + 4.,
-                    ADDR_W - 8.,
+                    addr_w - 8.,
                     hy,
                     tr("Address"),
                     MUTED,
                 );
-                let insn_x = hx + COUNT_W + ADDR_W + 4.;
+                let insn_x = hx + COUNT_W + addr_w + 4.;
                 let insn_w = (header.right() - insn_x - 4.).max(60.);
                 draw_cell(&hp, insn_x, insn_w, hy, tr("Instruction"), MUTED);
 
+                // Reserve space for separator + action buttons + separator + Registers heading + 5 register rows.
+                let footer_h = if selected_rip.is_some() { 188. } else { 104. };
+                let hits_height = (ui.available_height() - footer_h).max(3. * ROW_H);
                 let scroll = egui::ScrollArea::vertical()
                     .id_salt("watchpoint-hits")
                     .auto_shrink([false, false])
@@ -609,12 +613,12 @@ impl WatchpointWindow {
                             draw_cell(
                                 &painter,
                                 x + COUNT_W + 4.,
-                                ADDR_W - 8.,
+                                addr_w - 8.,
                                 y,
                                 &addr_text,
                                 if selected { ACCENT } else { TEXT },
                             );
-                            let ix = x + COUNT_W + ADDR_W + 4.;
+                            let ix = x + COUNT_W + addr_w + 4.;
                             let iw = (rect.right() - ix - 4.).max(60.);
                             let insn_text = if hit.instruction.is_empty() {
                                 "??"
@@ -1025,5 +1029,114 @@ mod tests {
             "unexpected surfaced error: {surfaced}"
         );
         assert!(win.take_closed_error().is_none());
+    }
+
+    #[test]
+    fn watchpoint_window_is_resizable_on_large_viewport() {
+        let ctx = Context::default();
+        crate::desktop::style(&ctx);
+        let hits: Vec<WatchHitEntry> = (0..30)
+            .map(|i| {
+                synthetic_hit(
+                    0x401006 + i * 0x10,
+                    0x401000 + i * 0x10,
+                    "mov [rax], ebx",
+                    200 - i,
+                    0x1000 + i,
+                )
+            })
+            .collect();
+        let mut win = WatchpointWindow::default();
+        win.open = true;
+        win.target_address = 0x7FFF_1234;
+        win.target_kind = Some(WatchAccess::Write);
+        win.target_size = 4;
+        win.report = Some(WatchReport {
+            address: 0x7FFF_1234,
+            kind: WatchAccess::Write,
+            size: 4,
+            specs: Vec::new(),
+            active: false,
+            total_hits: 500,
+            truncated: false,
+            error: None,
+            hits,
+        });
+
+        let viewport = vec2(1400., 900.);
+        run_frame(&ctx, &mut win, viewport, vec![]);
+        let out_before = run_frame(&ctx, &mut win, viewport, vec![]);
+        let rect_before = ctx
+            .memory(|m| m.area_rect(egui::Id::new(Some(tr("Hardware watchpoint")))))
+            .expect("watchpoint window rect");
+        let visible_hits_span = |out: &FullOutput| -> (usize, f32) {
+            let mut count = 0usize;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for s in &out.shapes {
+                if let Shape::Text(t) = &s.shape
+                    && t.galley.text() == "mov [rax], ebx"
+                    && s.clip_rect.height() > 1.0
+                {
+                    count += 1;
+                    min_y = min_y.min(s.clip_rect.top());
+                    max_y = max_y.max(s.clip_rect.bottom());
+                }
+            }
+            (count, (max_y - min_y).max(0.))
+        };
+        let (hits_before, span_before) = visible_hits_span(&out_before);
+
+        let start = rect_before.right_bottom() - vec2(2., 2.);
+        let end = start + vec2(300., 280.);
+        run_frame(&ctx, &mut win, viewport, vec![Event::PointerMoved(start)]);
+        run_frame(
+            &ctx,
+            &mut win,
+            viewport,
+            vec![
+                Event::PointerMoved(start),
+                Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(&ctx, &mut win, viewport, vec![Event::PointerMoved(end)]);
+        run_frame(
+            &ctx,
+            &mut win,
+            viewport,
+            vec![
+                Event::PointerMoved(end),
+                Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(&ctx, &mut win, viewport, vec![]);
+        let out_after = run_frame(&ctx, &mut win, viewport, vec![]);
+        let rect_after = ctx
+            .memory(|m| m.area_rect(egui::Id::new(Some(tr("Hardware watchpoint")))))
+            .unwrap();
+        assert!(
+            rect_after.width() > 900. && rect_after.height() > 680.,
+            "WatchpointWindow must expand when resized, got {rect_after:?}"
+        );
+        let (hits_after, span_after) = visible_hits_span(&out_after);
+        assert!(
+            hits_after > hits_before + 8 && span_after > span_before + 200. && span_after > 350.,
+            "Watchpoint hit list must expand past 200px cap: before=({hits_before} rows, {span_before}px) after=({hits_after} rows, {span_after}px)"
+        );
+        let (cs_rect, cs_clip) = find_text_rect(&out_after, "CS").expect("CS register");
+        assert!(
+            rect_after.contains_rect(cs_rect) && cs_clip.contains_rect(cs_rect.shrink(0.5)),
+            "Registers must stay visible inside resized watchpoint window"
+        );
     }
 }

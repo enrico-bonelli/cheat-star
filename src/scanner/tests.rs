@@ -43,7 +43,7 @@ fn render(scanner: &mut Scanner, ctx: &egui::Context) {
     ctx.run_ui(Default::default(), |ui| {
         scanner.poll(ui);
         let mut panes = crate::desktop::workspace::Workspace::default().panes(ui, true);
-        scanner.draw(panes.scan.as_mut().unwrap(), &super::super::Live::default())
+        scanner.draw(panes.scan.as_mut().unwrap())
     })
     .textures_delta
     .clear();
@@ -102,6 +102,12 @@ fn keyboard_chooses_one_process_then_selects_the_value_without_scanning() {
     app.scanner.games.pop();
     shortcut(&ctx, &mut app, Key::Enter, Modifiers::NONE);
     assert_eq!(app.scanner.selected.as_ref().unwrap().pid, pid);
+    assert!(
+        app.scanner
+            .session
+            .as_ref()
+            .is_some_and(|s| s.process().pid == pid && !s.is_writable())
+    );
     frame(&ctx, &mut app, vec![Event::Text("1234".into())]);
     assert_eq!(app.scanner.value, "1234");
     app.scanner.hidden = true;
@@ -110,7 +116,8 @@ fn keyboard_chooses_one_process_then_selects_the_value_without_scanning() {
     frame(&ctx, &mut app, vec![Event::Text("567".into())]);
     assert_eq!(app.scanner.value, "567");
     assert!(!app.scanner.hidden && !app.scanner.unknown);
-    assert!(app.scanner.job.is_none() && app.scanner.session.is_none());
+    assert!(app.scanner.job.is_none());
+    app.scanner.select(None);
     assert!(child.wait().unwrap().success());
 }
 

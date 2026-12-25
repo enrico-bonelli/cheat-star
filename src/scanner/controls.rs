@@ -180,6 +180,7 @@ impl Scanner {
             let input = ui
                 .add(
                     TextEdit::singleline(&mut self.value)
+                        .id(ui.make_persistent_id("scan-value"))
                         .hint_text(match self.kind.fixed_decimals() {
                             Some(3) => tr("Exact value · e.g. 1.125"),
                             Some(_) => tr("Exact value · e.g. 1.00025"),

@@ -30,7 +30,6 @@ struct Layout {
     maximized: bool,
     panels: Workspace,
     hide_scanner: bool,
-    show_monitor: bool,
 }
 
 impl Default for Layout {
@@ -41,7 +40,6 @@ impl Default for Layout {
             maximized: false,
             panels: Workspace::default(),
             hide_scanner: false,
-            show_monitor: false,
         }
     }
 }
@@ -359,9 +357,6 @@ impl App {
         app.workspace = layout.panels;
         app.scanner.hidden = layout.hide_scanner;
         app.scanner.limit_mib = Some(settings.prefs.limit_mib);
-        if layout.show_monitor {
-            app.live.toggle();
-        }
         app.home = settings
             .prefs
             .show_home
@@ -457,7 +452,6 @@ impl App {
             let layout = &mut prefs.layout;
             if !self.settings.projects.active() {
                 layout.panels = self.workspace;
-                layout.show_monitor = self.live.open;
                 layout.hide_scanner = self.scanner.hidden;
             }
             let mut move_to = None;

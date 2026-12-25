@@ -209,6 +209,7 @@ pub(super) struct Scanner {
     history: VecDeque<ResultSet>,
     error: Option<String>,
     copied: Option<usize>,
+    request_edit: Option<(u64, Kind)>,
 }
 
 impl Drop for Scanner {
@@ -268,6 +269,15 @@ impl Scanner {
         }
     }
 
+    pub(super) fn focus_process(&mut self) {
+        self.hidden = false;
+        self.focus_process = true;
+    }
+
+    pub(super) fn take_edit_request(&mut self) -> Option<(u64, Kind)> {
+        self.request_edit.take()
+    }
+
     fn select(&mut self, process: Option<Process>) {
         self.range = None;
         self.pointers.cancel_worker();
@@ -291,6 +301,18 @@ impl Scanner {
         self.error = None;
         self.copied = None;
         self.selection = Selection::default();
+        self.request_edit = None;
+        if let Some(proc) = &self.selected {
+            match proc.attach() {
+                Ok(session) => {
+                    self.session = Some(Arc::new(session));
+                    self.transfer = Some(Transfer::Connect);
+                }
+                Err(err) => {
+                    self.error = Some(crate::desktop::i18n::engine(&err));
+                }
+            }
+        }
     }
 
     fn remember(&mut self, previous: ResultSet) {
@@ -666,7 +688,8 @@ impl Scanner {
             if self.selected.is_some() {
                 if self.session.is_none()
                     && ui
-                        .add_enabled(self.job.is_none(), Button::new(tr("Use for table")))
+                        .add_enabled(self.job.is_none(), Button::new(tr("Reconnect")))
+                        .on_hover_text(tr("Retry attaching to the selected process"))
                         .clicked()
                 {
                     match self.selected.as_ref().unwrap().attach() {
@@ -696,11 +719,11 @@ impl Scanner {
         });
     }
 
-    pub fn draw(&mut self, panes: &mut crate::desktop::workspace::Row, live: &super::Live) {
+    pub fn draw(&mut self, panes: &mut crate::desktop::workspace::Row) {
         let ui = &mut panes.list;
         self.process_picker(ui);
         ui.separator();
-        self.results(ui, live);
+        self.results(ui);
         let ui = &mut panes.tools;
         ScrollArea::vertical()
             .id_salt("scanner-options")
@@ -718,38 +741,6 @@ impl Scanner {
                     }
                     self.history_menu(ui);
                 });
-                if self.session.is_some() {
-                    ui.horizontal_wrapped(|ui| {
-                        let switching = self.switching.is_some();
-                        let label = if switching {
-                            tr("Attaching…")
-                        } else if writable {
-                            tr("Switch to read-only")
-                        } else {
-                            tr("Enable writes")
-                        };
-                        let hint = if writable {
-                            tr("Re-attach read-only and stop active freezes")
-                        } else {
-                            tr("Re-attach with write access to edit or freeze live values")
-                        };
-                        if ui
-                            .add_enabled(!self.busy(), Button::new(label))
-                            .on_hover_text(hint)
-                            .clicked()
-                        {
-                            let next_mode = if writable {
-                                AccessMode::ReadOnly
-                            } else {
-                                AccessMode::ReadWrite
-                            };
-                            self.change_access(ui.ctx(), next_mode);
-                        }
-                        if switching {
-                            ui.spinner();
-                        }
-                    });
-                }
                 self.controls(ui);
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -773,7 +764,7 @@ impl Scanner {
             });
     }
 
-    fn results(&mut self, ui: &mut Ui, live: &super::Live) {
+    fn results(&mut self, ui: &mut Ui) {
         let Some(set) = &self.results else {
             ui.strong(tr("Scan results"));
             ui.add_space((ui.available_height() * 0.32).max(0.));
@@ -814,20 +805,11 @@ impl Scanner {
             ui.label(tr("No matches. Undo or run a new first scan."));
             return;
         }
-        let profile = self
-            .selected
-            .as_ref()
-            .filter(|_| matches!(set.snapshot.kind(), Kind::I32 | Kind::U32))
-            .filter(|process| live.connected(process));
         let focused = self.focused_hit();
-        let record_for = |i: usize| {
-            let name = profile
-                .and_then(|_| live.label(hits[i].address))
-                .unwrap_or_default()
-                .to_owned();
-            set.snapshot.record(i, name)
-        };
+        let record_for = |i: usize| set.snapshot.record(i, String::new());
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.;
+            ui.spacing_mut().button_padding.x = 6.;
             ui.strong(RichText::new(count).color(ACCENT));
             if ui
                 .add_enabled(
@@ -877,19 +859,28 @@ impl Scanner {
                     self.transfer = Some(Transfer::Batch(rows));
                 }
             }
+            let can_change = focused.is_some() && self.session.is_some() && self.job.is_none();
+            let writable = self.session.as_ref().is_some_and(|s| s.is_writable());
+            if ui
+                .add_enabled(can_change, Button::new(tr("Change value")))
+                .on_disabled_hover_text(tr("Select a scan result first"))
+                .clicked()
+                && let Some(i) = focused
+            {
+                let at = hits[i].address;
+                if writable {
+                    self.viewer.edit(at, set.snapshot.kind());
+                } else {
+                    self.request_edit = Some((at, set.snapshot.kind()));
+                }
+            }
             if let Some(i) = focused {
                 let at = hits[i].address;
-                // The compact layout already has the process bar's Memory shortcut.
-                if ui.available_width() > 137. + if selected != 0 { 70. } else { 0. }
+                // The compact layout already has the session bar's Memory browser shortcut.
+                if ui.available_width() > 480. + if selected != 0 { 70. } else { 0. }
                     && ui.button(tr("Memory browser")).clicked()
                 {
                     self.viewer.browse(at, set.snapshot.kind());
-                }
-                if self.session.as_ref().is_some_and(|s| s.is_writable())
-                    && ui.available_width() > 126. + if selected != 0 { 70. } else { 0. }
-                    && ui.button(tr("Change value")).clicked()
-                {
-                    self.viewer.edit(at, set.snapshot.kind());
                 }
             }
             if !self.selection.rows.is_empty() && ui.button(tr("Clear")).clicked() {
@@ -903,7 +894,7 @@ impl Scanner {
             );
         }
         let previous = set.previous_count.is_some() && ui.available_width() > 560.;
-        let columns = 3 + usize::from(profile.is_some()) + usize::from(previous);
+        let columns = 3 + usize::from(previous);
         ui.horizontal(|ui| {
             ui.add_space(28.);
             ui.columns(columns, |cols| {
@@ -912,7 +903,6 @@ impl Scanner {
                     Some("Current"),
                     Some("At scan"),
                     previous.then_some("Previous"),
-                    profile.map(|_| "Resource"),
                 ];
                 for (col, label) in cols.iter_mut().zip(labels.into_iter().flatten()) {
                     col.add_sized(
@@ -960,30 +950,44 @@ impl Scanner {
                                     )
                                     .on_hover_text(localized_format!("{addr} · Click to copy, double-click to add, right-click to browse","{addr} · Clic per copiare, doppio clic per aggiungere, clic destro per esplorare"
                                     ));
-                                response.context_menu(|ui| {
+                                let hit_menu = |ui: &mut Ui,
+                                                viewer: &mut crate::desktop::memory::Viewer,
+                                                request_edit: &mut Option<(u64, Kind)>,
+                                                transfer: &mut Option<Transfer>,
+                                                pointers: &mut pointers::PointerScanner,
+                                                watchpoint: &mut crate::desktop::memory::WatchpointWindow,
+                                                session: Option<&Arc<Session>>,
+                                                job_none: bool| {
+                                    if let Some(session) = session
+                                        && ui.button(tr("Change value")).clicked()
+                                    {
+                                        if session.is_writable() {
+                                            viewer.edit(hit.address, set.snapshot.kind());
+                                        } else {
+                                            *request_edit =
+                                                Some((hit.address, set.snapshot.kind()));
+                                        }
+                                        ui.close();
+                                    }
                                     if ui.button(tr("Browse memory")).clicked() {
-                                        self.viewer.browse(hit.address, set.snapshot.kind());
+                                        viewer.browse(hit.address, set.snapshot.kind());
                                         ui.close();
                                     }
-                                    if self.session.as_ref().is_some_and(|s|s.is_writable()) && ui.button(tr("Change value")).clicked() {
-                                        self.viewer.edit(hit.address,set.snapshot.kind());
-                                        ui.close();
-                                    }
-                                    if ui.add_enabled(self.job.is_none(),Button::new(tr("Add to table"))).clicked() {
-                                        self.transfer = record_for(index).map(|r| Transfer::Single(index,r));
+                                    if ui.add_enabled(job_none, Button::new(tr("Add to table"))).clicked() {
+                                        *transfer = record_for(index).map(|r| Transfer::Single(index, r));
                                         ui.close();
                                     }
                                     if ui.button(tr("Find pointers to address")).clicked() {
-                                        self.pointers.open_for(hit.address, set.snapshot.kind());
+                                        pointers.open_for(hit.address, set.snapshot.kind());
                                         ui.close();
                                     }
-                                    if let Some(session) = self.session.as_ref() {
+                                    if let Some(session) = session {
                                         let size = crate::desktop::memory::watch_size_for_kind(
                                             hit.address,
                                             set.snapshot.kind(),
                                         );
                                         if ui.button(tr("Find what writes to this address")).clicked() {
-                                            self.watchpoint.start(
+                                            watchpoint.start(
                                                 Arc::clone(session),
                                                 hit.address,
                                                 WatchAccess::Write,
@@ -992,7 +996,7 @@ impl Scanner {
                                             ui.close();
                                         }
                                         if ui.button(tr("Find what accesses this address")).clicked() {
-                                            self.watchpoint.start(
+                                            watchpoint.start(
                                                 Arc::clone(session),
                                                 hit.address,
                                                 WatchAccess::ReadWrite,
@@ -1001,6 +1005,18 @@ impl Scanner {
                                             ui.close();
                                         }
                                     }
+                                };
+                                response.context_menu(|ui| {
+                                    hit_menu(
+                                        ui,
+                                        &mut self.viewer,
+                                        &mut self.request_edit,
+                                        &mut self.transfer,
+                                        &mut self.pointers,
+                                        &mut self.watchpoint,
+                                        self.session.as_ref(),
+                                        self.job.is_none(),
+                                    );
                                 });
                                 if response.clicked() {
                                     if response.double_clicked() && self.job.is_none() {
@@ -1012,12 +1028,29 @@ impl Scanner {
                                 }
                                 let (before, now) = set.snapshot.display(index);
                                 let current = self.visible.value(index);
-                                let editable = self.session.as_ref().is_some_and(|s|s.is_writable());
-                                if visible::button(&mut cols[1], current, &now, editable).clicked() {
-                                    if editable {
-                                        self.viewer.edit(hit.address, set.snapshot.kind());
-                                    } else {
-                                        self.viewer.browse(hit.address, set.snapshot.kind());
+                                let editable = self.session.as_ref().is_some_and(|s| s.is_writable());
+                                let val_resp = visible::button(&mut cols[1], current, &now, editable);
+                                val_resp.context_menu(|ui| {
+                                    hit_menu(
+                                        ui,
+                                        &mut self.viewer,
+                                        &mut self.request_edit,
+                                        &mut self.transfer,
+                                        &mut self.pointers,
+                                        &mut self.watchpoint,
+                                        self.session.as_ref(),
+                                        self.job.is_none(),
+                                    );
+                                });
+                                if val_resp.clicked() {
+                                    self.copied = Some(index);
+                                    if val_resp.double_clicked() {
+                                        if editable {
+                                            self.viewer.edit(hit.address, set.snapshot.kind());
+                                        } else if self.session.is_some() {
+                                            self.request_edit =
+                                                Some((hit.address, set.snapshot.kind()));
+                                        }
                                     }
                                 }
                                 for (col, text) in cols[2..3+usize::from(previous)].iter_mut().zip([now, before]) {
@@ -1036,10 +1069,6 @@ impl Scanner {
                                     {
                                         self.transfer = record_for(index).map(|r| Transfer::Single(index, r));
                                     }
-                                }
-                                if let Some(resource)=profile.and_then(|_|live.label(hit.address))
-                                {
-                                    cols[columns-1].colored_label(ACCENT, resource);
                                 }
                             });
                         })

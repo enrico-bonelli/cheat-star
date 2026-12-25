@@ -42,6 +42,40 @@ enum Mode {
     Disassembly,
 }
 
+fn default_browse_address(session: &Session) -> Result<Option<u64>> {
+    let regions = session.readable_regions()?;
+    if let Ok(modules) = session.modules()
+        && let Some(main_mod) = modules
+            .iter()
+            .find(|m| {
+                m.base != 0
+                    && matches!(
+                        m.format,
+                        cheat_star::scan::ModuleFormat::Elf | cheat_star::scan::ModuleFormat::Pe
+                    )
+            })
+            .or_else(|| modules.iter().find(|m| m.base != 0))
+    {
+        let mod_end = main_mod.base.saturating_add(main_mod.size);
+        if let Some(exec) = regions.iter().find(|r| {
+            r.permissions.contains('x') && r.span.start >= main_mod.base && r.span.start < mod_end
+        }) {
+            return Ok(Some(exec.span.start));
+        }
+        if regions
+            .iter()
+            .any(|r| r.span.start <= main_mod.base && main_mod.base < r.span.end)
+        {
+            return Ok(Some(main_mod.base));
+        }
+    }
+    Ok(regions
+        .iter()
+        .find(|r| r.permissions.contains('x') && r.span.start != 0)
+        .or_else(|| regions.iter().find(|r| r.span.start != 0))
+        .map(|r| r.span.start))
+}
+
 #[derive(Default)]
 pub struct Viewer {
     open: bool,
@@ -60,7 +94,11 @@ pub struct Viewer {
     input: String,
     selected: Option<u64>,
     kind: Kind,
+    last_add_kind: Option<Kind>,
+    last_add_units: Option<usize>,
     start: u64,
+    resolving_default: super::sampling::Pending<Option<u64>>,
+    default_tried: bool,
     pending: super::sampling::Pending<MemoryPage>,
     page: Option<MemoryPage>,
     previous: Option<MemoryPage>,
@@ -83,12 +121,20 @@ impl Viewer {
         self.open = true;
         self.last = None;
         self.disasm.last = None;
+        self.default_tried = false;
+        self.resolving_default.invalidate();
     }
 
     pub fn browse(&mut self, at: u64, kind: Kind) {
         self.open();
         self.kind = kind;
         self.jump(at);
+    }
+
+    pub fn remember_added_kind(&mut self, address: &Address) {
+        self.last_add_kind = Some(address.kind);
+        self.kind = address.kind;
+        self.last_add_units = address.kind.text().then(|| address.units());
     }
 
     pub fn browse_disasm(&mut self, at: u64) {
@@ -188,6 +234,8 @@ impl Viewer {
 
     fn move_page(&mut self, start: u64, at: u64) {
         self.pending.invalidate();
+        self.resolving_default.invalidate();
+        self.default_tried = true;
         self.disasm.invalidate();
         self.disasm.assemble_input.clear();
         self.disasm.reselect = false;
@@ -233,8 +281,25 @@ impl Viewer {
     }
 
     fn refresh(&mut self, ctx: &Context, session: &std::sync::Arc<Session>) {
-        if self.selected.is_none() {
-            return;
+        if self.selected.is_none() || self.selected == Some(0) {
+            if !self.default_tried && self.error.is_none() {
+                let Some(outcome) = self.resolving_default.poll(ctx, || {
+                    let session = session.clone();
+                    move || default_browse_address(&session)
+                }) else {
+                    ctx.request_repaint_after(Duration::from_millis(25));
+                    return;
+                };
+                self.default_tried = true;
+                if let Ok(Some(addr)) = outcome {
+                    self.jump(addr);
+                    ctx.request_repaint();
+                } else {
+                    return;
+                }
+            } else if self.selected.is_none() {
+                return;
+            }
         }
         if self.mode == Mode::Disassembly {
             if let Some(outcome) =
@@ -331,7 +396,7 @@ impl Viewer {
                 }
             });
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(tr("Address"));
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.input)
@@ -517,7 +582,11 @@ impl Viewer {
         }
         let (Some(page), Some(at)) = (&self.page, self.selected) else {
             if self.error.is_none() {
-                ui.label(tr("Enter a hexadecimal address or right-click a scan result or table row and choose Browse memory."));
+                if self.selected.is_some() || !self.default_tried {
+                    ui.spinner();
+                } else {
+                    ui.label(tr("Enter a hexadecimal address or right-click a scan result or table row and choose Browse memory."));
+                }
             }
             return None;
         };
@@ -532,12 +601,19 @@ impl Viewer {
                 width: 0,
                 writable: false,
                 reveal: false,
+                footer_height: if self.error.is_some() { 64. } else { 34. },
             }
             .draw(ui);
             ui.spinner();
             return None;
         }
         let width = page.preview(at, self.kind).map_or(1, |(_, n)| n);
+        let narrow = ui.available_width() < 650.;
+        let writable_row = session.is_writable() && page.byte(at).is_some();
+        let footer_height = 5.
+            + if narrow { 62. } else { 31. }
+            + if writable_row { 31. } else { 0. }
+            + if narrow { 44. } else { 38. };
         let action = grid::Grid {
             page,
             old: self.previous.as_ref(),
@@ -546,6 +622,7 @@ impl Viewer {
             width,
             writable: session.is_writable(),
             reveal: std::mem::take(&mut self.reveal),
+            footer_height,
         }
         .draw(ui);
         let at = if let Some(clicked) = action.selected {
@@ -569,13 +646,18 @@ impl Viewer {
         let mut add = None;
         let mut available = false;
         let mut preview_text = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("{at:016X}"))
                     .monospace()
                     .color(ACCENT),
             );
+            let previous_kind = self.kind;
             kind_picker(ui, "interpret", &mut self.kind, 174.);
+            if self.kind != previous_kind {
+                self.last_add_kind = Some(self.kind);
+                self.last_add_units = None;
+            }
             let preview = page.preview(at, self.kind);
             available = preview.is_some();
             preview_text = preview.as_ref().map(|(s, _)| s.clone());
@@ -630,12 +712,20 @@ impl Viewer {
         });
         let selected_byte = page.byte(at);
         if customize && at != 0 && selected_byte.is_some() {
-            let bytes = page
-                .preview(at, self.kind)
-                .map_or_else(|| self.kind.width(), |(_, n)| n);
+            let kind = self.last_add_kind.unwrap_or(self.kind);
+            let bytes = if kind.text() {
+                let unit_bytes = if kind == Kind::Utf16 { 2 } else { 1 };
+                self.last_add_units
+                    .map(|units| units.saturating_mul(unit_bytes))
+                    .or_else(|| page.preview(at, kind).map(|(_, n)| n))
+                    .unwrap_or(16 * unit_bytes)
+            } else {
+                page.preview(at, kind)
+                    .map_or_else(|| kind.width(), |(_, n)| n)
+            };
             self.draft = Some(super::watch::Draft::from_address(Address {
                 location: at,
-                kind: self.kind,
+                kind,
                 bytes,
             }));
         }
@@ -777,16 +867,25 @@ impl Viewer {
         }
         let mut open = true;
         let mut add = None;
+        let viewport = ctx.content_rect();
+        let default_size =
+            vec2(730., 500.).min((viewport.size() - vec2(16., 16.)).max(vec2(1., 1.)));
+        let default_pos = pos2(
+            (viewport.center().x - default_size.x * 0.5).max(viewport.left() + 4.),
+            (viewport.center().y - default_size.y * 0.5).max(viewport.top() + 4.),
+        );
         egui::Window::new(tr("Memory viewer"))
-            .default_pos(ctx.content_rect().center() - vec2(364., 253.))
+            .default_pos(default_pos)
+            .default_size(default_size)
+            .min_size(vec2(620., 340.))
+            .constrain_to(viewport)
             .fade_in(false)
             .fade_out(false)
             .frame(egui::Frame::window(&ctx.global_style()).fill(SURFACE))
-            .resizable(false)
+            .resizable(true)
             .collapsible(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.set_width(714.);
                 ui.spacing_mut().item_spacing = vec2(6., 5.);
                 ui.spacing_mut().button_padding = vec2(8., 4.);
                 self.toolbar(ui, session);
@@ -798,6 +897,8 @@ impl Viewer {
             });
         if !open || add.is_some() {
             self.pending.invalidate();
+            self.resolving_default.invalidate();
+            self.default_tried = false;
             self.disasm.reset();
             self.open = false;
             self.page = None;
@@ -817,8 +918,6 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "dom6")]
-    use cheat_star::{dom6::Game, scan::Process};
 
     #[test]
     fn moving_keeps_the_last_grid_without_relabelling_bytes() {
@@ -879,6 +978,229 @@ mod tests {
             }
         );
         assert!(app.scanner.viewer.is_open());
+        child.stop().unwrap();
+    }
+
+    #[test]
+    fn memory_browser_remembers_last_added_kind_and_units_across_reopen_and_table_draft() {
+        use crate::desktop::{
+            App,
+            tests::{click, click_with, frame, label, shortcut},
+        };
+        let click_top = |ctx: &Context, app: &mut App, text: &str| {
+            let mut out = frame(ctx, app, vec![]);
+            out.shapes.reverse();
+            let pos = label(&out, text).unwrap_or_else(|| panic!("missing {text}"));
+            for pressed in [true, false] {
+                frame(
+                    ctx,
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+
+        let mut child = cheat_star::scan::Launched::command("cat", &[]).unwrap();
+        let ctx = Context::default();
+        crate::desktop::style(&ctx);
+        let mut app = App::default();
+        app.scanner.session = Some(std::sync::Arc::new(child.attach().unwrap()));
+        let img = cheat_star::scan::MemoryImage::parse(
+            br#"{"pointer_size":8,"segments":[{"address":"401030","bytes":"7CAB1234567890EF4142434445464748"}]}"#,
+        )
+        .unwrap();
+        let seed_page = |app: &mut App| {
+            let viewer = &mut app.scanner.viewer;
+            viewer.paused = true;
+            viewer.last = Some(Instant::now());
+            viewer.page = Some(img.memory_window(viewer.start, DEFAULT_PAGE).unwrap());
+        };
+
+        // 1. Open Memory Browser as U16, right-click byte 0x401031 ("AB") -> "Add address…",
+        //    change type to F32 and add to table.
+        app.scanner.viewer.browse(0x401030, Kind::U16);
+        seed_page(&mut app);
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        click_with(&ctx, &mut app, "AB", egui::PointerButton::Secondary);
+        click_top(&ctx, &mut app, "Add address…");
+        let modal = frame(&ctx, &mut app, vec![]);
+        assert!(label(&modal, Kind::U16.name()).is_some());
+        click_top(&ctx, &mut app, Kind::U16.name());
+        frame(&ctx, &mut app, vec![]);
+        click_top(&ctx, &mut app, Kind::F32.name());
+        frame(&ctx, &mut app, vec![]);
+        click_top(&ctx, &mut app, "Add to table");
+        assert_eq!(
+            app.doc.as_ref().unwrap().table.entries[0]
+                .direct_address()
+                .unwrap(),
+            Address {
+                location: 0x401031,
+                kind: Kind::F32,
+                bytes: 4
+            }
+        );
+
+        // 2. Right-click a second byte (0x401033, "34") -> "Add address…": F32 is pre-selected.
+        click_with(&ctx, &mut app, "34", egui::PointerButton::Secondary);
+        click_top(&ctx, &mut app, "Add address…");
+        let modal = frame(&ctx, &mut app, vec![]);
+        assert!(label(&modal, Kind::F32.name()).is_some());
+        click_top(&ctx, &mut app, "Add to table");
+        assert_eq!(
+            app.doc.as_ref().unwrap().table.entries[1]
+                .direct_address()
+                .unwrap(),
+            Address {
+                location: 0x401033,
+                kind: Kind::F32,
+                bytes: 4
+            }
+        );
+
+        // 3. Close and reopen the Memory Browser (even via browse(..., U16)): "Add as…" still
+        //    remembers F32 without re-picking it.
+        app.scanner.viewer.open = false;
+        app.scanner.viewer.page = None;
+        app.scanner.viewer.previous = None;
+        frame(&ctx, &mut app, vec![]);
+        assert!(!app.scanner.viewer.is_open());
+        app.scanner.viewer.browse(0x401030, Kind::U16);
+        seed_page(&mut app);
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, "56");
+        click(&ctx, &mut app, "Add as…");
+        let modal = frame(&ctx, &mut app, vec![]);
+        assert!(label(&modal, Kind::F32.name()).is_some());
+        click_top(&ctx, &mut app, "Add to table");
+        assert_eq!(
+            app.doc.as_ref().unwrap().table.entries[2]
+                .direct_address()
+                .unwrap(),
+            Address {
+                location: 0x401034,
+                kind: Kind::F32,
+                bytes: 4
+            }
+        );
+
+        // 4. Text kind + custom units are remembered and synced to the table's "Add address" dialog.
+        click(&ctx, &mut app, "78");
+        click(&ctx, &mut app, "Add as…");
+        frame(&ctx, &mut app, vec![]);
+        click_top(&ctx, &mut app, Kind::F32.name());
+        frame(&ctx, &mut app, vec![]);
+        click_top(&ctx, &mut app, Kind::Utf8.name());
+        frame(&ctx, &mut app, vec![]);
+        click_top(&ctx, &mut app, "16");
+        frame(&ctx, &mut app, vec![egui::Event::Text("24".into())]);
+        shortcut(&ctx, &mut app, Key::Enter, egui::Modifiers::NONE);
+        frame(&ctx, &mut app, vec![]);
+        click_top(&ctx, &mut app, "Add to table");
+        assert_eq!(
+            app.doc.as_ref().unwrap().table.entries[3]
+                .direct_address()
+                .unwrap(),
+            Address {
+                location: 0x401035,
+                kind: Kind::Utf8,
+                bytes: 24
+            }
+        );
+
+        // Close Memory Browser and open the table's manual "Add address" dialog: Utf8 + 24 bytes synced.
+        app.scanner.viewer.open = false;
+        app.scanner.viewer.page = None;
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, "Add address");
+        let modal = frame(&ctx, &mut app, vec![]);
+        assert!(label(&modal, Kind::Utf8.name()).is_some());
+        assert!(label(&modal, "24").is_some());
+        click_top(&ctx, &mut app, "e.g. 0x1234ABCD");
+        frame(&ctx, &mut app, vec![egui::Event::Text("0x401036".into())]);
+        click_top(&ctx, &mut app, "Add to table");
+        assert_eq!(
+            app.doc.as_ref().unwrap().table.entries[4]
+                .direct_address()
+                .unwrap(),
+            Address {
+                location: 0x401036,
+                kind: Kind::Utf8,
+                bytes: 24
+            }
+        );
+
+        // 5. Changing type in the table's "Add address" dialog to U8 syncs back to Memory Browser.
+        click(&ctx, &mut app, "Add address");
+        frame(&ctx, &mut app, vec![]);
+        click_top(&ctx, &mut app, "e.g. 0x1234ABCD");
+        frame(&ctx, &mut app, vec![egui::Event::Text("0x401037".into())]);
+        click_top(&ctx, &mut app, Kind::Utf8.name());
+        frame(&ctx, &mut app, vec![]);
+        click_top(&ctx, &mut app, Kind::U8.name());
+        frame(&ctx, &mut app, vec![]);
+        click_top(&ctx, &mut app, "Add to table");
+        assert_eq!(
+            app.doc.as_ref().unwrap().table.entries[5]
+                .direct_address()
+                .unwrap(),
+            Address {
+                location: 0x401037,
+                kind: Kind::U8,
+                bytes: 1
+            }
+        );
+
+        app.scanner.viewer.open();
+        seed_page(&mut app);
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, "90");
+        click(&ctx, &mut app, "Add as…");
+        let modal = frame(&ctx, &mut app, vec![]);
+        assert!(label(&modal, Kind::U8.name()).is_some());
+        click_top(&ctx, &mut app, "Add to table");
+        assert_eq!(
+            app.doc.as_ref().unwrap().table.entries[6]
+                .direct_address()
+                .unwrap(),
+            Address {
+                location: 0x401036,
+                kind: Kind::U8,
+                bytes: 1
+            }
+        );
+
+        // 6. Changing the Memory Browser's interpret picker updates the remembered add kind too.
+        click_top(&ctx, &mut app, Kind::U8.name());
+        frame(&ctx, &mut app, vec![]);
+        click_top(&ctx, &mut app, Kind::I64.name());
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, "Add as…");
+        let modal = frame(&ctx, &mut app, vec![]);
+        assert!(label(&modal, Kind::I64.name()).is_some());
+        click_top(&ctx, &mut app, "Add to table");
+        assert_eq!(
+            app.doc.as_ref().unwrap().table.entries[7]
+                .direct_address()
+                .unwrap(),
+            Address {
+                location: 0x401036,
+                kind: Kind::I64,
+                bytes: 8
+            }
+        );
+
         child.stop().unwrap();
     }
 
@@ -1414,67 +1736,300 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "dom6")]
-    #[ignore = "Requires DOM6_PID. Browse the four resource locations for a single human player."]
-    fn live_memory_viewer() {
-        let pid = std::env::var("DOM6_PID").unwrap().parse::<u32>().unwrap();
-        let game = Game::running()
-            .unwrap()
-            .into_iter()
-            .find(|g| g.pid == pid)
-            .unwrap();
-        let monitor = game.connect().unwrap();
-        let players = monitor.sample().unwrap();
-        assert_eq!(players.len(), 1);
-        let player = &players[0];
-        let process = Process::list()
-            .unwrap()
-            .into_iter()
-            .find(|p| game.same_process(p))
-            .unwrap();
-        let session = std::sync::Arc::new(process.attach().unwrap());
+    fn memory_viewer_is_resizable_and_constrained_to_viewport() {
+        use cheat_star::scan::Instruction;
+        use egui::{Event, FullOutput, Pos2, RawInput, Rect, Shape};
+
+        fn find_text(out: &FullOutput, needle: &str) -> Option<(Rect, Rect)> {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == needle => {
+                    Some((Rect::from_min_size(t.pos, t.galley.size()), s.clip_rect))
+                }
+                _ => None,
+            })
+        }
+
+        fn run_frame(
+            ctx: &Context,
+            viewer: &mut Viewer,
+            session: &std::sync::Arc<Session>,
+            size: egui::Vec2,
+            events: Vec<Event>,
+        ) -> FullOutput {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                predicted_dt: 0.05,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |_| {
+                assert!(viewer.draw(ctx, session).is_none());
+            });
+            out.textures_delta.clear();
+            out
+        }
+
+        fn drag_bottom_right(
+            ctx: &Context,
+            viewer: &mut Viewer,
+            session: &std::sync::Arc<Session>,
+            viewport: egui::Vec2,
+            delta: egui::Vec2,
+        ) {
+            let rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new(Some(tr("Memory viewer")))))
+                .expect("Memory viewer window rect");
+            let start = rect.right_bottom() - vec2(2., 2.);
+            let end = start + delta;
+            run_frame(
+                ctx,
+                viewer,
+                session,
+                viewport,
+                vec![Event::PointerMoved(start)],
+            );
+            run_frame(
+                ctx,
+                viewer,
+                session,
+                viewport,
+                vec![
+                    Event::PointerMoved(start),
+                    Event::PointerButton {
+                        pos: start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            run_frame(
+                ctx,
+                viewer,
+                session,
+                viewport,
+                vec![Event::PointerMoved(end)],
+            );
+            run_frame(
+                ctx,
+                viewer,
+                session,
+                viewport,
+                vec![
+                    Event::PointerMoved(end),
+                    Event::PointerButton {
+                        pos: end,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+
+        let mut child = cheat_star::scan::Launched::command("cat", &[]).unwrap();
+        let session = std::sync::Arc::new(child.attach().unwrap());
+        let img = cheat_star::scan::MemoryImage::parse(
+            br#"{"pointer_size":8,"segments":[{"address":"401000","bytes":"7CAB1234567890EF"}]}"#,
+        )
+        .unwrap();
+        let sample_insns = |base: u64| -> Vec<Instruction> {
+            (0..64)
+                .map(|i| Instruction {
+                    address: base + i * 4,
+                    bytes: vec![0x90, 0x90, 0x90, 0x90],
+                    hex: "90 90 90 90".into(),
+                    text: format!("mov rax, rbx ; #{i}"),
+                    branch_target: (i == 0).then_some(base + 0x200),
+                    symbol: (i == 0).then_some("game+200".into()),
+                    valid: true,
+                })
+                .collect()
+        };
+
+        // 1. Large 1400x900 viewport: resizable beyond 714x500 in both Hex and Disassembly modes.
+        let large = vec2(1400., 900.);
         let ctx = Context::default();
         crate::desktop::style(&ctx);
         let mut viewer = Viewer::default();
-        for (symbol, value) in [
-            "dp6_nation",
-            "dp6_nation+F04",
-            "dp6_nation+F08",
-            "dp6_nation+F24",
-        ]
-        .into_iter()
-        .zip(player.values)
-        {
-            let at = monitor.resource_location(player, symbol).unwrap();
-            viewer.browse(at, Kind::I32);
-            for _ in 0..100 {
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        vec2(760., 480.),
-                    )),
-                    ..Default::default()
-                };
-                ctx.run_ui(input, |_| {
-                    assert!(viewer.draw(&ctx, &session).is_none());
-                })
-                .textures_delta
-                .clear();
-                if viewer
-                    .page
-                    .as_ref()
-                    .is_some_and(|p| p.start() == viewer.start)
-                {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let page = viewer.page.as_ref().unwrap();
-            assert_eq!(page.preview(at, Kind::I32), Some((value.to_string(), 4)));
-            for (i, byte) in value.to_le_bytes().iter().enumerate() {
-                assert_eq!(page.byte(at + i as u64), Some(*byte));
-            }
-            println!("{symbol} = {value}");
+        viewer.browse(0x401030, Kind::U32);
+        viewer.paused = true;
+        viewer.last = Some(Instant::now());
+        viewer.page = Some(img.memory_window(viewer.start, DEFAULT_PAGE).unwrap());
+
+        run_frame(&ctx, &mut viewer, &session, large, vec![]);
+        let out_default = run_frame(&ctx, &mut viewer, &session, large, vec![]);
+        let rect_default = ctx
+            .memory(|m| m.area_rect(egui::Id::new(Some(tr("Memory viewer")))))
+            .expect("default window rect");
+        // Verify no autonomous size creep across repeated frames.
+        for _ in 0..4 {
+            run_frame(&ctx, &mut viewer, &session, large, vec![]);
         }
+        let rect_stable = ctx
+            .memory(|m| m.area_rect(egui::Id::new(Some(tr("Memory viewer")))))
+            .unwrap();
+        assert!(
+            (rect_stable.width() - rect_default.width()).abs() < 1.0
+                && (rect_stable.height() - rect_default.height()).abs() < 1.0,
+            "window size crept without interaction: default={rect_default:?} stable={rect_stable:?}"
+        );
+        let (_, hex_clip_before) =
+            find_text(&out_default, "0000000000401000").expect("hex row address");
+
+        // Capture default Disassembly header Target/Symbol x before resizing.
+        let ctx_disasm_default = Context::default();
+        crate::desktop::style(&ctx_disasm_default);
+        let mut disasm_viewer = Viewer::default();
+        disasm_viewer.browse_disasm(0x401000);
+        disasm_viewer.paused = true;
+        disasm_viewer.disasm.seed(0x401000, sample_insns(0x401000));
+        run_frame(
+            &ctx_disasm_default,
+            &mut disasm_viewer,
+            &session,
+            large,
+            vec![],
+        );
+        let out_disasm_default = run_frame(
+            &ctx_disasm_default,
+            &mut disasm_viewer,
+            &session,
+            large,
+            vec![],
+        );
+        let (sym_hdr_default, _) =
+            find_text(&out_disasm_default, "Target / Symbol").expect("Target / Symbol header");
+        let visible_disasm_span = |out: &FullOutput| -> (usize, f32) {
+            let mut count = 0usize;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for s in &out.shapes {
+                if let Shape::Text(t) = &s.shape
+                    && t.galley.text().starts_with("mov rax, rbx ; #")
+                    && s.clip_rect.height() > 1.0
+                {
+                    count += 1;
+                    min_y = min_y.min(s.clip_rect.top());
+                    max_y = max_y.max(s.clip_rect.bottom());
+                }
+            }
+            (count, (max_y - min_y).max(0.))
+        };
+        let (disasm_rows_before, disasm_span_before) = visible_disasm_span(&out_disasm_default);
+        let disasm_rect_default = ctx_disasm_default
+            .memory(|m| m.area_rect(egui::Id::new(Some(tr("Memory viewer")))))
+            .unwrap();
+        let sym_offset_default = sym_hdr_default.left() - disasm_rect_default.left();
+
+        // Resize the Memory viewer significantly wider and taller.
+        drag_bottom_right(&ctx, &mut viewer, &session, large, vec2(340., 280.));
+        run_frame(&ctx, &mut viewer, &session, large, vec![]);
+        let out_resized_hex = run_frame(&ctx, &mut viewer, &session, large, vec![]);
+        let rect_resized = ctx
+            .memory(|m| m.area_rect(egui::Id::new(Some(tr("Memory viewer")))))
+            .unwrap();
+        assert!(
+            rect_resized.width() > 950. && rect_resized.height() > 720.,
+            "Memory viewer must expand past 714x500 when resized, got {rect_resized:?}"
+        );
+        let (_, hex_clip_after) =
+            find_text(&out_resized_hex, "0000000000401000").expect("hex row address after resize");
+        assert!(
+            hex_clip_after.height() > hex_clip_before.height() + 200.
+                && hex_clip_after.height() > 500.,
+            "Hex scroll area must grow past old 16-row cap: before={} after={}",
+            hex_clip_before.height(),
+            hex_clip_after.height()
+        );
+        let (add_rect, add_clip) =
+            find_text(&out_resized_hex, "Add to table").expect("Add to table button");
+        assert!(
+            rect_resized.contains_rect(add_rect) && add_clip.contains_rect(add_rect.shrink(0.5)),
+            "Hex footer must remain visible inside resized window: btn={add_rect:?} clip={add_clip:?} win={rect_resized:?}"
+        );
+
+        // Switch the same resized window to Disassembly mode and verify both ScrollArea height
+        // and horizontal column scaling.
+        viewer.mode = Mode::Disassembly;
+        viewer.start = 0x401000;
+        viewer.selected = Some(0x401000);
+        viewer.disasm.seed(0x401000, sample_insns(0x401000));
+        run_frame(&ctx, &mut viewer, &session, large, vec![]);
+        let out_resized_disasm = run_frame(&ctx, &mut viewer, &session, large, vec![]);
+        let rect_resized_disasm = ctx
+            .memory(|m| m.area_rect(egui::Id::new(Some(tr("Memory viewer")))))
+            .unwrap();
+        let (disasm_rows_after, disasm_span_after) = visible_disasm_span(&out_resized_disasm);
+        assert!(
+            disasm_rows_after > disasm_rows_before + 8
+                && disasm_span_after > disasm_span_before + 200.
+                && disasm_span_after > 500.,
+            "Disassembly scroll area must grow past old 16-row cap: before=({disasm_rows_before} rows, {disasm_span_before}px) after=({disasm_rows_after} rows, {disasm_span_after}px)"
+        );
+        let (sym_hdr_resized, _) =
+            find_text(&out_resized_disasm, "Target / Symbol").expect("Target / Symbol header");
+        let sym_offset_resized = sym_hdr_resized.left() - rect_resized_disasm.left();
+        assert!(
+            sym_offset_resized > sym_offset_default + 100.,
+            "Instruction column must widen horizontally (Target / Symbol offset: default={sym_offset_default}, resized={sym_offset_resized})"
+        );
+        let (follow_rect, follow_clip) =
+            find_text(&out_resized_disasm, "Follow target").expect("Follow target button");
+        assert!(
+            rect_resized_disasm.contains_rect(follow_rect)
+                && follow_clip.contains_rect(follow_rect.shrink(0.5)),
+            "Disassembly footer must remain visible inside resized window"
+        );
+
+        // 2. Minimum 760x480 viewport: stays constrained inside viewport in both modes.
+        let small = vec2(760., 480.);
+        let small_rect = Rect::from_min_size(Pos2::ZERO, small);
+        let ctx_small = Context::default();
+        crate::desktop::style(&ctx_small);
+        let mut small_viewer = Viewer::default();
+        small_viewer.browse(0x401030, Kind::U32);
+        small_viewer.paused = true;
+        small_viewer.last = Some(Instant::now());
+        small_viewer.page = Some(img.memory_window(small_viewer.start, DEFAULT_PAGE).unwrap());
+        run_frame(&ctx_small, &mut small_viewer, &session, small, vec![]);
+        let out_small_hex = run_frame(&ctx_small, &mut small_viewer, &session, small, vec![]);
+        let win_small = ctx_small
+            .memory(|m| m.area_rect(egui::Id::new(Some(tr("Memory viewer")))))
+            .unwrap();
+        assert!(
+            small_rect.expand(1.0).contains_rect(win_small),
+            "Memory viewer must stay constrained inside 760x480: {win_small:?}"
+        );
+        let (add_small, add_small_clip) =
+            find_text(&out_small_hex, "Add to table").expect("Add to table at 760x480");
+        assert!(
+            small_rect.contains_rect(add_small)
+                && add_small_clip.contains_rect(add_small.shrink(0.5)),
+            "Hex footer must fit at 760x480: btn={add_small:?} clip={add_small_clip:?}"
+        );
+
+        small_viewer.mode = Mode::Disassembly;
+        small_viewer.start = 0x401000;
+        small_viewer.selected = Some(0x401000);
+        small_viewer.disasm.seed(0x401000, sample_insns(0x401000));
+        run_frame(&ctx_small, &mut small_viewer, &session, small, vec![]);
+        let out_small_disasm = run_frame(&ctx_small, &mut small_viewer, &session, small, vec![]);
+        let win_small_disasm = ctx_small
+            .memory(|m| m.area_rect(egui::Id::new(Some(tr("Memory viewer")))))
+            .unwrap();
+        assert!(
+            small_rect.expand(1.0).contains_rect(win_small_disasm),
+            "Disassembly viewer must stay constrained inside 760x480: {win_small_disasm:?}"
+        );
+        let (follow_small, follow_small_clip) =
+            find_text(&out_small_disasm, "Follow target").expect("Follow target at 760x480");
+        assert!(
+            small_rect.contains_rect(follow_small)
+                && follow_small_clip.contains_rect(follow_small.shrink(0.5)),
+            "Disassembly footer must fit at 760x480: btn={follow_small:?} clip={follow_small_clip:?}"
+        );
+
+        child.stop().unwrap();
     }
 }

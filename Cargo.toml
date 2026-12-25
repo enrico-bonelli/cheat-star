@@ -19,8 +19,7 @@ bench = false
 doc = false
 
 [features]
-default = ["gui", "dom6"]
-dom6 = []
+default = ["gui"]
 gui = ["dep:winit", "dep:eframe", "dep:rfd", "dep:sha2"]
 
 [dependencies]
@@ -48,7 +47,3 @@ opt-level = 1
 # Text matching and the exact-filter precheck are hot loops in debug builds.
 [profile.dev.package.memchr]
 opt-level = 3
-
-[[example]]
-name = "dom6"
-required-features = ["dom6"]

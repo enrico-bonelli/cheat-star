@@ -2,7 +2,7 @@
 
 [Guida italiana](GUIDA.md) · [English guide](GUIDE.md) · [Compatibility](COMPATIBILITY.md) · [Roadmap](ROADMAP.md) · [Pianificazione](pianificazione.md) · [Linux releases](RELEASE.md)
 
-Cheat Star is a native Rust editor for Cheat Engine XML tables on Linux. It scans values and monitors addresses in a same-user process in read-only mode by default, with explicit opt-in live writes, value freezing, and `.CT` script execution (`[ENABLE]`/`[DISABLE]` and group options with rollback) via the desktop **Enable writes** / **Allow scripts** controls or CLI `--allow-write` (with `--pid` or `--launch`), restricted by default to private non-executable `rw-p` mappings. Opening a table always keeps scripts inactive until explicitly enabled. The command line can compile Lua 5.3, inspect Auto Assembler declarations, and run trusted Lua scripts offline with synthetic data or live against an authorized process (including Step 9 CE Lua API parity—14/17 corpus tables at 0 unresolved, 50 → 18 unresolved calls—and multi-slot `DR0–DR3` hardware watchpoints).
+Cheat Star is a native Rust editor for Cheat Engine XML tables on Linux. Selecting a process attaches immediately in read-only mode with an always-visible session bar (**Memory browser** with smart default address, **Enable writes**, **Allow scripts**) and 1-click consent dialogs when editing values, freezing addresses, or activating `.CT` scripts (`[ENABLE]`/`[DISABLE]` and group options with rollback); CLI live writes use `--allow-write` (with `--pid` or `--launch`), restricted by default to private non-executable `rw-p` mappings. Opening a table always keeps scripts inactive until explicitly confirmed. The command line can compile Lua 5.3, inspect Auto Assembler declarations, and run trusted Lua scripts offline with synthetic data or live against an authorized process (including Step 9 CE Lua API parity—14/17 corpus tables at 0 unresolved, 50 → 18 unresolved calls—and multi-slot `DR0–DR3` hardware watchpoints).
 
 ## Try it
 
@@ -20,7 +20,7 @@ cargo run --locked --no-default-features -- --check-table examples/tour.CT
 
 For a keyboard walkthrough and the JSON terminal protocol, see [Keyboard and terminal sessions](GUIDE.md#keyboard-and-terminal-sessions). Try `cargo run --locked -- --capabilities tests/fixtures/bytes.xml` for a per-entry assessment without running the table.
 
-Run `cargo build --locked --no-default-features --features gui` for the desktop without a game profile. The minimal build excludes both the desktop and the Dominions profile. Add `--features dom6` to a CLI-only build to include the optional profile. The [0.8.0 checks](RELEASE.md#checking-the-080-changes) cover recovery after process exit, the system file chooser, read-only and live Windows/Wine fixtures, and offline packaging verification.
+The default build includes the desktop. Use `cargo build --locked --no-default-features` for the CLI alone. The [0.8.0 checks](RELEASE.md#checking-the-080-changes) cover recovery after process exit, the system file chooser, read-only and live Windows/Wine fixtures, and offline packaging verification.
 
 ## Compatibility
 
@@ -49,7 +49,7 @@ Pass additional local table paths to `check` to test import, byte-identical unmo
 - `src/edit.rs` and `src/value_editor.rs` handle duplication, value settings and the pointer editor.
 - `src/tree.rs` and `src/organize.rs` handle hierarchy changes, multi-selection and table undo.
 - `src/lib.rs` contains the XML model, search and file operations.
-- `src/dom6.rs` and `src/live.rs` implement the read-only game profile and monitor.
+- `src/watch.rs` displays table values using session bindings and symbols published by active scripts.
 - `src/compare.rs` matches saved entries and produces the comparison report. `src/settings/library/comparison.rs` displays it in the library.
 - `src/settings.rs` handles local preferences and recent files. `src/settings/projects.rs` stores game projects and manages the project dialog. Its `home.rs` module provides the start screen. `src/settings/library.rs` handles imports and background analysis. `src/i18n.rs` provides Italian and English UI text.
 - `src/main.rs` selects the build mode. `src/cli.rs` dispatches commands in both modes.
