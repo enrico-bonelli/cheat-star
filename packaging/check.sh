@@ -14,5 +14,7 @@ for mode in --no-default-features --all-features; do
     cargo clippy --locked "$mode" --all-targets -- -D warnings
     cargo test --locked "$mode" --all-targets
 done
+cargo clippy --locked -p cheat-star-ptrace --all-targets -- -D warnings
+cargo test --locked -p cheat-star-ptrace --all-targets
 # Check that the child's published fields stay visible under optimization.
 cargo test --locked --release --no-default-features --test linux_child

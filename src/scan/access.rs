@@ -8,6 +8,10 @@ pub enum AccessError {
     Ambiguous(String),
     Cancelled,
     ReadOnly,
+    Busy(String),
+    Unsupported(String),
+    StaleBytes,
+    Timeout,
     PartialWrite {
         address: u64,
         written: usize,
@@ -24,6 +28,10 @@ impl fmt::Display for AccessError {
             Self::Ambiguous(name) => write!(f, "Ambiguous module ‘{name}’"),
             Self::Cancelled => write!(f, "Scan cancelled"),
             Self::ReadOnly => write!(f, "Session is read-only. Enable writes explicitly."),
+            Self::Busy(msg) => write!(f, "Target process is busy: {msg}"),
+            Self::Unsupported(msg) => write!(f, "Unsupported operation: {msg}"),
+            Self::StaleBytes => write!(f, "Target memory bytes did not match expected bytes"),
+            Self::Timeout => write!(f, "Timed out waiting for target thread to stop"),
             Self::PartialWrite {
                 address,
                 written,
@@ -67,6 +75,10 @@ impl AccessError {
             Self::Ambiguous(_) => "ambiguous",
             Self::Cancelled => "cancelled",
             Self::ReadOnly => "read_only",
+            Self::Busy(_) => "busy",
+            Self::Unsupported(_) => "unsupported",
+            Self::StaleBytes => "stale_bytes",
+            Self::Timeout => "timeout",
             Self::PartialWrite { .. } => "partial_write",
         }
     }

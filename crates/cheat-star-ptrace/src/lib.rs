@@ -1,0 +1,26 @@
+//! Isolated Linux `ptrace` backend for Cheat Star.
+//!
+//! All `unsafe` FFI calls into `libc` are confined to this crate so the main
+//! `cheat-star` crate keeps `#![forbid(unsafe_code)]` intact. No raw `libc`
+//! types are exposed in the public API.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+pub mod debug;
+pub mod error;
+pub mod lock;
+pub mod remote;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod sys;
+
+pub use debug::{
+    HwWatcher, Registers, WatchConfig, WatchHit, WatchKind, WatchSize, WatchSnapshot, encode_dr7,
+};
+pub use error::PtraceError;
+pub use lock::PidGuard;
+pub use remote::{
+    CodePatch, MemProt, find_nearby_map_gaps, guarded_code_patch, is_wine_exe_name,
+    is_wine_process, remote_mmap, remote_mprotect, remote_munmap,
+};

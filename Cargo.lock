@@ -295,6 +295,7 @@ name = "cheat-star"
 version = "0.7.2"
 dependencies = [
  "anyhow",
+ "cheat-star-ptrace",
  "eframe",
  "iced-x86",
  "memchr",
@@ -307,6 +308,13 @@ dependencies = [
  "sha2",
  "tempfile",
  "winit",
+]
+
+[[package]]
+name = "cheat-star-ptrace"
+version = "0.7.2"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

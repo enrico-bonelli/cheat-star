@@ -1,6 +1,7 @@
 //! Memory browser bound to the current scanner session.
 mod disasm;
 mod grid;
+mod watchpoint;
 use crate::desktop::i18n::tr;
 use crate::desktop::{ACCENT, INK, MUTED, SURFACE, TEXT, kind_picker, primary};
 use anyhow::{Result, ensure};
@@ -14,6 +15,7 @@ use cheat_star::{
 };
 use eframe::egui::{self, Align2, Color32, Context, FontId, Key, RichText, Sense, Ui, pos2, vec2};
 use std::time::{Duration, Instant};
+pub use watchpoint::{WatchpointWindow, watch_size_for_kind};
 
 const INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const DEFAULT_PAGE: usize = 4096;
@@ -86,6 +88,16 @@ impl Viewer {
     pub fn browse(&mut self, at: u64, kind: Kind) {
         self.open();
         self.kind = kind;
+        self.jump(at);
+    }
+
+    pub fn browse_disasm(&mut self, at: u64) {
+        self.open();
+        if self.mode != Mode::Disassembly {
+            self.mode = Mode::Disassembly;
+            self.pending.invalidate();
+            self.disasm.reset();
+        }
         self.jump(at);
     }
 

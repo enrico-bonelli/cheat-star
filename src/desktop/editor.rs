@@ -35,6 +35,7 @@ impl Editor {
             add_requested: false,
             browse: None,
             find_pointers: None,
+            find_access: None,
             reveal_added: false,
             rename: false,
         }
@@ -425,6 +426,16 @@ impl Editor {
                 }
                 if ui.button(tr("Find pointers to address")).clicked() {
                     self.find_pointers = Some(target);
+                    ui.close();
+                }
+                if ui.button(tr("Find what writes to this address")).clicked() {
+                    self.find_access =
+                        Some((target.0, target.1, cheat_star::scan::WatchAccess::Write));
+                    ui.close();
+                }
+                if ui.button(tr("Find what accesses this address")).clicked() {
+                    self.find_access =
+                        Some((target.0, target.1, cheat_star::scan::WatchAccess::ReadWrite));
                     ui.close();
                 }
             }

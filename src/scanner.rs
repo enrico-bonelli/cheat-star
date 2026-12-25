@@ -10,7 +10,7 @@ use crate::desktop::i18n::tr;
 use anyhow::{Context, Result};
 use cheat_star::Record;
 use cheat_star::scan::{
-    AccessMode, Filter, Kind, Process, Progress, ScanOptions, Session, Snapshot,
+    AccessMode, Filter, Kind, Process, Progress, ScanOptions, Session, Snapshot, WatchAccess,
 };
 use eframe::egui::{self, Button, Color32, RichText, ScrollArea, TextEdit, Ui, vec2};
 use std::collections::{BTreeSet, VecDeque};
@@ -178,6 +178,7 @@ impl Preset {
 pub(super) struct Scanner {
     pub hidden: bool,
     pub viewer: crate::desktop::memory::Viewer,
+    pub watchpoint: crate::desktop::memory::WatchpointWindow,
     pub(super) visible: visible::VisibleValues,
     picker_open: bool,
     focus_process: bool,
@@ -277,6 +278,7 @@ impl Scanner {
         self.switching = None;
         self.session = None;
         self.viewer = Default::default();
+        self.watchpoint.close();
         self.visible.invalidate();
         self.results = None;
         self.history.clear();
@@ -473,6 +475,7 @@ impl Scanner {
                     self.last_check = None;
                     self.session = Some(Arc::new(reattached));
                     self.viewer.access_changed();
+                    self.watchpoint.close();
                     self.visible.invalidate();
                     self.error = None;
                 }
@@ -483,6 +486,7 @@ impl Scanner {
 
     pub fn poll(&mut self, ui: &Ui) {
         self.pointers.poll();
+        self.watchpoint.poll_state(ui.ctx());
         self.poll_attach(ui.ctx());
         if self.job.is_none()
             && self.switching.is_none()
@@ -972,6 +976,30 @@ impl Scanner {
                                     if ui.button(tr("Find pointers to address")).clicked() {
                                         self.pointers.open_for(hit.address, set.snapshot.kind());
                                         ui.close();
+                                    }
+                                    if let Some(session) = self.session.as_ref() {
+                                        let size = crate::desktop::memory::watch_size_for_kind(
+                                            hit.address,
+                                            set.snapshot.kind(),
+                                        );
+                                        if ui.button(tr("Find what writes to this address")).clicked() {
+                                            self.watchpoint.start(
+                                                Arc::clone(session),
+                                                hit.address,
+                                                WatchAccess::Write,
+                                                size,
+                                            );
+                                            ui.close();
+                                        }
+                                        if ui.button(tr("Find what accesses this address")).clicked() {
+                                            self.watchpoint.start(
+                                                Arc::clone(session),
+                                                hit.address,
+                                                WatchAccess::ReadWrite,
+                                                size,
+                                            );
+                                            ui.close();
+                                        }
                                     }
                                 });
                                 if response.clicked() {

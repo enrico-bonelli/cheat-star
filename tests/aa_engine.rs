@@ -142,15 +142,21 @@ fn assert_failure_overlapping_patches_cycle_define_and_alloc_diagnostic() {
     let err = run_aa_script_image(&mut img, cycle, true, &mut syms).unwrap_err();
     assert!(format!("{err:#}").contains("define cycle"), "{err:#}");
 
-    // Remote allocation directives report clear Step 8 diagnostic.
+    // Remote allocation directives on offline images report clear Unsupported diagnostic.
     for alloc_script in [
         "alloc(newmem, 2048)\n1000:\n  nop",
         "globalalloc(sharedmem, 64)\n1000:\n  nop",
     ] {
         let err = run_aa_script_image(&mut img, alloc_script, true, &mut syms).unwrap_err();
         assert!(
-            format!("{err:#}").contains("Step 8"),
-            "expected Step 8 diagnostic, got: {err:#}"
+            matches!(
+                err.downcast_ref::<AccessError>(),
+                Some(AccessError::Unsupported(_))
+            ) || err.chain().any(|c| matches!(
+                c.downcast_ref::<AccessError>(),
+                Some(AccessError::Unsupported(_))
+            )),
+            "expected Unsupported diagnostic on offline image, got: {err:#}"
         );
     }
 }

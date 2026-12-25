@@ -133,6 +133,9 @@ impl Process {
             mode,
             write_policy: WritePolicy::default(),
             watch_maps: Default::default(),
+            remote_allocations: Default::default(),
+            named_allocations: Default::default(),
+            freed_named_allocations: Default::default(),
         })
     }
 }
@@ -145,6 +148,8 @@ mod freeze;
 mod launch;
 mod modules;
 mod pointers;
+mod remote;
+mod watchpoint;
 pub use access::AccessError;
 pub use asm::{AsmItem, assemble_block, assemble_line};
 pub use chains::Chain;
@@ -156,6 +161,11 @@ pub use freeze::{FreezeStatus, Freezer};
 pub use launch::{Launched, enable_subreaper, is_subreaper, reap_adopted};
 pub use modules::{Module, ModuleFormat};
 pub use pointers::{PointerPath, PointerScanOptions, PointerScanResult};
+pub use remote::{
+    GuardedPatch, MAX_REMOTE_ALLOCATIONS, MAX_REMOTE_SIZE, MAX_TOTAL_REMOTE_BYTES,
+    RemoteAllocation, RemoteProt,
+};
+pub use watchpoint::{AccessWatcher, WatchAccess, WatchHitEntry, WatchRegisters, WatchReport};
 mod pagemap;
 mod query;
 pub use offline::Request;
@@ -450,6 +460,10 @@ pub struct Session {
     mode: AccessMode,
     write_policy: WritePolicy,
     watch_maps: std::sync::Mutex<Option<std::sync::Arc<resolve::WatchMaps>>>,
+    remote_allocations: std::sync::Mutex<remote::RemoteAllocBudget>,
+    named_allocations:
+        std::sync::Mutex<std::collections::BTreeMap<String, remote::RemoteAllocation>>,
+    freed_named_allocations: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 impl Session {
     pub fn process(&self) -> &Process {

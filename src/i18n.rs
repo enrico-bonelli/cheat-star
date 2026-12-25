@@ -113,6 +113,30 @@ pub fn tr(s: &str) -> &str {
         "Pointer scan" => "Scansione puntatori",
         "Pointer scanner" => "Scanner puntatori",
         "Find pointers to address" => "Trova puntatori all’indirizzo",
+        "Find what writes to this address" => "Trova cosa scrive a questo indirizzo",
+        "Find what accesses this address" => "Trova cosa accede a questo indirizzo",
+        "Hardware watchpoint" => "Watchpoint hardware",
+        "Writes" => "Scritture",
+        "Accesses" => "Accessi",
+        "Execute" => "Esecuzione",
+        "Active" => "Attivo",
+        "Stopped" => "Fermato",
+        "Stopping…" => "Arresto…",
+        "Stop" => "Ferma",
+        "Count" => "Conteggio",
+        "Registers" => "Registri",
+        "Open in Disassembly" => "Apri nel disassemblatore",
+        "Waiting for matching instructions…" => "In attesa di istruzioni corrispondenti…",
+        "No matching instructions recorded." => "Nessuna istruzione corrispondente registrata.",
+        "Watchpoint worker stopped unexpectedly" => {
+            "Il worker del watchpoint si è interrotto in modo imprevisto"
+        }
+        "Select a hit row to inspect registers." => {
+            "Seleziona una riga per ispezionare i registri."
+        }
+        "Hit table truncated (unique RIP limit reached)." => {
+            "Tabella risultati troncata (limite RIP univoci raggiunto)."
+        }
         "Target (hex)" => "Destinazione (hex)",
         "Max depth" => "Profondità max",
         "Max offset (hex)" => "Offset max (hex)",

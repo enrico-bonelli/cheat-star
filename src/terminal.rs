@@ -5,9 +5,9 @@ use cheat_star::{
     Table,
     compat::{check_aa_script_image, check_aa_script_session, run_aa_script_session},
     scan::{
-        AccessError, AccessMode, Filter, Freezer, Kind, Launched, Matches, MemoryImage,
-        PointerPath, PointerScanOptions, PointerScanResult, Process, Progress, Request, Session,
-        Snapshot, WritePolicy, assemble_line,
+        AccessError, AccessMode, AccessWatcher, Filter, Freezer, Kind, Launched, Matches,
+        MemoryImage, PointerPath, PointerScanOptions, PointerScanResult, Process, Progress,
+        RemoteProt, Request, Session, Snapshot, WatchAccess, WritePolicy, assemble_line,
     },
 };
 use serde::Deserialize;
@@ -134,6 +134,27 @@ enum Command {
         #[serde(default)]
         allow_code_patch: Option<bool>,
     },
+    Alloc {
+        size: usize,
+        #[serde(default)]
+        near: Option<u64>,
+        #[serde(default)]
+        allow_code_patch: Option<bool>,
+    },
+    Dealloc {
+        address: u64,
+        #[serde(default)]
+        size: Option<usize>,
+        #[serde(default)]
+        allow_code_patch: Option<bool>,
+    },
+    WatchStart {
+        address: u64,
+        kind: String,
+        size: u8,
+    },
+    WatchHits,
+    WatchStop,
     AobModule {
         module: String,
         pattern: String,
@@ -200,6 +221,7 @@ struct State {
     allow_write: bool,
     target: Option<Target>,
     freezer: Option<Freezer>,
+    watcher: Option<AccessWatcher>,
     table: Option<Table>,
     snapshot: Option<Snapshot>,
     matches: Option<Matches>,
@@ -209,6 +231,9 @@ struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        if let Some(mut watcher) = self.watcher.take() {
+            let _ = watcher.stop();
+        }
         if let Some(freezer) = self.freezer.take() {
             freezer.stop();
         }
@@ -252,6 +277,9 @@ impl State {
     }
 
     fn reset(&mut self, target: Option<Target>) -> Result<()> {
+        if let Some(mut watcher) = self.watcher.take() {
+            let _ = watcher.stop();
+        }
         if let Some(Target::Linux {
             launched: Some(child),
             ..
@@ -512,7 +540,112 @@ impl State {
                     "patches": result.patches,
                     "registered": result.registered,
                     "unregistered": result.unregistered,
+                    "allocations": result.allocations,
+                    "deallocated": result.deallocated,
                 }));
+            }
+            Alloc {
+                size,
+                near,
+                allow_code_patch,
+            } => {
+                let session = match self.target.as_ref().context("Disconnected")? {
+                    Target::Linux { session, .. } => session.clone(),
+                    Target::Image(_) => {
+                        return Err(AccessError::Unsupported(
+                            "Remote memory allocation requires a live Linux session".into(),
+                        )
+                        .into());
+                    }
+                };
+                ensure!(session.is_writable(), AccessError::ReadOnly);
+                let policy = if allow_code_patch == Some(true) {
+                    WritePolicy::CodePatch
+                } else {
+                    session.write_policy()
+                };
+                let address = session.allocate_memory_with_policy(
+                    size,
+                    near,
+                    RemoteProt::ReadWriteExec,
+                    policy,
+                )?;
+                return Ok(json!({
+                    "context": context,
+                    "address": address,
+                    "size": size,
+                }));
+            }
+            Dealloc {
+                address,
+                size,
+                allow_code_patch,
+            } => {
+                let session = match self.target.as_ref().context("Disconnected")? {
+                    Target::Linux { session, .. } => session.clone(),
+                    Target::Image(_) => {
+                        return Err(AccessError::Unsupported(
+                            "Remote memory deallocation requires a live Linux session".into(),
+                        )
+                        .into());
+                    }
+                };
+                ensure!(session.is_writable(), AccessError::ReadOnly);
+                let policy = if allow_code_patch == Some(true) {
+                    WritePolicy::CodePatch
+                } else {
+                    session.write_policy()
+                };
+                session.free_memory_with_policy(address, size, policy)?;
+                return Ok(json!({
+                    "context": context,
+                    "address": address,
+                    "freed": true,
+                }));
+            }
+            WatchStart {
+                address,
+                kind,
+                size,
+            } => {
+                let session = match self.target.as_ref().context("Disconnected")? {
+                    Target::Linux { session, .. } => session.clone(),
+                    Target::Image(_) => {
+                        return Err(AccessError::Unsupported(
+                            "Hardware watchpoints require a live Linux session".into(),
+                        )
+                        .into());
+                    }
+                };
+                if self.watcher.is_some() {
+                    return Err(AccessError::Busy(
+                        "A hardware watchpoint is already active; stop it first with watch_stop"
+                            .into(),
+                    )
+                    .into());
+                }
+                let watch_kind = WatchAccess::parse(&kind)?;
+                let watcher = session.watch_access(address, watch_kind, size)?;
+                let report = watcher.hits();
+                self.watcher = Some(watcher);
+                return Ok(serde_json::to_value(report)?);
+            }
+            WatchHits => {
+                let watcher = self
+                    .watcher
+                    .as_ref()
+                    .context("No active hardware watchpoint")?;
+                return Ok(serde_json::to_value(watcher.hits())?);
+            }
+            WatchStop => {
+                let mut watcher = self
+                    .watcher
+                    .take()
+                    .context("No active hardware watchpoint")?;
+                let stop_res = watcher.stop();
+                let report = watcher.hits();
+                stop_res?;
+                return Ok(serde_json::to_value(report)?);
             }
             AobModule {
                 module,
@@ -848,6 +981,7 @@ pub fn session(start: Start) -> Result<()> {
         allow_write,
         target: Some(target),
         freezer: None,
+        watcher: None,
         table: None,
         snapshot: None,
         matches: None,
@@ -902,6 +1036,7 @@ mod tests {
                 launched: Some(OwnedChild::FailStop(message)),
             }),
             freezer: None,
+            watcher: None,
             table: None,
             snapshot: None,
             matches: None,

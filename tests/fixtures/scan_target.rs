@@ -51,6 +51,12 @@ fn touch() -> Option<()> {
 }
 
 #[inline(never)]
+fn spawned_writer_step() {
+    let prev = SCORE.load(SeqCst);
+    SCORE.store(prev.wrapping_add(2), SeqCst);
+}
+
+#[inline(never)]
 fn target_code_helper(value: i32) -> i32 {
     black_box(value.wrapping_mul(3).wrapping_add(7))
 }
@@ -157,6 +163,16 @@ impl Samples {
             }
             ["TOUCH"] => {
                 touch()?;
+                return Some("OK".into());
+            }
+            ["SPAWN_WRITER"] => {
+                let handle = thread::spawn(|| {
+                    for _ in 0..3 {
+                        spawned_writer_step();
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                });
+                handle.join().ok()?;
                 return Some("OK".into());
             }
             ["CALL_BONUS", n] => {

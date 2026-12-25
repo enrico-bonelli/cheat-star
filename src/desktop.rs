@@ -297,8 +297,23 @@ impl App {
         i18n::with_language(self.settings.language(), || self.draw_localized(ui));
     }
 
+    fn collect_watchpoint_error(&mut self, ctx: &Context) {
+        if let Some(err) = self.scanner.watchpoint.take_closed_error() {
+            match &mut self.error {
+                Some(existing) => {
+                    existing.push_str(" · ");
+                    existing.push_str(&err);
+                }
+                None => self.error = Some(err),
+            }
+            ctx.request_repaint();
+        }
+    }
+
     fn draw_localized(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        self.scanner.watchpoint.poll_state(&ctx);
+        self.collect_watchpoint_error(&ctx);
         if !self.closing
             && ctx.input(|i| i.viewport().close_requested())
             && self.doc.as_ref().is_some_and(|d| d.table.changed())
@@ -569,7 +584,7 @@ impl App {
                     &mut panes.table,
                     find,
                     &self.live,
-                    active && !self.scanner.viewer.is_open(),
+                    active && !self.scanner.viewer.is_open() && !self.scanner.watchpoint.is_open(),
                 );
                 if let Some(command) = doc.organization.pending.take() {
                     if let Err(err) = doc.execute_command(command) {
@@ -582,6 +597,14 @@ impl App {
                 }
                 if let Some((at, kind)) = doc.find_pointers.take() {
                     self.scanner.open_pointer_scanner(at, kind);
+                }
+                if let Some((at, kind, access)) = doc.find_access.take()
+                    && let Some(session) = self.scanner.session.as_ref()
+                {
+                    let size = memory::watch_size_for_kind(at, kind);
+                    self.scanner
+                        .watchpoint
+                        .start(std::sync::Arc::clone(session), at, access, size);
                 }
                 if std::mem::take(&mut doc.add_requested) {
                     self.draft = Some(watch::Draft::default());
@@ -619,6 +642,21 @@ impl App {
                 );
             }
         });
+        if !self.settings.open
+            && self.project_dialog.is_none()
+            && self.library.is_none()
+            && self.pending.is_none()
+            && self.draft.is_none()
+            && self
+                .doc
+                .as_ref()
+                .is_none_or(|doc| doc.dialog.is_none() && doc.report.is_none())
+            && self.scanner.session.is_some()
+            && let Some(insn_addr) = self.scanner.watchpoint.draw(&ctx)
+        {
+            self.scanner.viewer.browse_disasm(insn_addr);
+        }
+        self.collect_watchpoint_error(&ctx);
         if !self.settings.open
             && self.project_dialog.is_none()
             && self.library.is_none()
@@ -731,6 +769,7 @@ struct Editor {
     add_requested: bool,
     browse: Option<(u64, Kind)>,
     find_pointers: Option<(u64, Kind)>,
+    find_access: Option<(u64, Kind, cheat_star::scan::WatchAccess)>,
     reveal_added: bool,
 }
 

@@ -10,7 +10,8 @@
 //!   checks, original-byte capture, and apply with best-effort rollback.
 use super::{Comments, Phase, identifier, marker, names_valid};
 use crate::scan::{
-    AccessError, MAX_WRITE, MemoryImage, Progress, Session, WritePolicy,
+    AccessError, GuardedPatch, MAX_REMOTE_SIZE, MAX_WRITE, MemoryImage, Progress, RemoteProt,
+    Session, WritePolicy,
     asm::{AsmItem, assemble_block_with_labels, eval_expr},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -41,6 +42,8 @@ pub struct AaResult {
     pub patches: Vec<AaPatch>,
     pub registered: BTreeMap<String, u64>,
     pub unregistered: Vec<String>,
+    pub allocations: BTreeMap<String, (u64, usize)>,
+    pub deallocated: Vec<String>,
     /// Private activation scope, separate from the exported symbol map.
     pub symbols: BTreeMap<String, u64>,
     pub spellings: BTreeMap<String, String>,
@@ -66,6 +69,67 @@ pub trait AaBackend {
     fn can_write(&self, address: u64, len: usize) -> Result<bool>;
     fn write_bytes(&mut self, address: u64, data: &[u8]) -> Result<()>;
     fn resolve_symbol(&self, name: &str) -> Option<u64>;
+
+    /// Check whether this backend supports remote `alloc`/`globalalloc`/`dealloc`.
+    fn check_remote_alloc(&self) -> Result<()> {
+        Err(AccessError::Unsupported(
+            "Remote memory allocation requires a live Linux session (not supported on offline images)"
+                .into(),
+        )
+        .into())
+    }
+
+    /// Allocate `size` bytes of RWX memory in the target (optionally near `near`).
+    fn allocate(&mut self, _size: usize, _near: Option<u64>) -> Result<u64> {
+        self.check_remote_alloc()?;
+        Err(AccessError::Unsupported(
+            "Remote memory allocation is not supported by this backend".into(),
+        )
+        .into())
+    }
+
+    /// Deallocate a previously allocated remote mapping at `address` of `size` bytes.
+    fn deallocate(&mut self, _address: u64, _size: usize) -> Result<()> {
+        self.check_remote_alloc()?;
+        Err(AccessError::Unsupported(
+            "Remote memory deallocation is not supported by this backend".into(),
+        )
+        .into())
+    }
+
+    /// Look up a named allocation recorded by an earlier `[ENABLE]` or `globalalloc`.
+    fn named_allocation(&self, _name: &str) -> Option<(u64, usize)> {
+        None
+    }
+
+    /// List all named allocations currently known to this backend (for `dealloc(*)`).
+    fn all_named_allocations(&self) -> Vec<(String, u64, usize)> {
+        Vec::new()
+    }
+
+    /// Persist a named allocation for later `[DISABLE]` / `dealloc(NAME)` calls.
+    fn record_named_allocation(&mut self, _name: &str, _address: u64, _size: usize) {}
+
+    /// Remove a named allocation after it has been freed.
+    fn remove_named_allocation(&mut self, _name: &str) -> Option<(u64, usize)> {
+        None
+    }
+
+    /// Return whether `name` was previously allocated and freed in this session,
+    /// allowing idempotent `[DISABLE]` retries after `Busy` while rejecting typos.
+    fn was_named_allocation_freed(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Apply target code patches (RIP-guarded Stop-All on live `WritePolicy::CodePatch`,
+    /// or sequential writes with rollback on other backends).
+    fn apply_code_patches(
+        &mut self,
+        patches: &[AaPatch],
+        _guarded_ranges: &[(u64, u64)],
+    ) -> Result<()> {
+        apply_patches_sequential(self, patches)
+    }
 
     /// Validate backend-specific limits for the whole plan before any mutation.
     fn validate_plan(&mut self, _plan: &AaResult) -> Result<()> {
@@ -602,6 +666,8 @@ fn resolve_address_expr(
                     v
                 } else if let Some(v) = backend.resolve_symbol(&lower) {
                     v
+                } else if let Some((v, _)) = backend.named_allocation(&lower) {
+                    v
                 } else if let Ok(base) = backend.module_base(atom) {
                     base
                 } else if let Ok((v, _)) = eval_expr(atom, local_symbols, None) {
@@ -735,7 +801,108 @@ struct OriginBlock {
     items: Vec<AsmItem>,
 }
 
-fn compile_plan(script: &str, enable: bool, backend: &mut dyn AaBackend) -> Result<AaResult> {
+struct CompiledPlan {
+    result: AaResult,
+    newly_allocated: Vec<(String, u64, usize)>,
+    pending_deallocs: Vec<(String, u64, usize)>,
+}
+
+fn parse_alloc_size(text: &str) -> Result<usize> {
+    let trimmed = text.trim();
+    ensure!(!trimmed.is_empty(), "Missing allocation size");
+    let value = if let Some(hex) = trimmed
+        .strip_prefix('$')
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        usize::from_str_radix(hex, 16).with_context(|| format!("Invalid hex size '{trimmed}'"))?
+    } else if let Some(dec) = trimmed.strip_prefix('#') {
+        dec.parse::<usize>()
+            .with_context(|| format!("Invalid decimal size '{trimmed}'"))?
+    } else {
+        trimmed
+            .parse::<usize>()
+            .with_context(|| format!("Invalid allocation size '{trimmed}'"))?
+    };
+    ensure!(
+        (1..=MAX_REMOTE_SIZE).contains(&value),
+        "Allocation size must be 1..={MAX_REMOTE_SIZE} bytes (got {value})"
+    );
+    Ok(value)
+}
+
+fn synthesize_placeholder(
+    near: Option<u64>,
+    size: usize,
+    existing: &[(u64, u64)],
+    bitness: u32,
+) -> u64 {
+    let aligned_size = ((size as u64).saturating_add(4095) & !4095).max(4096);
+    let step = aligned_size.max(0x0010_0000);
+    let max_va = if bitness == 32 {
+        0x7FFF_0000u64
+    } else {
+        0x0000_7FFF_F000_0000u64
+    };
+    let overlaps = |cand: u64| {
+        let end = cand.saturating_add(aligned_size);
+        existing.iter().any(|&(s, e)| cand < e && end > s)
+    };
+    let anchor = match near {
+        Some(target) => target & !4095,
+        None => {
+            if bitness == 32 {
+                0x1000_0000u64
+            } else {
+                0x0000_0001_0000_0000u64
+            }
+        }
+    };
+    for k in 1..=256u64 {
+        let delta = step.saturating_mul(k);
+        if let Some(up) = anchor.checked_add(delta)
+            && up.saturating_add(aligned_size) <= max_va
+            && !overlaps(up)
+        {
+            return up;
+        }
+        if anchor > delta + 0x10000 {
+            let down = (anchor - delta) & !4095;
+            if down >= 0x10000 && !overlaps(down) {
+                return down;
+            }
+        }
+    }
+    anchor.saturating_add(step) & !4095
+}
+
+fn deallocate_caves_best_effort(backend: &mut dyn AaBackend, caves: &[(String, u64, usize)]) {
+    for &(_, addr, size) in caves.iter().rev() {
+        let _ = backend.deallocate(addr, size);
+    }
+}
+
+fn compile_plan(
+    script: &str,
+    enable: bool,
+    dry_run: bool,
+    backend: &mut dyn AaBackend,
+) -> Result<CompiledPlan> {
+    let mut newly_allocated: Vec<(String, u64, usize)> = Vec::new();
+    let res = compile_plan_inner(script, enable, dry_run, backend, &mut newly_allocated);
+    if res.is_err() && !dry_run && !newly_allocated.is_empty() {
+        deallocate_caves_best_effort(backend, &newly_allocated);
+    }
+    res
+}
+
+fn compile_plan_inner(
+    script: &str,
+    enable: bool,
+    dry_run: bool,
+    backend: &mut dyn AaBackend,
+    newly_allocated: &mut Vec<(String, u64, usize)>,
+) -> Result<CompiledPlan> {
     let bitness = backend.bitness()?;
     let lines = pass1_preprocess(script, enable, backend)?;
 
@@ -744,6 +911,9 @@ fn compile_plan(script: &str, enable: bool, backend: &mut dyn AaBackend) -> Resu
     let mut declared_labels: BTreeSet<String> = BTreeSet::new();
     let mut pending_registers: Vec<String> = Vec::new();
     let mut unregistered: Vec<String> = Vec::new();
+    let mut allocations: BTreeMap<String, (u64, usize)> = BTreeMap::new();
+    let mut synth_spans: Vec<(u64, u64)> = Vec::new();
+    let mut pending_deallocs: Vec<(String, u64, usize)> = Vec::new();
     let mut asserts: Vec<AssertCheck> = Vec::new();
     let mut blocks: Vec<OriginBlock> = Vec::new();
 
@@ -780,14 +950,104 @@ fn compile_plan(script: &str, enable: bool, backend: &mut dyn AaBackend) -> Resu
         if let Some((op, args)) = split_directive(text) {
             match op.to_ascii_lowercase().as_str() {
                 "alloc" | "globalalloc" => {
-                    bail!(
-                        "Line {line_no}: alloc requires remote memory allocation (planned in Step 8)"
+                    let is_global = op.eq_ignore_ascii_case("globalalloc");
+                    let parts = split_fields(args);
+                    ensure!(
+                        (2..=3).contains(&parts.len()) && identifier(parts[0]),
+                        "Line {line_no}: {op} expects (name, size[, near])"
                     );
+                    let orig_name = parts[0];
+                    let key = orig_name.to_ascii_lowercase();
+                    ensure!(
+                        !allocations.contains_key(&key),
+                        "Line {line_no}: duplicate allocation '{orig_name}'"
+                    );
+                    let alloc_size = parse_alloc_size(parts[1])
+                        .with_context(|| format!("Line {line_no}: {op} size"))?;
+                    let near = if parts.len() == 3 {
+                        ensure!(
+                            !parts[2].is_empty(),
+                            "Line {line_no}: empty near expression in {op}"
+                        );
+                        Some(
+                            resolve_address_expr(parts[2], &local_symbols, backend)
+                                .with_context(|| format!("Line {line_no}: {op} near address"))?,
+                        )
+                    } else {
+                        None
+                    };
+                    if !dry_run {
+                        ensure!(backend.is_writable(), AccessError::ReadOnly);
+                    }
+                    backend
+                        .check_remote_alloc()
+                        .with_context(|| format!("Line {line_no}: {op} '{orig_name}'"))?;
+
+                    spellings.insert(key.clone(), orig_name.to_owned());
+                    if is_global
+                        && let Some((existing_addr, existing_size)) = backend.named_allocation(&key)
+                    {
+                        ensure!(
+                            existing_size >= alloc_size,
+                            "Line {line_no}: existing globalalloc '{orig_name}' ({existing_size} bytes) is smaller than requested {alloc_size} bytes"
+                        );
+                        local_symbols.insert(key.clone(), existing_addr);
+                        allocations.insert(key, (existing_addr, existing_size));
+                        pending_registers.push(orig_name.to_owned());
+                        continue;
+                    }
+
+                    let addr = if dry_run {
+                        let synth = synthesize_placeholder(near, alloc_size, &synth_spans, bitness);
+                        let aligned_end =
+                            synth.saturating_add(((alloc_size as u64) + 4095) & !4095);
+                        synth_spans.push((synth, aligned_end));
+                        synth
+                    } else {
+                        let allocated = backend
+                            .allocate(alloc_size, near)
+                            .with_context(|| format!("Line {line_no}: {op} '{orig_name}'"))?;
+                        newly_allocated.push((key.clone(), allocated, alloc_size));
+                        allocated
+                    };
+                    local_symbols.insert(key.clone(), addr);
+                    allocations.insert(key, (addr, alloc_size));
+                    if is_global {
+                        pending_registers.push(orig_name.to_owned());
+                    }
+                    continue;
                 }
                 "dealloc" => {
-                    bail!(
-                        "Line {line_no}: dealloc requires remote memory allocation (planned in Step 8)"
+                    let target = args.trim();
+                    ensure!(
+                        target == "*" || names_valid(target),
+                        "Line {line_no}: dealloc expects (name[, ...]) or (*)"
                     );
+                    if !dry_run {
+                        ensure!(backend.is_writable(), AccessError::ReadOnly);
+                    }
+                    backend
+                        .check_remote_alloc()
+                        .with_context(|| format!("Line {line_no}: dealloc({target})"))?;
+                    if target == "*" {
+                        for (name, addr, size) in backend.all_named_allocations() {
+                            if !pending_deallocs.iter().any(|(n, _, _)| n == &name) {
+                                pending_deallocs.push((name, addr, size));
+                            }
+                        }
+                    } else {
+                        for tok in target.split(',').flat_map(str::split_ascii_whitespace) {
+                            let key = tok.to_ascii_lowercase();
+                            if let Some((addr, size)) = backend.named_allocation(&key) {
+                                if !pending_deallocs.iter().any(|(n, _, _)| n == &key) {
+                                    pending_deallocs.push((key, addr, size));
+                                }
+                            } else if !backend.was_named_allocation_freed(&key) {
+                                bail!("Line {line_no}: Unknown allocation '{tok}' for dealloc");
+                            }
+                        }
+                    }
+                    continue;
                 }
                 "aobscan" => {
                     let parts = split_fields(args);
@@ -1052,7 +1312,7 @@ fn compile_plan(script: &str, enable: bool, backend: &mut dyn AaBackend) -> Resu
         }
     }
 
-    // Pass 3c: Check non-overlapping patch spans.
+    // Pass 3c: Check non-overlapping patch spans and cave size bounds.
     let mut spans: BTreeMap<u64, u64> = BTreeMap::new();
     for (addr, bytes) in &assembled_blocks {
         let end = addr
@@ -1063,16 +1323,36 @@ fn compile_plan(script: &str, enable: bool, backend: &mut dyn AaBackend) -> Resu
         {
             bail!("Overlapping patch spans at {addr:X}..{end:X} and {prev_start:X}..{prev_end:X}");
         }
+        // Verify any patch starting in a declared cave stays within its allocated size.
+        for (cave_name, &(cave_addr, cave_size)) in &allocations {
+            let cave_end = cave_addr.saturating_add(cave_size as u64);
+            if *addr >= cave_addr && *addr < cave_end {
+                ensure!(
+                    end <= cave_end,
+                    "Code for allocation '{cave_name}' ({} bytes at {addr:X}) exceeds allocated size ({cave_size} bytes)",
+                    bytes.len()
+                );
+            }
+        }
         spans.insert(*addr, end);
     }
 
-    // Pass 3d: Capture original bytes for every patch.
+    // Pass 3d: Capture original bytes for every patch (synthesized dry-run caves
+    // are not mapped yet, so their pre-image is zero-filled without reading memory).
+    let in_synth_cave = |addr: u64, len: usize| -> bool {
+        let end = addr.saturating_add(len as u64);
+        synth_spans.iter().any(|&(s, e)| addr >= s && end <= e)
+    };
     let mut patches = Vec::with_capacity(assembled_blocks.len());
     for (addr, bytes) in assembled_blocks {
         backend.check_progress()?;
-        let original = backend
-            .read_bytes(addr, bytes.len())
-            .with_context(|| format!("Cannot read original bytes at {addr:X}"))?;
+        let original = if dry_run && in_synth_cave(addr, bytes.len()) {
+            vec![0u8; bytes.len()]
+        } else {
+            backend
+                .read_bytes(addr, bytes.len())
+                .with_context(|| format!("Cannot read original bytes at {addr:X}"))?
+        };
         patches.push(AaPatch {
             address: addr,
             original,
@@ -1093,15 +1373,21 @@ fn compile_plan(script: &str, enable: bool, backend: &mut dyn AaBackend) -> Resu
         registered.insert(name, addr);
     }
 
-    let plan = AaResult {
+    let result = AaResult {
         patches,
         registered,
         unregistered,
+        allocations,
+        deallocated: Vec::new(),
         symbols: local_symbols,
         spellings,
     };
-    backend.validate_plan(&plan)?;
-    Ok(plan)
+    backend.validate_plan(&result)?;
+    Ok(CompiledPlan {
+        result,
+        newly_allocated: std::mem::take(newly_allocated),
+        pending_deallocs,
+    })
 }
 
 fn populate_external_symbols(
@@ -1163,12 +1449,71 @@ fn populate_external_symbols(
     }
 }
 
-/// Dry-run an Auto Assembler script with ZERO writes.
+fn apply_patches_sequential<B: AaBackend + ?Sized>(
+    backend: &mut B,
+    patches: &[AaPatch],
+) -> Result<()> {
+    for (applied, p) in patches.iter().enumerate() {
+        let write = backend
+            .check_progress()
+            .and_then(|_| backend.write_bytes(p.address, &p.bytes));
+        if let Err(err) = write {
+            let is_partial = matches!(
+                err.downcast_ref::<AccessError>(),
+                Some(AccessError::PartialWrite { .. })
+            ) || err.chain().any(|c| {
+                matches!(
+                    c.downcast_ref::<AccessError>(),
+                    Some(AccessError::PartialWrite { .. })
+                )
+            });
+            if !is_partial {
+                let mut failures = Vec::new();
+                for prev in patches[..applied].iter().rev() {
+                    if let Err(cause) = backend.restore(prev) {
+                        failures.push((prev, cause));
+                    }
+                }
+                if let Some((first, _)) = failures.first() {
+                    let details = failures
+                        .iter()
+                        .map(|(p, e)| format!("{:X} ({} bytes): {e:#}", p.address, p.bytes.len()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let uncertain = failures.iter().map(|(p, _)| p.bytes.len()).sum();
+                    let total = patches.iter().map(|p| p.bytes.len()).sum();
+                    return Err(anyhow::anyhow!(
+                        "Rollback incomplete at {details}. Original failure: {err:#}"
+                    )
+                    .context(AccessError::PartialWrite {
+                        address: first.address,
+                        written: uncertain,
+                        total,
+                    }));
+                }
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Dry-run an Auto Assembler script with ZERO writes and ZERO remote allocations.
 pub fn check_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) -> AaCheck {
-    match compile_plan(script, enable, backend) {
-        Ok(plan) => {
+    match compile_plan(script, enable, true, backend) {
+        Ok(compiled) => {
+            let plan = compiled.result;
+            let in_alloc = |addr: u64, len: usize| -> bool {
+                let end = addr.saturating_add(len as u64);
+                plan.allocations
+                    .values()
+                    .any(|&(base, size)| addr >= base && end <= base.saturating_add(size as u64))
+            };
             if backend.is_writable() {
                 for p in &plan.patches {
+                    if in_alloc(p.address, p.bytes.len()) {
+                        continue;
+                    }
                     match backend.can_write(p.address, p.bytes.len()) {
                         Ok(true) => {}
                         Ok(false) => {
@@ -1202,66 +1547,86 @@ pub fn check_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) 
     }
 }
 
-/// Preflight the complete batch, then apply sequentially. A partial write or
-/// a failed restore is terminal. A live target may change between operations.
+/// Preflight the complete batch, then apply in safe order:
+/// - `[ENABLE]`: write newly allocated code caves FIRST, then apply target hook
+///   patches via `apply_code_patches` (RIP-guarded on live `CodePatch`). On any
+///   failure, roll back applied patches AND deallocate every newly created cave.
+/// - `[DISABLE]`: restore target hook bytes FIRST via `apply_code_patches`, THEN
+///   `deallocate` any `dealloc(NAME)` caves (RIP-checked across all threads).
 pub fn run_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) -> Result<AaResult> {
-    let plan = compile_plan(script, enable, backend)?;
-    if !plan.patches.is_empty() {
-        ensure!(backend.is_writable(), AccessError::ReadOnly);
-        for p in &plan.patches {
+    let compiled = compile_plan(script, enable, false, backend)?;
+    let CompiledPlan {
+        mut result,
+        newly_allocated,
+        pending_deallocs,
+    } = compiled;
+
+    let apply_outcome: Result<()> = (|| {
+        if !result.patches.is_empty() {
+            ensure!(backend.is_writable(), AccessError::ReadOnly);
+            for p in &result.patches {
+                backend.check_progress()?;
+                ensure!(
+                    backend.can_write(p.address, p.bytes.len())?,
+                    AccessError::Missing(p.address)
+                );
+            }
             backend.check_progress()?;
-            ensure!(
-                backend.can_write(p.address, p.bytes.len())?,
-                AccessError::Missing(p.address)
-            );
-        }
-        backend.check_progress()?;
-        for (applied, p) in plan.patches.iter().enumerate() {
-            let write = backend
-                .check_progress()
-                .and_then(|_| backend.write_bytes(p.address, &p.bytes));
-            if let Err(err) = write {
-                let is_partial = matches!(
-                    err.downcast_ref::<AccessError>(),
-                    Some(AccessError::PartialWrite { .. })
-                ) || err.chain().any(|c| {
-                    matches!(
-                        c.downcast_ref::<AccessError>(),
-                        Some(AccessError::PartialWrite { .. })
-                    )
-                });
-                if !is_partial {
-                    let mut failures = Vec::new();
-                    for prev in plan.patches[..applied].iter().rev() {
-                        if let Err(cause) = backend.restore(prev) {
-                            failures.push((prev, cause));
-                        }
-                    }
-                    if let Some((first, _)) = failures.first() {
-                        let details = failures
-                            .iter()
-                            .map(|(p, e)| {
-                                format!("{:X} ({} bytes): {e:#}", p.address, p.bytes.len())
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let uncertain = failures.iter().map(|(p, _)| p.bytes.len()).sum();
-                        let total = plan.patches.iter().map(|p| p.bytes.len()).sum();
-                        return Err(anyhow::anyhow!(
-                            "Rollback incomplete at {details}. Original failure: {err:#}"
-                        )
-                        .context(AccessError::PartialWrite {
-                            address: first.address,
-                            written: uncertain,
-                            total,
-                        }));
-                    }
+
+            let is_new_cave_patch = |p: &AaPatch| -> bool {
+                let end = p.address.saturating_add(p.bytes.len() as u64);
+                newly_allocated.iter().any(|&(_, base, size)| {
+                    p.address >= base && end <= base.saturating_add(size as u64)
+                })
+            };
+
+            let mut cave_patches = Vec::new();
+            let mut target_patches = Vec::new();
+            for p in &result.patches {
+                if is_new_cave_patch(p) {
+                    cave_patches.push(p.clone());
+                } else {
+                    target_patches.push(p.clone());
                 }
-                return Err(err);
+            }
+
+            // 1. Write newly allocated code caves FIRST (no thread executes them yet).
+            if !cave_patches.is_empty() {
+                apply_patches_sequential(backend, &cave_patches)?;
+            }
+
+            // 2. Apply target hook patches (or [DISABLE] restorations) atomically.
+            if !target_patches.is_empty() {
+                let guarded_ranges: Vec<(u64, u64)> = target_patches
+                    .iter()
+                    .map(|p| (p.address, p.address.saturating_add(p.bytes.len() as u64)))
+                    .collect();
+                backend.apply_code_patches(&target_patches, &guarded_ranges)?;
             }
         }
+        Ok(())
+    })();
+
+    if let Err(err) = apply_outcome {
+        if !newly_allocated.is_empty() {
+            deallocate_caves_best_effort(backend, &newly_allocated);
+        }
+        return Err(err);
     }
-    Ok(plan)
+
+    // 3. Record newly allocated caves on the backend so a future [DISABLE] can free them.
+    for (name, addr, size) in &newly_allocated {
+        backend.record_named_allocation(name, *addr, *size);
+    }
+
+    // 4. Execute dealloc() AFTER hook bytes have been restored.
+    for (name, addr, size) in pending_deallocs {
+        backend.deallocate(addr, size)?;
+        backend.remove_named_allocation(&name);
+        result.deallocated.push(name);
+    }
+
+    Ok(result)
 }
 
 pub(crate) fn validate_image_sizes(plan: &AaResult) -> Result<()> {
@@ -1411,6 +1776,7 @@ pub(crate) fn validate_image_record(
     compile_plan(
         source,
         false,
+        true,
         &mut ImageMutBackend {
             image: &mut scratch,
             symbols: &symbols,
@@ -1469,6 +1835,69 @@ impl AaBackend for SessionBackend<'_> {
     }
     fn resolve_symbol(&self, name: &str) -> Option<u64> {
         self.symbols.get(&name.to_ascii_lowercase()).copied()
+    }
+    fn check_remote_alloc(&self) -> Result<()> {
+        ensure!(
+            self.policy == WritePolicy::CodePatch,
+            "Remote memory and code-cave patching require WritePolicy::CodePatch opt-in"
+        );
+        Ok(())
+    }
+    fn allocate(&mut self, size: usize, near: Option<u64>) -> Result<u64> {
+        self.session
+            .allocate_memory_with_policy(size, near, RemoteProt::ReadWriteExec, self.policy)
+    }
+    fn deallocate(&mut self, address: u64, size: usize) -> Result<()> {
+        self.session
+            .free_memory_with_policy(address, Some(size), self.policy)
+    }
+    fn named_allocation(&self, name: &str) -> Option<(u64, usize)> {
+        self.session
+            .named_allocation(name)
+            .map(|a| (a.address, a.size))
+    }
+    fn all_named_allocations(&self) -> Vec<(String, u64, usize)> {
+        self.session
+            .named_allocations()
+            .into_iter()
+            .map(|(k, a)| (k, a.address, a.size))
+            .collect()
+    }
+    fn record_named_allocation(&mut self, name: &str, address: u64, size: usize) {
+        self.session.record_named_allocation(name, address, size);
+    }
+    fn remove_named_allocation(&mut self, name: &str) -> Option<(u64, usize)> {
+        self.session
+            .remove_named_allocation(name)
+            .map(|a| (a.address, a.size))
+    }
+    fn was_named_allocation_freed(&self, name: &str) -> bool {
+        self.session.was_named_allocation_freed(name)
+    }
+    fn apply_code_patches(
+        &mut self,
+        patches: &[AaPatch],
+        guarded_ranges: &[(u64, u64)],
+    ) -> Result<()> {
+        if patches.is_empty() {
+            return Ok(());
+        }
+        if self.policy == WritePolicy::CodePatch {
+            let guarded: Vec<GuardedPatch> = patches
+                .iter()
+                .map(|p| GuardedPatch {
+                    address: p.address,
+                    expected: Some(p.original.clone()),
+                    bytes: p.bytes.clone(),
+                })
+                .collect();
+            return self.session.guarded_code_patch_with_policy(
+                &guarded,
+                guarded_ranges,
+                self.policy,
+            );
+        }
+        apply_patches_sequential(self, patches)
     }
 }
 

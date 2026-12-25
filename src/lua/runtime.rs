@@ -138,7 +138,9 @@ pub(super) fn globals(mode: super::Availability) -> mlua::Result<Vec<(String, bo
             if mode == Simulation {
                 host.set("simulation", true)?;
                 host.set("patch", stub.clone())?;
-                host.set("writeRecord", stub)?;
+                host.set("writeRecord", stub.clone())?;
+                host.set("allocateMemory", stub.clone())?;
+                host.set("deAlloc", stub)?;
             }
         }
         _ => return Err(Error::runtime("Invalid Lua catalog mode")),
@@ -228,6 +230,7 @@ struct LuaAaBackend<'a, 'b> {
     owners: &'a RefCell<BTreeMap<String, mlua::Table>>,
     disable_info: Option<mlua::Table>,
     locals: BTreeMap<String, u64>,
+    allocs: BTreeMap<String, (u64, usize)>,
     prepared: Option<PreparedSymbols>,
 }
 
@@ -251,6 +254,24 @@ impl LuaAaBackend<'_, '_> {
             }
         }
         Ok(locals)
+    }
+
+    fn load_allocs(info: Option<&mlua::Table>) -> mlua::Result<BTreeMap<String, (u64, usize)>> {
+        let mut allocs = BTreeMap::new();
+        if let Some(info) = info
+            && let Some(tbl) = info.raw_get::<Option<mlua::Table>>("allocs")?
+        {
+            for pair in tbl.pairs::<String, mlua::Table>() {
+                let (name, entry) = pair?;
+                if !identifier(&name) || allocs.len() >= 1024 {
+                    return Err(Error::runtime("Invalid disableInfo allocs"));
+                }
+                let address: u64 = entry.raw_get("address")?;
+                let size: usize = entry.raw_get("size")?;
+                allocs.insert(name.to_ascii_lowercase(), (address, size));
+            }
+        }
+        Ok(allocs)
     }
 
     fn publish(&mut self, result: AaResult) -> mlua::Table {
@@ -379,13 +400,189 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
                     .keys()
                     .map(|key| plan.spellings[key].as_str()),
             )?;
+            let allocs_tbl = self.lua.create_table()?;
+            for (name, &(addr, size)) in &plan.allocations {
+                let entry = self.lua.create_table()?;
+                entry.raw_set("address", addr)?;
+                entry.raw_set("size", size)?;
+                allocs_tbl.raw_set(plan.spellings.get(name).unwrap_or(name).as_str(), entry)?;
+            }
             info.raw_set("symbols", symbols)?;
-            info.raw_set("allocs", self.lua.create_table()?)?;
+            info.raw_set("allocs", allocs_tbl)?;
             info.raw_set("exceptionlist", self.lua.create_table()?)?;
             info.raw_set("registeredsymbols", registered)?;
             self.prepared = Some(PreparedSymbols { remove, info });
         }
         Ok(())
+    }
+
+    fn check_remote_alloc(&self) -> Result<()> {
+        self.memory.check_remote_alloc()
+    }
+
+    fn allocate(&mut self, size: usize, near: Option<u64>) -> Result<u64> {
+        if !self.writable {
+            return Err(crate::scan::AccessError::ReadOnly.into());
+        }
+        self.check_progress()?;
+        let mut report = self.writes.get();
+        anyhow::ensure!(
+            report.operations < 4096,
+            if self.simulate {
+                "Simulated write limit exceeded"
+            } else {
+                "Live write limit exceeded"
+            }
+        );
+        let addr = self.memory.allocate_memory(size, near)?;
+        report.operations += 1;
+        self.names.borrow_mut().invalidate();
+        self.writes.set(report);
+        Ok(addr)
+    }
+
+    fn deallocate(&mut self, address: u64, size: usize) -> Result<()> {
+        if !self.writable {
+            return Err(crate::scan::AccessError::ReadOnly.into());
+        }
+        self.check_progress()?;
+        self.memory.free_memory(address, Some(size))?;
+        self.names.borrow_mut().invalidate();
+        Ok(())
+    }
+
+    fn named_allocation(&self, name: &str) -> Option<(u64, usize)> {
+        let key = name.to_ascii_lowercase();
+        if let Some(&(addr, size)) = self.allocs.get(&key) {
+            if self.memory.has_remote_allocation(addr) {
+                return Some((addr, size));
+            }
+            return None;
+        }
+        self.memory.named_allocation(&key)
+    }
+
+    fn all_named_allocations(&self) -> Vec<(String, u64, usize)> {
+        if self.disable_info.is_some() {
+            return self
+                .allocs
+                .iter()
+                .filter(|&(_, &(addr, _))| self.memory.has_remote_allocation(addr))
+                .map(|(k, &(a, s))| (k.clone(), a, s))
+                .collect();
+        }
+        self.memory.all_named_allocations()
+    }
+
+    fn record_named_allocation(&mut self, name: &str, address: u64, size: usize) {
+        self.memory.record_named_allocation(name, address, size);
+    }
+
+    fn remove_named_allocation(&mut self, name: &str) -> Option<(u64, usize)> {
+        let key = name.to_ascii_lowercase();
+        let removed_local = self.allocs.remove(&key);
+        if let Some(info) = &self.disable_info
+            && let Ok(Some(tbl)) = info.raw_get::<Option<mlua::Table>>("allocs")
+        {
+            let matching_keys: Vec<String> = tbl
+                .pairs::<String, mlua::Value>()
+                .filter_map(std::result::Result::ok)
+                .map(|(k, _)| k)
+                .filter(|k| k.eq_ignore_ascii_case(&key))
+                .collect();
+            for orig_key in matching_keys {
+                let _ = tbl.raw_set(orig_key, mlua::Value::Nil);
+            }
+        }
+        self.memory.remove_named_allocation(&key).or(removed_local)
+    }
+
+    fn was_named_allocation_freed(&self, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        if let Some(&(addr, _)) = self.allocs.get(&key)
+            && !self.memory.has_remote_allocation(addr)
+        {
+            return true;
+        }
+        self.memory.was_named_allocation_freed(&key)
+    }
+
+    fn apply_code_patches(
+        &mut self,
+        patches: &[AaPatch],
+        guarded_ranges: &[(u64, u64)],
+    ) -> Result<()> {
+        if patches.is_empty() {
+            return Ok(());
+        }
+        if !self.memory.has_code_patch_policy() {
+            for (applied, p) in patches.iter().enumerate() {
+                if let Err(err) = self.write_bytes(p.address, &p.bytes) {
+                    let is_partial = matches!(
+                        err.downcast_ref::<crate::scan::AccessError>(),
+                        Some(crate::scan::AccessError::PartialWrite { .. })
+                    );
+                    if !is_partial {
+                        for prev in patches[..applied].iter().rev() {
+                            let _ = self.restore(prev);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+            return Ok(());
+        }
+        if !self.writable {
+            return Err(crate::scan::AccessError::ReadOnly.into());
+        }
+        self.check_progress()?;
+        let total_bytes: usize = patches.iter().map(|p| p.bytes.len()).sum();
+        let mut report = self.writes.get();
+        anyhow::ensure!(
+            report.operations + patches.len() <= 4096 && report.bytes + total_bytes <= 1024 * 1024,
+            "Live write limit exceeded"
+        );
+        let guarded: Vec<crate::scan::GuardedPatch> = patches
+            .iter()
+            .map(|p| crate::scan::GuardedPatch {
+                address: p.address,
+                expected: Some(p.original.clone()),
+                bytes: p.bytes.clone(),
+            })
+            .collect();
+        match self.memory.guarded_code_patch(&guarded, guarded_ranges) {
+            Ok(()) => {
+                report.operations += patches.len();
+                report.bytes += total_bytes;
+                self.names.borrow_mut().invalidate();
+                self.writes.set(report);
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(&crate::scan::AccessError::PartialWrite {
+                    address,
+                    written,
+                    total,
+                }) = err.downcast_ref::<crate::scan::AccessError>()
+                {
+                    report.operations += 1;
+                    report.bytes += written;
+                    self.names.borrow_mut().invalidate();
+                    self.writes.set(report);
+                    let detail = format!(
+                        "{err:#} (total writes recorded: {} ops, {} bytes)",
+                        report.operations, report.bytes
+                    );
+                    *self.fatal.borrow_mut() = Some(Fatal::PartialWrite {
+                        address,
+                        written,
+                        total,
+                        detail,
+                    });
+                }
+                Err(err)
+            }
+        }
     }
 
     fn restore(&mut self, patch: &AaPatch) -> Result<()> {
@@ -1186,6 +1383,7 @@ impl Table {
                             owners: &aa_owners,
                             disable_info: None,
                             locals: BTreeMap::new(),
+                            allocs: BTreeMap::new(),
                             prepared: None,
                         };
                         let check =
@@ -1234,6 +1432,7 @@ impl Table {
                         syntaxcheck: false,
                         owners: &aa_owners,
                         locals: LuaAaBackend::load_locals(disable_info.as_ref())?,
+                        allocs: LuaAaBackend::load_allocs(disable_info.as_ref())?,
                         disable_info,
                         prepared: None,
                     };
@@ -1292,6 +1491,60 @@ impl Table {
                             run_aa_closure(lua, script, enable, info)
                         },
                     )?,
+                )?;
+                host.set(
+                    "allocateMemory",
+                    scope.create_function(|_, (size, near): (usize, Option<u64>)| {
+                        allow_mutation()?;
+                        if !writable {
+                            return Err(Error::external(
+                                anyhow::Error::new(crate::scan::AccessError::ReadOnly)
+                                    .context("read_only"),
+                            ));
+                        }
+                        check_fatal(&fatal, &progress)?;
+                        let mut report = writes.get();
+                        if report.operations >= 4096 {
+                            return Err(Error::runtime(if simulate {
+                                "Simulated write limit exceeded"
+                            } else {
+                                "Live write limit exceeded"
+                            }));
+                        }
+                        let addr = memory
+                            .allocate_memory(size, near)
+                            .map_err(Error::external)?;
+                        report.operations += 1;
+                        names.borrow_mut().invalidate();
+                        writes.set(report);
+                        Ok(addr)
+                    })?,
+                )?;
+                host.set(
+                    "deAlloc",
+                    scope.create_function(|_, (address, size): (u64, Option<usize>)| {
+                        allow_mutation()?;
+                        if !writable {
+                            return Err(Error::external(
+                                anyhow::Error::new(crate::scan::AccessError::ReadOnly)
+                                    .context("read_only"),
+                            ));
+                        }
+                        check_fatal(&fatal, &progress)?;
+                        let mut report = writes.get();
+                        if report.operations >= 4096 {
+                            return Err(Error::runtime(if simulate {
+                                "Simulated write limit exceeded"
+                            } else {
+                                "Live write limit exceeded"
+                            }));
+                        }
+                        memory.free_memory(address, size).map_err(Error::external)?;
+                        report.operations += 1;
+                        names.borrow_mut().invalidate();
+                        writes.set(report);
+                        Ok(true)
+                    })?,
                 )?;
                 if writable {
                     if simulate {

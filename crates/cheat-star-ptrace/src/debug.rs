@@ -1,0 +1,1156 @@
+//! Hardware breakpoints and data watchpoints (`DR0`–`DR7`) over Linux `ptrace`.
+//!
+//! Uses `PTRACE_SEIZE` + `PTRACE_O_TRACECLONE` + `PTRACE_O_TRACEEXEC` so newly
+//! spawned threads automatically inherit hardware breakpoints before running
+//! user code and `execve(2)` transitions are detected cleanly, preserves
+//! external job-control group-stops via `PTRACE_LISTEN`, polls individual
+//! tracked TIDs via `waitpid(tid, ..., __WALL | WNOHANG)` (never `waitpid(-1)`),
+//! and cleanly clears `DR0`/`DR6`/`DR7` on every thread before detaching.
+
+use crate::error::PtraceError;
+
+/// Hardware breakpoint / watchpoint trigger condition (x86-64 `DR7` `R/W` bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WatchKind {
+    /// Break on instruction execution (`R/W = 0b00`, requires [`WatchSize::Byte1`]).
+    Execute,
+    /// Break on data writes (`R/W = 0b01`).
+    Write,
+    /// Break on data reads or writes (`R/W = 0b11`).
+    ReadWrite,
+}
+
+/// Hardware watchpoint length in bytes (x86-64 `DR7` `LEN` bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WatchSize {
+    Byte1,
+    Byte2,
+    Byte4,
+    Byte8,
+}
+
+impl WatchSize {
+    /// Returns the size in bytes.
+    pub const fn bytes(self) -> u64 {
+        match self {
+            Self::Byte1 => 1,
+            Self::Byte2 => 2,
+            Self::Byte4 => 4,
+            Self::Byte8 => 8,
+        }
+    }
+}
+
+/// General-purpose `x86_64` register snapshot captured at a hardware breakpoint hit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Registers {
+    pub rip: u64,
+    pub rsp: u64,
+    pub rbp: u64,
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub eflags: u64,
+    pub cs: u64,
+}
+
+/// Aggregated hit record for a unique `(rip, slot)` pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatchHit {
+    pub rip: u64,
+    pub slot: u8,
+    pub count: u64,
+    pub last_tid: u32,
+    pub registers: Registers,
+}
+
+/// Configuration for [`HwWatcher::start`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatchConfig {
+    pub address: u64,
+    pub kind: WatchKind,
+    pub size: WatchSize,
+    pub max_unique_rips: usize,
+}
+
+impl WatchConfig {
+    /// Validates x86-64 hardware breakpoint address alignment and `Execute` size rules.
+    pub fn validate(&self) -> Result<(), PtraceError> {
+        if self.address == 0 {
+            return Err(PtraceError::InvalidArgument(
+                "watchpoint address must be non-zero".into(),
+            ));
+        }
+        if self.kind == WatchKind::Execute && self.size != WatchSize::Byte1 {
+            return Err(PtraceError::InvalidArgument(
+                "x86-64 execute breakpoints require WatchSize::Byte1".into(),
+            ));
+        }
+        let align = self.size.bytes();
+        if !self.address.is_multiple_of(align) {
+            return Err(PtraceError::InvalidArgument(format!(
+                "watchpoint address {:#x} is not aligned to {} bytes",
+                self.address, align
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Point-in-time snapshot of hardware breakpoint hits from [`HwWatcher::hits`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchSnapshot {
+    pub hits: Vec<WatchHit>,
+    pub total_hits: u64,
+    pub truncated: bool,
+    pub active: bool,
+    pub error: Option<String>,
+}
+
+/// Encodes x86-64 `DR7` control bits for hardware debug register `slot` (`0..=3`).
+///
+/// Follows Intel SDM Vol. 3B §17.2.4:
+/// - Local enable `L<slot>` = bit `2 * slot`
+/// - `R/W<slot>` at bits `16 + 4 * slot`: Execute=`0b00`, Write=`0b01`, ReadWrite=`0b11`
+/// - `LEN<slot>` at bits `18 + 4 * slot`: Byte1=`0b00`, Byte2=`0b01`, Byte8=`0b10`, Byte4=`0b11`
+pub fn encode_dr7(slot: u8, kind: WatchKind, size: WatchSize) -> Result<u64, PtraceError> {
+    if slot > 3 {
+        return Err(PtraceError::InvalidArgument(format!(
+            "debug register slot {slot} out of range (0..=3)"
+        )));
+    }
+    if kind == WatchKind::Execute && size != WatchSize::Byte1 {
+        return Err(PtraceError::InvalidArgument(
+            "x86-64 execute breakpoints require WatchSize::Byte1".into(),
+        ));
+    }
+    let rw_bits: u64 = match kind {
+        WatchKind::Execute => 0b00,
+        WatchKind::Write => 0b01,
+        WatchKind::ReadWrite => 0b11,
+    };
+    let len_bits: u64 = match size {
+        WatchSize::Byte1 => 0b00,
+        WatchSize::Byte2 => 0b01,
+        WatchSize::Byte8 => 0b10,
+        WatchSize::Byte4 => 0b11,
+    };
+    let s = u64::from(slot);
+    let enable = 1u64 << (2 * s);
+    let ctrl = (rw_bits << (16 + 4 * s)) | (len_bits << (18 + 4 * s));
+    Ok(enable | ctrl)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod imp {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    use crate::debug::{Registers, WatchConfig, WatchHit, WatchKind, WatchSnapshot, encode_dr7};
+    use crate::error::PtraceError;
+    use crate::lock::PidGuard;
+    use crate::sys::{
+        WaitOutcome, await_stop, is_group_stop_signal, pending_delivery_signal, ptrace_cont,
+        ptrace_detach, ptrace_get_debugreg, ptrace_geteventmsg, ptrace_getregs, ptrace_interrupt,
+        ptrace_listen, ptrace_seize, ptrace_set_debugreg, ptrace_setoptions, ptrace_setregs,
+        waitpid_tid_nohang,
+    };
+
+    const SLOT: u8 = 0;
+    const STOP_TIMEOUT: Duration = Duration::from_millis(1000);
+    const TEARDOWN_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+    const MIN_IDLE_POLL_SLEEP: Duration = Duration::from_micros(250);
+    const MAX_IDLE_POLL_SLEEP: Duration = Duration::from_millis(4);
+    const EFLAGS_RF: u64 = 1 << 16;
+
+    fn registers_from_libc(r: &libc::user_regs_struct) -> Registers {
+        Registers {
+            rip: r.rip,
+            rsp: r.rsp,
+            rbp: r.rbp,
+            rax: r.rax,
+            rbx: r.rbx,
+            rcx: r.rcx,
+            rdx: r.rdx,
+            rsi: r.rsi,
+            rdi: r.rdi,
+            r8: r.r8,
+            r9: r.r9,
+            r10: r.r10,
+            r11: r.r11,
+            r12: r.r12,
+            r13: r.r13,
+            r14: r.r14,
+            r15: r.r15,
+            eflags: r.eflags,
+            cs: r.cs,
+        }
+    }
+
+    #[derive(Default)]
+    struct SharedState {
+        hits: HashMap<(u64, u8), WatchHit>,
+        total_hits: u64,
+        truncated: bool,
+        active: bool,
+        error: Option<String>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct TrackedTid {
+        programmed: bool,
+        stopped: bool,
+        pending_signal: libc::c_int,
+        group_stopped: bool,
+    }
+
+    fn program_dr(tid: u32, address: u64, dr7: u64) -> Result<(), PtraceError> {
+        ptrace_set_debugreg(tid, usize::from(SLOT), address)?;
+        ptrace_set_debugreg(tid, 6, 0)?;
+        ptrace_set_debugreg(tid, 7, dr7)?;
+        Ok(())
+    }
+
+    fn clear_dr(tid: u32) -> Result<(), PtraceError> {
+        // Disable DR7 first so the hardware breakpoint cannot re-fire, then clear DR0 & DR6.
+        let r7 = ptrace_set_debugreg(tid, 7, 0);
+        let r0 = ptrace_set_debugreg(tid, usize::from(SLOT), 0);
+        let r6 = ptrace_set_debugreg(tid, 6, 0);
+        r7.and(r0).and(r6)
+    }
+
+    fn enumerate_task_tids(pid: u32) -> Result<Vec<u32>, PtraceError> {
+        let dir =
+            std::fs::read_dir(format!("/proc/{pid}/task")).map_err(PtraceError::from_proc_io)?;
+        let mut tids = Vec::new();
+        for entry in dir {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if let Some(name) = entry.file_name().to_str()
+                && let Ok(tid) = name.parse::<u32>()
+                && tid > 0
+            {
+                tids.push(tid);
+            }
+        }
+        Ok(tids)
+    }
+
+    /// Stops all tracked threads in parallel, clears `DR0`/`DR6`/`DR7`, and
+    /// detaches cleanly while preserving pending signals (including external
+    /// job-control group-stops interrupted out of `PTRACE_LISTEN`).
+    ///
+    /// Note: Linux `PTRACE_DETACH` requires a ptrace-stopped tracee. Threads
+    /// stuck in uninterruptible sleep (`D`-state) past [`TEARDOWN_STOP_TIMEOUT`]
+    /// cannot be detached by the kernel until they leave `D`-state; in that case
+    /// all other stopped threads are detached and [`PtraceError::Timeout`] is
+    /// returned.
+    fn detach_all_cleanly(tracked: &mut BTreeMap<u32, TrackedTid>) -> Result<(), PtraceError> {
+        let mut first_err: Option<PtraceError> = None;
+        let mut seen: HashSet<u32> = tracked.keys().copied().collect();
+        let mut ready: Vec<(u32, TrackedTid)> = Vec::with_capacity(tracked.len());
+        let mut pending: BTreeMap<u32, TrackedTid> = BTreeMap::new();
+        let mut to_interrupt: Vec<(u32, TrackedTid)> = Vec::new();
+
+        for (tid, info) in std::mem::take(tracked) {
+            if info.stopped {
+                ready.push((tid, info));
+            } else {
+                to_interrupt.push((tid, info));
+            }
+        }
+
+        let interrupt_batch = |batch: &mut Vec<(u32, TrackedTid)>,
+                               ready: &mut Vec<(u32, TrackedTid)>,
+                               pending: &mut BTreeMap<u32, TrackedTid>,
+                               seen: &mut HashSet<u32>,
+                               first_err: &mut Option<PtraceError>| {
+            let mut i = 0;
+            while i < batch.len() {
+                let (tid, mut info) = batch[i];
+                i += 1;
+                match waitpid_tid_nohang(tid) {
+                    Ok(WaitOutcome::Stopped(st)) => {
+                        info.stopped = true;
+                        inspect_shutdown_stop(tid, st, &mut info, batch, seen);
+                        ready.push((tid, info));
+                    }
+                    Ok(WaitOutcome::Exited) | Err(PtraceError::ProcessExited) => {}
+                    Ok(WaitOutcome::StillRunning) => match ptrace_interrupt(tid) {
+                        Ok(()) => {
+                            pending.insert(tid, info);
+                        }
+                        Err(PtraceError::ProcessExited) => {}
+                        Err(e) => {
+                            if first_err.is_none() {
+                                *first_err = Some(e);
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        if first_err.is_none() {
+                            *first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            batch.clear();
+        };
+
+        let poll_pending = |pending: &mut BTreeMap<u32, TrackedTid>,
+                            ready: &mut Vec<(u32, TrackedTid)>,
+                            newly_cloned: &mut Vec<(u32, TrackedTid)>,
+                            seen: &mut HashSet<u32>,
+                            first_err: &mut Option<PtraceError>| {
+            let tids: Vec<u32> = pending.keys().copied().collect();
+            for tid in tids {
+                match waitpid_tid_nohang(tid) {
+                    Ok(WaitOutcome::StillRunning) => {}
+                    Ok(WaitOutcome::Exited) | Err(PtraceError::ProcessExited) => {
+                        pending.remove(&tid);
+                    }
+                    Ok(WaitOutcome::Stopped(st)) => {
+                        if let Some(mut info) = pending.remove(&tid) {
+                            info.stopped = true;
+                            inspect_shutdown_stop(tid, st, &mut info, newly_cloned, seen);
+                            ready.push((tid, info));
+                        }
+                    }
+                    Err(e) => {
+                        pending.remove(&tid);
+                        if first_err.is_none() {
+                            *first_err = Some(e);
+                        }
+                    }
+                }
+            }
+        };
+
+        // Phase 1: Reap any already-queued stops and send `PTRACE_INTERRUPT`
+        // to all `!stopped` threads in parallel.
+        interrupt_batch(
+            &mut to_interrupt,
+            &mut ready,
+            &mut pending,
+            &mut seen,
+            &mut first_err,
+        );
+
+        // Phase 2: Wait for all pending threads under a single shared
+        // `TEARDOWN_STOP_TIMEOUT` deadline (including any late clones).
+        let deadline = Instant::now() + TEARDOWN_STOP_TIMEOUT;
+        loop {
+            if !to_interrupt.is_empty() {
+                interrupt_batch(
+                    &mut to_interrupt,
+                    &mut ready,
+                    &mut pending,
+                    &mut seen,
+                    &mut first_err,
+                );
+            }
+            if pending.is_empty() {
+                break;
+            }
+            poll_pending(
+                &mut pending,
+                &mut ready,
+                &mut to_interrupt,
+                &mut seen,
+                &mut first_err,
+            );
+            if !to_interrupt.is_empty() {
+                continue;
+            }
+            if pending.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                // One final non-blocking pass before giving up on threads stuck in D-state.
+                poll_pending(
+                    &mut pending,
+                    &mut ready,
+                    &mut to_interrupt,
+                    &mut seen,
+                    &mut first_err,
+                );
+                if !to_interrupt.is_empty() {
+                    interrupt_batch(
+                        &mut to_interrupt,
+                        &mut ready,
+                        &mut pending,
+                        &mut seen,
+                        &mut first_err,
+                    );
+                    poll_pending(
+                        &mut pending,
+                        &mut ready,
+                        &mut to_interrupt,
+                        &mut seen,
+                        &mut first_err,
+                    );
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        if !pending.is_empty() && first_err.is_none() {
+            first_err = Some(PtraceError::Timeout);
+        }
+
+        // Phase 3: Clear DR0/DR6/DR7 and detach every stopped thread.
+        for (tid, info) in ready {
+            if let Err(e) = clear_dr(tid)
+                && !matches!(e, PtraceError::ProcessExited)
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+            if let Err(e) = ptrace_detach(tid, info.pending_signal)
+                && !matches!(e, PtraceError::ProcessExited)
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Inspects a stop received while shutting down so that:
+    /// 1. A hardware breakpoint `SIGTRAP` firing during teardown is swallowed
+    ///    (never forwarded as a fatal `SIGTRAP` to the tracee!).
+    /// 2. A `PTRACE_EVENT_CLONE` arriving during teardown adds the newly cloned
+    ///    child to the teardown queue so it is also cleared and detached.
+    /// 3. A `PTRACE_EVENT_EXEC` arriving during teardown clears `pending_signal`
+    ///    so `SIGTRAP` is never forwarded.
+    fn inspect_shutdown_stop(
+        tid: u32,
+        status: libc::c_int,
+        info: &mut TrackedTid,
+        newly_cloned: &mut Vec<(u32, TrackedTid)>,
+        seen: &mut HashSet<u32>,
+    ) {
+        let event = (status >> 16) & 0xffff;
+        let sig = libc::WSTOPSIG(status);
+        if event == libc::PTRACE_EVENT_CLONE {
+            if let Ok(child) = ptrace_geteventmsg(tid)
+                && let Ok(child_tid) = u32::try_from(child)
+                && child_tid > 0
+                && seen.insert(child_tid)
+            {
+                newly_cloned.push((
+                    child_tid,
+                    TrackedTid {
+                        programmed: false,
+                        stopped: false,
+                        pending_signal: 0,
+                        group_stopped: false,
+                    },
+                ));
+            }
+            info.pending_signal = 0;
+        } else if event == libc::PTRACE_EVENT_EXEC {
+            info.pending_signal = 0;
+        } else if event == 0 && sig == libc::SIGTRAP {
+            let dr6 = ptrace_get_debugreg(tid, 6).unwrap_or(0);
+            if (dr6 & (1u64 << SLOT)) != 0 {
+                // Our own hardware breakpoint triggered right during shutdown.
+                info.pending_signal = 0;
+            } else {
+                info.pending_signal = libc::SIGTRAP;
+            }
+        } else {
+            info.pending_signal = pending_delivery_signal(status);
+        }
+    }
+
+    fn initial_attach_and_arm(
+        pid: u32,
+        config: WatchConfig,
+        dr7: u64,
+    ) -> Result<BTreeMap<u32, TrackedTid>, PtraceError> {
+        let mut tracked: BTreeMap<u32, TrackedTid> = BTreeMap::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        let trace_opts = (libc::PTRACE_O_TRACECLONE | libc::PTRACE_O_TRACEEXEC) as libc::c_ulong;
+
+        let res: Result<(), PtraceError> = (|| {
+            // Phase 1: Seize and stop EVERY thread with `options = 0` first so no
+            // thread can auto-attach an untracked clone child while we are still
+            // enumerating `/proc/<pid>/task`.
+            loop {
+                let tids = enumerate_task_tids(pid)?;
+                let mut added = false;
+
+                for tid in tids {
+                    if !seen.insert(tid) {
+                        continue;
+                    }
+                    match ptrace_seize(tid, 0) {
+                        Ok(()) => {}
+                        Err(PtraceError::ProcessExited) => continue,
+                        Err(e) => return Err(e),
+                    }
+                    tracked.insert(
+                        tid,
+                        TrackedTid {
+                            programmed: false,
+                            stopped: false,
+                            pending_signal: 0,
+                            group_stopped: false,
+                        },
+                    );
+                    added = true;
+
+                    match ptrace_interrupt(tid) {
+                        Ok(()) => {}
+                        Err(PtraceError::ProcessExited) => {
+                            let _ = waitpid_tid_nohang(tid);
+                            tracked.remove(&tid);
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+
+                    match await_stop(tid, STOP_TIMEOUT) {
+                        Ok(st) => {
+                            let event = (st >> 16) & 0xffff;
+                            let sig = libc::WSTOPSIG(st);
+                            let info = tracked.get_mut(&tid).expect("inserted");
+                            info.stopped = true;
+                            info.pending_signal = pending_delivery_signal(st);
+                            info.group_stopped =
+                                event == libc::PTRACE_EVENT_STOP && is_group_stop_signal(sig);
+                        }
+                        Err(PtraceError::ProcessExited) => {
+                            tracked.remove(&tid);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+
+                if !added {
+                    break;
+                }
+            }
+
+            if tracked.is_empty() {
+                return Err(PtraceError::ProcessExited);
+            }
+
+            // Phase 2: All threads are now simultaneously stopped. Enable
+            // `PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC` and program DR0/DR6/DR7
+            // on every thread before resuming any thread.
+            let tids: Vec<u32> = tracked.keys().copied().collect();
+            for tid in tids {
+                match ptrace_setoptions(tid, trace_opts)
+                    .and_then(|()| program_dr(tid, config.address, dr7))
+                {
+                    Ok(()) => {
+                        if let Some(info) = tracked.get_mut(&tid) {
+                            info.programmed = true;
+                        }
+                    }
+                    Err(PtraceError::ProcessExited) => {
+                        tracked.remove(&tid);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            // Phase 3: Resume every seized thread, preserving external group-stops
+            // via `PTRACE_LISTEN` and delivering any real pending signals.
+            let tids: Vec<u32> = tracked.keys().copied().collect();
+            for tid in tids {
+                let info_copy = tracked[&tid];
+                let resume_res = if info_copy.group_stopped {
+                    ptrace_listen(tid)
+                } else {
+                    ptrace_cont(tid, info_copy.pending_signal)
+                };
+                match resume_res {
+                    Ok(()) => {
+                        if let Some(info) = tracked.get_mut(&tid) {
+                            info.stopped = false;
+                            info.pending_signal = 0;
+                            info.group_stopped = false;
+                        }
+                    }
+                    Err(PtraceError::ProcessExited) => {
+                        tracked.remove(&tid);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            Ok(())
+        })();
+
+        if let Err(err) = res {
+            let _ = detach_all_cleanly(&mut tracked);
+            return Err(err);
+        }
+        Ok(tracked)
+    }
+
+    fn record_hit(
+        state: &Mutex<SharedState>,
+        config: WatchConfig,
+        tid: u32,
+        regs: &libc::user_regs_struct,
+    ) {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.total_hits = guard.total_hits.saturating_add(1);
+        let key = (regs.rip, SLOT);
+        if let Some(entry) = guard.hits.get_mut(&key) {
+            entry.count = entry.count.saturating_add(1);
+            entry.last_tid = tid;
+            entry.registers = registers_from_libc(regs);
+        } else if guard.hits.len() < config.max_unique_rips {
+            guard.hits.insert(
+                key,
+                WatchHit {
+                    rip: regs.rip,
+                    slot: SLOT,
+                    count: 1,
+                    last_tid: tid,
+                    registers: registers_from_libc(regs),
+                },
+            );
+        } else {
+            guard.truncated = true;
+        }
+    }
+
+    fn debugger_loop(
+        pid: u32,
+        config: WatchConfig,
+        dr7: u64,
+        state: Arc<Mutex<SharedState>>,
+        stop_flag: Arc<AtomicBool>,
+        ready_tx: mpsc::SyncSender<Result<(), PtraceError>>,
+    ) -> Result<(), PtraceError> {
+        let mut tracked = match initial_attach_and_arm(pid, config, dr7) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+                return Ok(());
+            }
+        };
+
+        {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.active = true;
+        }
+        let _ = ready_tx.send(Ok(()));
+
+        let mut runtime_err: Option<PtraceError> = None;
+        let mut idle_sleep = MIN_IDLE_POLL_SLEEP;
+
+        while !stop_flag.load(Ordering::Acquire) {
+            if tracked.is_empty() {
+                break;
+            }
+            let mut any_event = false;
+            let tids: Vec<u32> = tracked.keys().copied().collect();
+
+            for tid in tids {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                match waitpid_tid_nohang(tid) {
+                    Ok(WaitOutcome::StillRunning) => continue,
+                    Ok(WaitOutcome::Exited) | Err(PtraceError::ProcessExited) => {
+                        tracked.remove(&tid);
+                        any_event = true;
+                        continue;
+                    }
+                    Err(e) => {
+                        runtime_err = Some(e);
+                        break;
+                    }
+                    Ok(WaitOutcome::Stopped(status)) => {
+                        any_event = true;
+                        if let Some(info) = tracked.get_mut(&tid) {
+                            info.stopped = true;
+                        }
+
+                        let event = (status >> 16) & 0xffff;
+                        let sig = libc::WSTOPSIG(status);
+                        let mut forward_sig = 0;
+                        let mut use_listen = false;
+
+                        if event == libc::PTRACE_EVENT_EXEC {
+                            if let Some(info) = tracked.get_mut(&tid) {
+                                info.pending_signal = 0;
+                            }
+                            runtime_err = Some(PtraceError::ProcessReplaced);
+                            break;
+                        }
+
+                        // If a newly cloned thread stops for ANY event before we have
+                        // programmed its debug registers, arm DR0/DR6/DR7 right away.
+                        let needs_program = tracked.get(&tid).is_some_and(|info| !info.programmed);
+                        if needs_program {
+                            match program_dr(tid, config.address, dr7) {
+                                Ok(()) => {
+                                    if let Some(info) = tracked.get_mut(&tid) {
+                                        info.programmed = true;
+                                    }
+                                }
+                                Err(PtraceError::ProcessExited) => {
+                                    tracked.remove(&tid);
+                                    continue;
+                                }
+                                Err(e) => {
+                                    runtime_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+
+                        if event == libc::PTRACE_EVENT_CLONE {
+                            match ptrace_geteventmsg(tid) {
+                                Ok(child) => {
+                                    if let Ok(child_tid) = u32::try_from(child)
+                                        && child_tid > 0
+                                    {
+                                        tracked.entry(child_tid).or_insert(TrackedTid {
+                                            programmed: false,
+                                            stopped: false,
+                                            pending_signal: 0,
+                                            group_stopped: false,
+                                        });
+                                    }
+                                }
+                                Err(PtraceError::ProcessExited) => {
+                                    tracked.remove(&tid);
+                                    continue;
+                                }
+                                Err(e) => {
+                                    runtime_err = Some(e);
+                                    break;
+                                }
+                            }
+                        } else if event == libc::PTRACE_EVENT_STOP {
+                            if is_group_stop_signal(sig) {
+                                // Preserve external job-control group-stops via `PTRACE_LISTEN`
+                                // instead of prematurely waking the thread with `PTRACE_CONT`.
+                                use_listen = true;
+                                forward_sig = sig;
+                            }
+                        } else if event == 0 && sig == libc::SIGTRAP {
+                            match ptrace_get_debugreg(tid, 6) {
+                                Ok(dr6) if (dr6 & (1u64 << SLOT)) != 0 => {
+                                    match ptrace_getregs(tid) {
+                                        Ok(mut regs) => {
+                                            record_hit(&state, config, tid, &regs);
+                                            if let Err(e) = ptrace_set_debugreg(tid, 6, 0)
+                                                && !matches!(e, PtraceError::ProcessExited)
+                                            {
+                                                runtime_err = Some(e);
+                                                break;
+                                            }
+                                            if config.kind == WatchKind::Execute {
+                                                regs.eflags |= EFLAGS_RF;
+                                                if let Err(e) = ptrace_setregs(tid, &regs)
+                                                    && !matches!(e, PtraceError::ProcessExited)
+                                                {
+                                                    runtime_err = Some(e);
+                                                    break;
+                                                }
+                                            }
+                                            forward_sig = 0;
+                                        }
+                                        Err(PtraceError::ProcessExited) => {
+                                            tracked.remove(&tid);
+                                            continue;
+                                        }
+                                        Err(e) => {
+                                            runtime_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok(_) => {
+                                    // Not our hardware breakpoint; forward SIGTRAP faithfully.
+                                    forward_sig = libc::SIGTRAP;
+                                }
+                                Err(PtraceError::ProcessExited) => {
+                                    tracked.remove(&tid);
+                                    continue;
+                                }
+                                Err(e) => {
+                                    runtime_err = Some(e);
+                                    break;
+                                }
+                            }
+                        } else if event == 0 {
+                            // Forward all other non-ptrace signals faithfully.
+                            forward_sig = sig;
+                        }
+
+                        // If stop was requested mid-handling, leave this thread stopped
+                        // with its pending signal preserved for `detach_all_cleanly`.
+                        if stop_flag.load(Ordering::Acquire) {
+                            if let Some(info) = tracked.get_mut(&tid) {
+                                info.pending_signal = forward_sig;
+                            }
+                            break;
+                        }
+
+                        let resume_res = if use_listen {
+                            ptrace_listen(tid)
+                        } else {
+                            ptrace_cont(tid, forward_sig)
+                        };
+                        match resume_res {
+                            Ok(()) => {
+                                if let Some(info) = tracked.get_mut(&tid) {
+                                    info.stopped = false;
+                                    info.pending_signal = 0;
+                                }
+                            }
+                            Err(PtraceError::ProcessExited) => {
+                                tracked.remove(&tid);
+                            }
+                            Err(e) => {
+                                runtime_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if runtime_err.is_some() {
+                break;
+            }
+            if any_event {
+                idle_sleep = MIN_IDLE_POLL_SLEEP;
+            } else {
+                thread::sleep(idle_sleep);
+                idle_sleep = (idle_sleep * 2).min(MAX_IDLE_POLL_SLEEP);
+            }
+        }
+
+        let detach_res = detach_all_cleanly(&mut tracked);
+
+        let final_err = runtime_err.or_else(|| detach_res.err());
+        {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.active = false;
+            if let Some(ref e) = final_err {
+                guard.error = Some(e.to_string());
+            }
+        }
+        match final_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) struct HwWatcherInner {
+        state: Arc<Mutex<SharedState>>,
+        stop_flag: Arc<AtomicBool>,
+        thread: Option<JoinHandle<Result<(), PtraceError>>>,
+        pid_guard: Option<PidGuard>,
+    }
+
+    impl HwWatcherInner {
+        pub(super) fn start(pid: u32, config: WatchConfig) -> Result<Self, PtraceError> {
+            if pid == 0 {
+                return Err(PtraceError::InvalidArgument(
+                    "target pid must be non-zero".into(),
+                ));
+            }
+            if pid == std::process::id() {
+                return Err(PtraceError::InvalidArgument(
+                    "cannot attach HwWatcher to self process".into(),
+                ));
+            }
+            config.validate()?;
+            let dr7 = encode_dr7(SLOT, config.kind, config.size)?;
+            let pid_guard = PidGuard::acquire(pid, "HwWatcher")?;
+
+            let state = Arc::new(Mutex::new(SharedState::default()));
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), PtraceError>>(1);
+
+            let thread_state = Arc::clone(&state);
+            let thread_stop = Arc::clone(&stop_flag);
+            let handle = thread::Builder::new()
+                .name(format!("cs-ptrace-dbg-{pid}"))
+                .spawn(move || debugger_loop(pid, config, dr7, thread_state, thread_stop, ready_tx))
+                .map_err(PtraceError::Io)?;
+
+            match ready_rx.recv() {
+                Ok(Ok(())) => Ok(Self {
+                    state,
+                    stop_flag,
+                    thread: Some(handle),
+                    pid_guard: Some(pid_guard),
+                }),
+                Ok(Err(err)) => {
+                    let _ = handle.join();
+                    drop(pid_guard);
+                    Err(err)
+                }
+                Err(_) => {
+                    let _ = handle.join();
+                    drop(pid_guard);
+                    Err(PtraceError::Io(std::io::Error::other(
+                        "debugger thread terminated unexpectedly during attach",
+                    )))
+                }
+            }
+        }
+
+        pub(super) fn hits(&self) -> WatchSnapshot {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut hits: Vec<WatchHit> = guard.hits.values().copied().collect();
+            hits.sort_unstable_by(|a, b| {
+                b.count
+                    .cmp(&a.count)
+                    .then_with(|| a.rip.cmp(&b.rip))
+                    .then_with(|| a.slot.cmp(&b.slot))
+            });
+            WatchSnapshot {
+                hits,
+                total_hits: guard.total_hits,
+                truncated: guard.truncated,
+                active: guard.active,
+                error: guard.error.clone(),
+            }
+        }
+
+        pub(super) fn stop(&mut self) -> Result<(), PtraceError> {
+            self.stop_flag.store(true, Ordering::Release);
+            let res = if let Some(handle) = self.thread.take() {
+                match handle.join() {
+                    Ok(r) => r,
+                    Err(_) => Err(PtraceError::Io(std::io::Error::other(
+                        "debugger thread panicked",
+                    ))),
+                }
+            } else {
+                Ok(())
+            };
+            // Always release PID lock strictly AFTER the debugger thread has detached and joined.
+            let _ = self.pid_guard.take();
+            res
+        }
+    }
+
+    impl Drop for HwWatcherInner {
+        fn drop(&mut self) {
+            let _ = self.stop();
+        }
+    }
+}
+
+/// Active hardware breakpoint / watchpoint session attached to a target process.
+pub struct HwWatcher {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    inner: imp::HwWatcherInner,
+}
+
+impl HwWatcher {
+    /// Attaches to all threads of `pid`, arms hardware debug register `DR0`
+    /// with `config`, and tracks newly cloned threads via `PTRACE_O_TRACECLONE`.
+    pub fn start(pid: u32, config: WatchConfig) -> Result<Self, PtraceError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            Ok(Self {
+                inner: imp::HwWatcherInner::start(pid, config)?,
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = (pid, config);
+            Err(PtraceError::Unsupported(
+                "HwWatcher is only supported on Linux x86_64".into(),
+            ))
+        }
+    }
+
+    /// Returns a snapshot of aggregated breakpoint hits and watcher status.
+    pub fn hits(&self) -> WatchSnapshot {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            self.inner.hits()
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            WatchSnapshot {
+                hits: Vec::new(),
+                total_hits: 0,
+                truncated: false,
+                active: false,
+                error: Some("unsupported platform".into()),
+            }
+        }
+    }
+
+    /// Stops the debugger thread, clears `DR0`/`DR6`/`DR7` on every tracked
+    /// thread, detaches cleanly, and releases the PID lock.
+    ///
+    /// Note: Linux `PTRACE_DETACH` requires a ptrace-stopped tracee, so if any
+    /// thread remains stuck in uninterruptible sleep (`D`-state) past the
+    /// teardown timeout (3 s), the kernel cannot detach it until it leaves
+    /// `D`-state and this method returns [`PtraceError::Timeout`].
+    pub fn stop(&mut self) -> Result<(), PtraceError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            self.inner.stop()
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dr7_encoding_matches_intel_sdm() {
+        // Slot 0: Execute, 1 byte -> L0=1, R/W0=00, LEN0=00 => 0x0000_0001
+        assert_eq!(
+            encode_dr7(0, WatchKind::Execute, WatchSize::Byte1).unwrap(),
+            0x0000_0001
+        );
+        // Slot 0: Write, 4 bytes -> L0=1, R/W0=01, LEN0=11 => 0x000D_0001
+        assert_eq!(
+            encode_dr7(0, WatchKind::Write, WatchSize::Byte4).unwrap(),
+            0x000D_0001
+        );
+        // Slot 0: ReadWrite, 4 bytes -> L0=1, R/W0=11, LEN0=11 => 0x000F_0001
+        assert_eq!(
+            encode_dr7(0, WatchKind::ReadWrite, WatchSize::Byte4).unwrap(),
+            0x000F_0001
+        );
+        // Slot 0: Write, 8 bytes -> L0=1, R/W0=01, LEN0=10 => 0x0009_0001
+        assert_eq!(
+            encode_dr7(0, WatchKind::Write, WatchSize::Byte8).unwrap(),
+            0x0009_0001
+        );
+        // Slot 0: ReadWrite, 8 bytes -> L0=1, R/W0=11, LEN0=10 => 0x000B_0001
+        assert_eq!(
+            encode_dr7(0, WatchKind::ReadWrite, WatchSize::Byte8).unwrap(),
+            0x000B_0001
+        );
+        // Slot 0: Write, 2 bytes -> L0=1, R/W0=01, LEN0=01 => 0x0005_0001
+        assert_eq!(
+            encode_dr7(0, WatchKind::Write, WatchSize::Byte2).unwrap(),
+            0x0005_0001
+        );
+        // Slot 2: ReadWrite, 8 bytes -> L2=(1<<4), R/W2=(3<<24), LEN2=(2<<26)
+        assert_eq!(
+            encode_dr7(2, WatchKind::ReadWrite, WatchSize::Byte8).unwrap(),
+            (1u64 << 4) | (0b11u64 << 24) | (0b10u64 << 26)
+        );
+        // Invalid slot & execute with size != 1.
+        assert!(matches!(
+            encode_dr7(4, WatchKind::Write, WatchSize::Byte4),
+            Err(PtraceError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            encode_dr7(0, WatchKind::Execute, WatchSize::Byte4),
+            Err(PtraceError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn watch_config_alignment_and_execute_rules() {
+        let ok_exec = WatchConfig {
+            address: 0x40_1235, // Execute 1-byte needs only 1-byte alignment.
+            kind: WatchKind::Execute,
+            size: WatchSize::Byte1,
+            max_unique_rips: 64,
+        };
+        assert!(ok_exec.validate().is_ok());
+
+        let bad_exec_size = WatchConfig {
+            address: 0x40_1238,
+            kind: WatchKind::Execute,
+            size: WatchSize::Byte4,
+            max_unique_rips: 64,
+        };
+        assert!(matches!(
+            bad_exec_size.validate(),
+            Err(PtraceError::InvalidArgument(_))
+        ));
+
+        let bad_zero = WatchConfig {
+            address: 0,
+            kind: WatchKind::Write,
+            size: WatchSize::Byte4,
+            max_unique_rips: 64,
+        };
+        assert!(matches!(
+            bad_zero.validate(),
+            Err(PtraceError::InvalidArgument(_))
+        ));
+
+        let bad_align_4 = WatchConfig {
+            address: 0x1002,
+            kind: WatchKind::Write,
+            size: WatchSize::Byte4,
+            max_unique_rips: 64,
+        };
+        assert!(matches!(
+            bad_align_4.validate(),
+            Err(PtraceError::InvalidArgument(_))
+        ));
+
+        let bad_align_8 = WatchConfig {
+            address: 0x1004,
+            kind: WatchKind::ReadWrite,
+            size: WatchSize::Byte8,
+            max_unique_rips: 64,
+        };
+        assert!(matches!(
+            bad_align_8.validate(),
+            Err(PtraceError::InvalidArgument(_))
+        ));
+
+        let ok_align_8 = WatchConfig {
+            address: 0x1008,
+            kind: WatchKind::ReadWrite,
+            size: WatchSize::Byte8,
+            max_unique_rips: 64,
+        };
+        assert!(ok_align_8.validate().is_ok());
+    }
+}

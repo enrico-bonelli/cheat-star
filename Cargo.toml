@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/cheat-star-ptrace"]
+
 [package]
 name = "cheat-star"
 version = "0.7.2"
@@ -36,6 +39,7 @@ iced-x86 = { version = "1.22", default-features = false, features = ["std", "dec
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["process"] }
+cheat-star-ptrace = { path = "crates/cheat-star-ptrace" }
 
 # Keep the integer search loop responsive in debug builds too.
 [profile.dev.package.cheat-star]

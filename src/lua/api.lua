@@ -254,6 +254,32 @@ if host.width then
   end
 end
 
+if host.allocateMemory then
+  local integer = math.tointeger
+  env.allocateMemory = function(size, baseAddress)
+    if type(size) ~= 'number' or not integer(size) or size <= 0 then
+      error('Expected positive integer allocation size', 2)
+    end
+    local near = nil
+    if baseAddress ~= nil and baseAddress ~= 0 then
+      near = resolve(baseAddress)
+    end
+    return host.allocateMemory(size, near)
+  end
+  env.deAlloc = function(address, size)
+    if address == nil then error('Expected allocation address', 2) end
+    local at = resolve(address)
+    local sz = nil
+    if size ~= nil then
+      if type(size) ~= 'number' or not integer(size) or size < 0 then
+        error('Expected non-negative integer size', 2)
+      end
+      if size > 0 then sz = size end
+    end
+    return host.deAlloc(at, sz)
+  end
+end
+
 if host.width or host.localBytes then
   local integer = math.tointeger
   local unpack, byte = string.unpack, string.byte

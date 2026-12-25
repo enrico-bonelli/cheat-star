@@ -1,6 +1,6 @@
-# Cheat Star 0.7.2 · Matrice di compatibilità
+# Cheat Star · Matrice di compatibilità
 
-Linux x86_64, 24 dicembre 2026, motore `46d8563`. Ogni riga riguarda solo il contesto indicato. **S** significa superato, **B** bloccato dal limite indicato, **N** non provato, **—** non applicabile. Una prova negativa passa quando il motore rifiuta l’operazione attesa. Il rifiuto resta un limite per chi usa la tabella.
+Linux x86_64, 25 dicembre 2026 (base 0.7.2 + Fase 2 Step 1–5 e Fase 3 Step 6–8). Ogni riga riguarda solo il contesto indicato. **S** significa superato, **B** bloccato dal limite indicato, **N** non provato, **—** non applicabile. Una prova negativa passa quando il motore rifiuta l’operazione attesa. Il rifiuto resta un limite per chi usa la tabella.
 
 ## Casi riproducibili
 
@@ -28,7 +28,7 @@ Linux x86_64, 24 dicembre 2026, motore `46d8563`. Ogni riga riguarda solo il con
 | Dominions 6 live, Linux nativo | N | N | N | N | N | N | N | N | I sette test opzionali richiedono un gioco aperto e dati di partita. |
 | Giochi sotto Wine o Proton | N | N | N | N | N | N | N | N | Nessuna partita provata. Una voce “Proton” nel campione indica soltanto il nome della variante. |
 
-Il runtime opera su XML in chiaro. Formati binari o cifrati, patch su processi, freeze live, debugger, iniezione, istruzioni native e assembler restituito da Lua sono esclusi. La risoluzione di catene note è disponibile. [Due immagini](src/scan/chains.rs) permettono anche di verificare radici fornite e puntatori esatti. La ricerca generale di offset resta esclusa.
+Il runtime opera su XML in chiaro; formati binari o cifrati (`.CETRAINER`) e speedhack restano fuori perimetro. Le sessioni live si collegano in sola lettura per default e non eseguono mai script all’apertura di una tabella. Con opt-in esplicito sono disponibili scrittura live (`AccessMode::ReadWrite`, `WritePolicy::PrivateData` e `WritePolicy::CodePatch`), `Freezer` concorrente, scansione puntatori con rescan ASLR (oltre alla risoluzione di catene note e al confronto tra [due immagini](src/scan/chains.rs)), disassemblatore e assemblatore x86/x86-64 (`iced-x86`), motore Auto Assembler multi-pass con `{$lua}`→AA, allocazione/deallocazione remota e code caves ±2 GiB con guardia RIP (`crates/cheat-star-ptrace`, bloccati per syscall injection su Wine/Proton), e watchpoint hardware `DR0–DR3`.
 
 Il test delle intestazioni PE32 e PE32+ usa entrambi i binari compilati. Attivando Linux `PR_SET_CHILD_SUBREAPER` tramite `rustix` sicuro (`0` `unsafe`, `#![forbid(unsafe_code)]` intatto), i processi discendenti orfani generati nel sottoalbero avviato (come `cs-score32.exe` sotto WoW64) restano adottati da Cheat Star anziché da `systemd --user` o PID 1, mantenendo la discendenza richiesta da Yama `ptrace_scope = 1`: sia **Wine32** (`wine-11.23`) sia **Proton32** (`Proton Experimental 11.0-20261221`) sono verificati **PASS** completi (puntatore 32-bit, disassemblaggio `push ebp`, PE32 AOB, pointer scan `["cs-score32.exe"+3004]+0`, Lua live RO/RW) insieme ai corrispondenti percorsi **Wine x64** e **Proton x64**. `PR_SET_CHILD_SUBREAPER` copre soltanto il sottoalbero avviato con `--launch` o dal test: non aggira Yama per processi già avviati esternamente, namespace utente separati o processi non-dumpable. Al termine della sessione `reap_adopted` raccoglie individualmente solo gli zombie già terminati (`state == 'Z'`, `waitpid(Some(pid), NOHANG)`), senza inviare segnali né terminare processi adottati ancora attivi.
 
@@ -51,7 +51,7 @@ Le colonne confrontano i filtri di `first` e `next` con `query` sulla stessa seq
 - Gli interi con segno e le scale fisse richiedono il percorso nativo. Il percorso per intervallo usa interi senza segno. Non interpretare automaticamente uno come l’altro.
 - Il percorso nativo confronta i valori numerici esatti e i limiti inclusivi nel tipo di origine. Il percorso per intervallo segue le [regole di arrotondamento](src/scan/offline/floating.rs). Da −0 a +0 i byte cambiano e il valore numerico rimane uguale. `Changed` rileva la differenza solo nel percorso nativo.
 - La ricerca testuale nativa confronta i byte. Per confrontarla con `query` usare `case_sensitive` e la stessa codifica e lunghezza. Maschere AOB, campi di bit e filtri per variazione di una quantità specifica sono disponibili tramite `query`. Il [percorso nativo](src/scan/source.rs) separa le regioni adiacenti. La ricerca per intervallo sull’immagine può unire segmenti contigui compatibili. Nessun percorso riempie le lacune.
-- Il figlio Linux fornisce mappe reali `rw-p` per la ricerca e una pagina `r--p` per la consultazione. Il test `executable_range_uses_real_mapping_flags` controlla `+X-W` sul figlio. Le [mappe simulate](src/scan/tests.rs) coprono `rw-s`, `rwxp` e l’esclusione di `/dev/`. Una [ricerca per intervallo](src/scan/query.rs) sul processo richiede una sola mappatura ammessa e fino a 4 MiB.
+- Il figlio Linux fornisce mappe reali `rw-p` per la ricerca e una pagina `r--p` per la consultazione. Il test `executable_range_uses_real_mapping_flags` controlla `+X-W` sul figlio. Le [mappe simulate](src/scan/tests.rs) coprono `rw-s`, `rwxp` e l’esclusione di `/dev/`. Le [ricerche per intervallo](src/scan/query.rs) su processo live leggono in streaming più mappature leggibili senza il vecchio limite a singola regione da 4 MiB.
 
 ## Campione storico di terzi
 

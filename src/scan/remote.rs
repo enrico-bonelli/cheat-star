@@ -1,0 +1,607 @@
+//! Safe remote memory management (`mmap`/`munmap`/`mprotect`) and RIP-guarded
+//! code patching wired to `cheat-star-ptrace`.
+//!
+//! All `unsafe` FFI stays isolated inside `crates/cheat-star-ptrace`; this
+//! module enforces `Session`'s `AccessMode::ReadWrite` and
+//! `WritePolicy::CodePatch` opt-in policy gates, validates process identity
+//! before and after ptrace operations, and tracks session-owned allocations.
+
+use super::{AccessError, AccessMode, Session, WritePolicy};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::Mutex};
+
+/// Maximum remote allocation / protection / unmap size allowed per call (16 MiB).
+pub const MAX_REMOTE_SIZE: usize = 16 * 1024 * 1024;
+/// Maximum number of concurrent session-tracked remote allocations.
+pub const MAX_REMOTE_ALLOCATIONS: usize = 256;
+/// Maximum cumulative page-aligned bytes across active session-tracked allocations (64 MiB).
+pub const MAX_TOTAL_REMOTE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Atomic session remote allocation tracker covering both active mappings and
+/// in-flight `remote_mmap` reservations so concurrent callers cannot exceed caps.
+#[derive(Default)]
+pub(crate) struct RemoteAllocBudget {
+    pub(crate) active: BTreeMap<u64, usize>,
+    pub(crate) reserved_count: usize,
+    pub(crate) reserved_bytes: usize,
+}
+
+struct AllocationReservation<'a> {
+    budget: &'a Mutex<RemoteAllocBudget>,
+    reserved_bytes: usize,
+    committed: bool,
+}
+
+impl<'a> AllocationReservation<'a> {
+    fn acquire(budget: &'a Mutex<RemoteAllocBudget>, size: usize) -> Result<Self> {
+        let needed = size.next_multiple_of(4096);
+        let mut guard = budget.lock().unwrap_or_else(|p| p.into_inner());
+        ensure!(
+            guard.active.len().saturating_add(guard.reserved_count) < MAX_REMOTE_ALLOCATIONS,
+            "Active remote allocation count limit exceeded (max {MAX_REMOTE_ALLOCATIONS})"
+        );
+        let current_bytes: usize = guard.active.values().copied().fold(0usize, |acc, s| {
+            acc.saturating_add(s.next_multiple_of(4096))
+        });
+        ensure!(
+            current_bytes
+                .saturating_add(guard.reserved_bytes)
+                .saturating_add(needed)
+                <= MAX_TOTAL_REMOTE_BYTES,
+            "Active remote allocation byte limit exceeded (max {MAX_TOTAL_REMOTE_BYTES} bytes)"
+        );
+        guard.reserved_count = guard.reserved_count.saturating_add(1);
+        guard.reserved_bytes = guard.reserved_bytes.saturating_add(needed);
+        Ok(Self {
+            budget,
+            reserved_bytes: needed,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self, address: u64, size: usize) {
+        let mut guard = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+        guard.reserved_count = guard.reserved_count.saturating_sub(1);
+        guard.reserved_bytes = guard.reserved_bytes.saturating_sub(self.reserved_bytes);
+        guard.active.insert(address, size);
+        self.committed = true;
+    }
+}
+
+impl Drop for AllocationReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut guard = self.budget.lock().unwrap_or_else(|p| p.into_inner());
+            guard.reserved_count = guard.reserved_count.saturating_sub(1);
+            guard.reserved_bytes = guard.reserved_bytes.saturating_sub(self.reserved_bytes);
+        }
+    }
+}
+
+/// Memory protection presets for remote allocations and protection changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteProt {
+    ReadWrite,
+    ReadExec,
+    ReadWriteExec,
+}
+
+#[cfg(target_os = "linux")]
+impl RemoteProt {
+    fn to_ptrace(self) -> cheat_star_ptrace::MemProt {
+        match self {
+            Self::ReadWrite => cheat_star_ptrace::MemProt::RW,
+            Self::ReadExec => cheat_star_ptrace::MemProt::RX,
+            Self::ReadWriteExec => cheat_star_ptrace::MemProt::RWX,
+        }
+    }
+}
+
+/// Record of an allocation created in the remote target process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAllocation {
+    pub address: u64,
+    pub size: usize,
+}
+
+/// A single contiguous code patch applied atomically under Stop-All + RIP guard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardedPatch {
+    pub address: u64,
+    pub expected: Option<Vec<u8>>,
+    pub bytes: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn map_ptrace_error(err: cheat_star_ptrace::PtraceError) -> anyhow::Error {
+    use cheat_star_ptrace::PtraceError;
+    match err {
+        PtraceError::PermissionDenied => anyhow::Error::new(AccessError::Denied),
+        PtraceError::ProcessExited => anyhow::Error::new(AccessError::Closed),
+        PtraceError::ProcessReplaced => anyhow::Error::new(AccessError::Replaced),
+        PtraceError::Busy(msg) => anyhow::Error::new(AccessError::Busy(msg)),
+        PtraceError::Unsupported(msg) => anyhow::Error::new(AccessError::Unsupported(msg)),
+        PtraceError::Timeout => anyhow::Error::new(AccessError::Timeout),
+        PtraceError::StaleBytes => anyhow::Error::new(AccessError::StaleBytes),
+        PtraceError::InvalidArgument(msg) => anyhow::anyhow!(msg),
+        PtraceError::PartialWrite {
+            address,
+            written,
+            total,
+            reason,
+        } => anyhow::anyhow!("{reason}").context(AccessError::PartialWrite {
+            address,
+            written,
+            total,
+        }),
+        PtraceError::Io(io_err) => super::access::classify(io_err.into()),
+    }
+}
+
+impl Session {
+    fn require_code_patch(&self, policy: WritePolicy) -> Result<()> {
+        ensure!(self.mode == AccessMode::ReadWrite, AccessError::ReadOnly);
+        ensure!(
+            policy == WritePolicy::CodePatch,
+            "Remote memory and code-cave patching require WritePolicy::CodePatch opt-in"
+        );
+        Ok(())
+    }
+
+    fn invalidate_watch_maps(&self) {
+        if let Ok(mut guard) = self.watch_maps.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Allocate `size` bytes of `RWX` memory in the attached process (optionally
+    /// within ±2 GiB of `near` for `rel32` code caves).
+    ///
+    /// Requires `AccessMode::ReadWrite` and `WritePolicy::CodePatch`.
+    pub fn allocate_memory(&self, size: usize, near: Option<u64>) -> Result<u64> {
+        self.allocate_memory_with_prot(size, near, RemoteProt::ReadWriteExec)
+    }
+
+    /// Allocate `size` bytes with explicit [`RemoteProt`] permissions in the
+    /// attached process.
+    ///
+    /// Requires `AccessMode::ReadWrite` and `WritePolicy::CodePatch`.
+    pub fn allocate_memory_with_prot(
+        &self,
+        size: usize,
+        near: Option<u64>,
+        prot: RemoteProt,
+    ) -> Result<u64> {
+        self.allocate_memory_with_policy(size, near, prot, self.write_policy)
+    }
+
+    /// Allocate `size` bytes with explicit [`RemoteProt`] and policy override
+    /// (still requires `self.mode == AccessMode::ReadWrite` and
+    /// `policy == WritePolicy::CodePatch`).
+    pub fn allocate_memory_with_policy(
+        &self,
+        size: usize,
+        near: Option<u64>,
+        prot: RemoteProt,
+        policy: WritePolicy,
+    ) -> Result<u64> {
+        self.require_code_patch(policy)?;
+        ensure!(
+            (1..=MAX_REMOTE_SIZE).contains(&size),
+            "Remote allocation size must be 1–{MAX_REMOTE_SIZE} bytes"
+        );
+        let reservation = AllocationReservation::acquire(&self.remote_allocations, size)?;
+        self.process.check()?;
+
+        #[cfg(target_os = "linux")]
+        let address =
+            cheat_star_ptrace::remote_mmap(self.process.pid, size, near, prot.to_ptrace())
+                .map_err(map_ptrace_error)?;
+        #[cfg(not(target_os = "linux"))]
+        let address: u64 = {
+            let _ = (near, prot);
+            return Err(AccessError::Unsupported(
+                "Remote memory allocation is only supported on Linux".into(),
+            )
+            .into());
+        };
+
+        self.invalidate_watch_maps();
+        reservation.commit(address, size);
+        self.process.check()?;
+        Ok(address)
+    }
+
+    /// Unmap a remote allocation in the attached process. When `size` is `None`,
+    /// looks up the size recorded by [`Self::allocate_memory`].
+    ///
+    /// Refuses with [`AccessError::Busy`] if any stopped thread's `RIP` lies
+    /// inside the target region.
+    pub fn free_memory(&self, address: u64, size: Option<usize>) -> Result<()> {
+        self.free_memory_with_policy(address, size, self.write_policy)
+    }
+
+    /// Unmap a remote allocation with an explicit policy override.
+    pub fn free_memory_with_policy(
+        &self,
+        address: u64,
+        size: Option<usize>,
+        policy: WritePolicy,
+    ) -> Result<()> {
+        self.require_code_patch(policy)?;
+        ensure!(address != 0, "Remote deallocation address must be non-zero");
+        let resolved_size = match size {
+            Some(s) => {
+                ensure!(
+                    (1..=MAX_REMOTE_SIZE).contains(&s),
+                    "Remote deallocation size must be 1–{MAX_REMOTE_SIZE} bytes"
+                );
+                s
+            }
+            None => self
+                .remote_allocations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .active
+                .get(&address)
+                .copied()
+                .with_context(|| {
+                    format!(
+                        "Unknown remote allocation at {address:X}; pass an explicit size to free it"
+                    )
+                })?,
+        };
+        self.process.check()?;
+
+        #[cfg(target_os = "linux")]
+        cheat_star_ptrace::remote_munmap(self.process.pid, address, resolved_size)
+            .map_err(map_ptrace_error)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = resolved_size;
+            return Err(AccessError::Unsupported(
+                "Remote memory deallocation is only supported on Linux".into(),
+            )
+            .into());
+        }
+
+        self.invalidate_watch_maps();
+        self.remote_allocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active
+            .remove(&address);
+        let pruned: Vec<String> = {
+            let mut named = self
+                .named_allocations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let keys: Vec<String> = named
+                .iter()
+                .filter(|&(_, alloc)| alloc.address == address)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in &keys {
+                named.remove(key);
+            }
+            keys
+        };
+        if !pruned.is_empty() {
+            self.freed_named_allocations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(pruned);
+        }
+        self.process.check()?;
+        Ok(())
+    }
+
+    /// Change memory protection on `[address, address + size)` in the attached
+    /// process.
+    ///
+    /// Requires `AccessMode::ReadWrite` and `WritePolicy::CodePatch`.
+    pub fn protect_memory(&self, address: u64, size: usize, prot: RemoteProt) -> Result<()> {
+        self.protect_memory_with_policy(address, size, prot, self.write_policy)
+    }
+
+    /// Change memory protection with an explicit policy override.
+    pub fn protect_memory_with_policy(
+        &self,
+        address: u64,
+        size: usize,
+        prot: RemoteProt,
+        policy: WritePolicy,
+    ) -> Result<()> {
+        self.require_code_patch(policy)?;
+        ensure!(address != 0, "Remote mprotect address must be non-zero");
+        ensure!(
+            (1..=MAX_REMOTE_SIZE).contains(&size),
+            "Remote mprotect size must be 1–{MAX_REMOTE_SIZE} bytes"
+        );
+        self.process.check()?;
+
+        #[cfg(target_os = "linux")]
+        cheat_star_ptrace::remote_mprotect(self.process.pid, address, size, prot.to_ptrace())
+            .map_err(map_ptrace_error)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = prot;
+            return Err(AccessError::Unsupported(
+                "Remote memory protection change is only supported on Linux".into(),
+            )
+            .into());
+        }
+
+        self.invalidate_watch_maps();
+        self.process.check()?;
+        Ok(())
+    }
+
+    /// Atomically apply one or more code patches under Stop-All + RIP guard.
+    ///
+    /// Every patch span must lie inside a private mapping allowed by
+    /// [`WritePolicy::CodePatch`], and no thread's `RIP` may fall inside any
+    /// patch span or `guarded_ranges`.
+    pub fn guarded_code_patch(
+        &self,
+        patches: &[GuardedPatch],
+        guarded_ranges: &[(u64, u64)],
+    ) -> Result<()> {
+        self.guarded_code_patch_with_policy(patches, guarded_ranges, self.write_policy)
+    }
+
+    /// Atomically apply code patches under Stop-All + RIP guard with an
+    /// explicit policy override.
+    pub fn guarded_code_patch_with_policy(
+        &self,
+        patches: &[GuardedPatch],
+        guarded_ranges: &[(u64, u64)],
+        policy: WritePolicy,
+    ) -> Result<()> {
+        self.require_code_patch(policy)?;
+        ensure!(!patches.is_empty(), "Patches must not be empty");
+        self.process.check()?;
+
+        let maps = self.process.maps()?;
+        let ranges = super::writable_ranges(&maps, policy);
+        for patch in patches {
+            ensure!(
+                !patch.bytes.is_empty() && patch.bytes.len() <= super::MAX_WRITE,
+                "Patch size must be 1–{} bytes",
+                super::MAX_WRITE
+            );
+            let end = patch
+                .address
+                .checked_add(patch.bytes.len() as u64)
+                .context("Address overflow")?;
+            let index = ranges.partition_point(|r| r.end <= patch.address);
+            ensure!(
+                patch.address != 0
+                    && ranges
+                        .get(index)
+                        .is_some_and(|r| r.start <= patch.address && end <= r.end),
+                AccessError::Missing(patch.address)
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let ptrace_patches: Vec<cheat_star_ptrace::CodePatch> = patches
+                .iter()
+                .map(|p| cheat_star_ptrace::CodePatch {
+                    address: p.address,
+                    expected: p.expected.clone(),
+                    bytes: p.bytes.clone(),
+                })
+                .collect();
+            cheat_star_ptrace::guarded_code_patch(
+                self.process.pid,
+                &ptrace_patches,
+                guarded_ranges,
+            )
+            .map_err(map_ptrace_error)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = guarded_ranges;
+            anyhow::bail!(AccessError::Unsupported(
+                "RIP-guarded code patching is only supported on Linux".into()
+            ));
+        }
+
+        self.process.check()?;
+        Ok(())
+    }
+
+    /// Look up a session-tracked Auto Assembler named allocation (case-insensitive).
+    pub fn named_allocation(&self, name: &str) -> Option<RemoteAllocation> {
+        let key = name.trim().to_ascii_lowercase();
+        self.named_allocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .copied()
+    }
+
+    /// Record a named Auto Assembler allocation on this session so a subsequent
+    /// `[DISABLE]` / `dealloc(name)` call can resolve its address and size.
+    pub fn record_named_allocation(&self, name: &str, address: u64, size: usize) {
+        let key = name.trim().to_ascii_lowercase();
+        self.freed_named_allocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+        self.named_allocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, RemoteAllocation { address, size });
+    }
+
+    /// Remove and return a named Auto Assembler allocation from this session,
+    /// recording the name as previously freed so `[DISABLE]` retries after
+    /// `Busy` stay idempotent without silently ignoring typos.
+    pub fn remove_named_allocation(&self, name: &str) -> Option<RemoteAllocation> {
+        let key = name.trim().to_ascii_lowercase();
+        let removed = self
+            .named_allocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+        if removed.is_some() {
+            self.freed_named_allocations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key);
+        }
+        removed
+    }
+
+    /// Return whether `name` was previously allocated and then freed on this session.
+    pub fn was_named_allocation_freed(&self, name: &str) -> bool {
+        let key = name.trim().to_ascii_lowercase();
+        self.freed_named_allocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&key)
+    }
+
+    /// Return whether `address` is currently an active tracked remote allocation.
+    pub fn has_remote_allocation(&self, address: u64) -> bool {
+        self.remote_allocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active
+            .contains_key(&address)
+    }
+
+    /// Return all currently tracked remote allocations owned by this session.
+    pub fn remote_allocations(&self) -> Vec<RemoteAllocation> {
+        self.remote_allocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active
+            .iter()
+            .map(|(&address, &size)| RemoteAllocation { address, size })
+            .collect()
+    }
+
+    /// Return all currently tracked named Auto Assembler allocations on this session.
+    pub fn named_allocations(&self) -> Vec<(String, RemoteAllocation)> {
+        self.named_allocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn maps_process_replaced_to_access_error_replaced() {
+        let err = map_ptrace_error(cheat_star_ptrace::PtraceError::ProcessReplaced);
+        assert_eq!(
+            err.downcast_ref::<AccessError>(),
+            Some(&AccessError::Replaced)
+        );
+    }
+
+    #[test]
+    fn reservation_releases_on_drop_and_prevents_concurrent_cap_overshoot() {
+        let budget = Arc::new(Mutex::new(RemoteAllocBudget::default()));
+        // Pre-fill 3 x 16 MiB = 48 MiB active, leaving room for exactly one more 16 MiB chunk.
+        for i in 0..3u64 {
+            let r = AllocationReservation::acquire(&budget, MAX_REMOTE_SIZE).unwrap();
+            r.commit(0x1000_0000 + i * 0x0200_0000, MAX_REMOTE_SIZE);
+        }
+
+        // Dropping an uncommitted reservation releases its reserved count and bytes.
+        {
+            let _dropped = AllocationReservation::acquire(&budget, MAX_REMOTE_SIZE).unwrap();
+            let guard = budget.lock().unwrap();
+            assert_eq!(guard.reserved_count, 1);
+            assert_eq!(guard.reserved_bytes, MAX_REMOTE_SIZE);
+        }
+        {
+            let guard = budget.lock().unwrap();
+            assert_eq!(guard.reserved_count, 0);
+            assert_eq!(guard.reserved_bytes, 0);
+        }
+
+        // Two concurrent threads race for the last 16 MiB slot: strictly one succeeds.
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for idx in 0..2u64 {
+            let b = Arc::clone(&budget);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                match AllocationReservation::acquire(&b, MAX_REMOTE_SIZE) {
+                    Ok(res) => {
+                        std::thread::yield_now();
+                        res.commit(0x5000_0000 + idx * 0x0200_0000, MAX_REMOTE_SIZE);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }));
+        }
+        let successes = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&ok| ok)
+            .count();
+        assert_eq!(
+            successes, 1,
+            "exactly one thread must fit in remaining budget"
+        );
+        let guard = budget.lock().unwrap();
+        assert_eq!(guard.reserved_count, 0);
+        assert_eq!(guard.reserved_bytes, 0);
+        assert_eq!(guard.active.len(), 4);
+        let total_bytes: usize = guard.active.values().sum();
+        assert_eq!(total_bytes, MAX_TOTAL_REMOTE_BYTES);
+    }
+
+    #[test]
+    fn reservation_enforces_concurrent_allocation_count_limit() {
+        let budget = Arc::new(Mutex::new(RemoteAllocBudget::default()));
+        for i in 0..(MAX_REMOTE_ALLOCATIONS - 1) {
+            let r = AllocationReservation::acquire(&budget, 4096).unwrap();
+            r.commit(0x1000_0000 + (i as u64) * 0x1000, 4096);
+        }
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for idx in 0..2u64 {
+            let b = Arc::clone(&budget);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                match AllocationReservation::acquire(&b, 4096) {
+                    Ok(res) => {
+                        std::thread::yield_now();
+                        res.commit(0x8000_0000 + idx * 0x1000, 4096);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }));
+        }
+        let successes = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&ok| ok)
+            .count();
+        assert_eq!(successes, 1);
+        let guard = budget.lock().unwrap();
+        assert_eq!(guard.active.len(), MAX_REMOTE_ALLOCATIONS);
+        assert_eq!(guard.reserved_count, 0);
+    }
+}

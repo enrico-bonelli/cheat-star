@@ -1820,3 +1820,137 @@ fn cli_assemble_and_auto_assemble_work_on_image_and_live_process() {
     assert_eq!(rw.call(json!({"op":"quit"})), json!({"quit":true}));
     rw.finish();
 }
+
+#[test]
+fn cli_alloc_dealloc_code_cave_and_watchpoint_commands() {
+    // 1. Offline image rejects alloc and watch_start with code "unsupported".
+    let mut img_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    img_cmd.args(["--session", "--image", "tests/fixtures/bytes.json"]);
+    let img_replies = replay(
+        img_cmd,
+        vec![
+            json!({"op":"alloc","size":4096,"allow_code_patch":true}),
+            json!({"op":"watch_start","address":0x1000,"kind":"write","size":4}),
+            json!({"op":"quit"}),
+        ],
+    );
+    assert_eq!(img_replies[0]["code"], "unsupported", "{img_replies:?}");
+    assert_eq!(img_replies[1]["code"], "unsupported", "{img_replies:?}");
+
+    // 2. Live read-only session rejects alloc/dealloc with code "read_only" while watch_start works.
+    let mut ro_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    ro_cmd.args([
+        "--session",
+        "--launch",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut ro = Interactive::start(ro_cmd);
+    let ro_alloc = ro.call(json!({"op":"alloc","size":4096,"allow_code_patch":true}));
+    assert_eq!(ro_alloc["code"], "read_only", "{ro_alloc}");
+    let ro_dealloc = ro.call(json!({"op":"dealloc","address":0x1000,"allow_code_patch":true}));
+    assert_eq!(ro_dealloc["code"], "read_only", "{ro_dealloc}");
+
+    let score_scan = ro.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let ro_score = score_scan["rows"][0]["address"].as_u64().unwrap();
+    let ws = ro.call(json!({"op":"watch_start","address":ro_score,"kind":"write","size":4}));
+    assert_eq!(ws["active"], true, "{ws}");
+    let ws_dup = ro.call(json!({"op":"watch_start","address":ro_score,"kind":"write","size":4}));
+    assert_eq!(ws_dup["code"], "busy", "{ws_dup}");
+    let wh = ro.call(json!({"op":"watch_hits"}));
+    assert_eq!(wh["active"], true, "{wh}");
+    let wstop = ro.call(json!({"op":"watch_stop"}));
+    assert_eq!(wstop["active"], false, "{wstop}");
+    assert_eq!(ro.call(json!({"op":"quit"})), json!({"quit":true}));
+    ro.finish();
+
+    // 3. Live writable session: alloc/dealloc, multi-call AA code cave [ENABLE]/[DISABLE], and watchpoint mutual exclusion.
+    let mut rw_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    rw_cmd.args([
+        "--session",
+        "--allow-write",
+        "--launch",
+        "--",
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]);
+    let mut rw = Interactive::start(rw_cmd);
+
+    // alloc without allow_code_patch is rejected.
+    let no_opt = rw.call(json!({"op":"alloc","size":4096}));
+    assert!(no_opt["error"].is_string(), "{no_opt}");
+
+    // alloc with allow_code_patch: true succeeds, accepts writes, and dealloc without size frees it.
+    let allocated = rw.call(json!({"op":"alloc","size":4096,"allow_code_patch":true}));
+    let alloc_addr = allocated["address"].as_u64().expect("expected address");
+    assert_eq!(allocated["size"], 4096);
+    let freed = rw.call(json!({"op":"dealloc","address":alloc_addr,"allow_code_patch":true}));
+    assert_eq!(freed["freed"], true, "{freed}");
+
+    // Multi-call AA code cave [ENABLE] -> [DISABLE] via session allocation store.
+    let aob = rw.call(json!({
+        "op": "aob_module",
+        "module": "cheat-star-fixture",
+        "pattern": "C3",
+        "protection": "+X"
+    }));
+    let code_addr = aob["matches"][0]["address"].as_u64().unwrap();
+    let dis = rw.call(json!({"op":"disassemble","address":code_addr,"count":6}));
+    let first_bytes: Vec<u8> = dis["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|i| {
+            i["bytes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b.as_u64().unwrap() as u8)
+        })
+        .take(5)
+        .collect();
+    let orig_hex: String = first_bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cave_script = format!(
+        "[ENABLE]\nalloc(cave, 2048, {code_addr:X})\nlabel(ret_site)\nassert({code_addr:X}, {orig_hex})\ncave:\n  nop\n  jmp ret_site\n{code_addr:X}:\n  jmp cave\nret_site:\n[DISABLE]\n{code_addr:X}:\n  db {orig_hex}\ndealloc(cave)\n"
+    );
+    let chk = rw.call(json!({
+        "op": "auto_assemble_check",
+        "script": cave_script,
+        "enable": true,
+        "allow_code_patch": true,
+    }));
+    assert_eq!(chk["ok"], true, "{chk}");
+    let en = rw.call(json!({
+        "op": "auto_assemble",
+        "script": cave_script,
+        "enable": true,
+        "allow_code_patch": true,
+    }));
+    assert!(
+        en["allocations"]["cave"][0].as_u64().is_some(),
+        "expected cave allocation in {en}"
+    );
+    let dis_reply = rw.call(json!({
+        "op": "auto_assemble",
+        "script": cave_script,
+        "enable": false,
+        "allow_code_patch": true,
+    }));
+    assert_eq!(dis_reply["deallocated"], json!(["cave"]), "{dis_reply}");
+
+    // Mutual exclusion: alloc returns code "busy" while watch_start is active.
+    let score_scan = rw.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let rw_score = score_scan["rows"][0]["address"].as_u64().unwrap();
+    let ws = rw.call(json!({"op":"watch_start","address":rw_score,"kind":"write","size":4}));
+    assert_eq!(ws["active"], true, "{ws}");
+    let busy_alloc = rw.call(json!({"op":"alloc","size":4096,"allow_code_patch":true}));
+    assert_eq!(busy_alloc["code"], "busy", "{busy_alloc}");
+    let wstop = rw.call(json!({"op":"watch_stop"}));
+    assert_eq!(wstop["active"], false, "{wstop}");
+
+    assert_eq!(rw.call(json!({"op":"quit"})), json!({"quit":true}));
+    rw.finish();
+}

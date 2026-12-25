@@ -105,6 +105,10 @@ pub fn engine(error: &anyhow::Error) -> String {
             Ambiguous(name) => format!("Modulo ambiguo · {name}"),
             Cancelled => "Scansione annullata".into(),
             ReadOnly => "Sessione in sola lettura. Abilita esplicitamente le scritture.".into(),
+            Busy(msg) => format!("Processo occupato: {}", diagnostic(msg)),
+            Unsupported(msg) => format!("Operazione non supportata: {}", diagnostic(msg)),
+            StaleBytes => "I byte in memoria non corrispondono a quelli attesi".into(),
+            Timeout => "Tempo scaduto in attesa del fermo del thread".into(),
             PartialWrite {
                 address,
                 written,

@@ -3264,3 +3264,655 @@ print('patched-via-lua')
     assert_eq!(t.send("CALL_BONUS 41"), "42");
     t.quit();
 }
+
+fn maps_contains_addr(pid: u32, addr: u64) -> bool {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        line.split_whitespace()
+            .next()
+            .and_then(|span| span.split_once('-'))
+            .and_then(|(s, e)| {
+                Some((
+                    u64::from_str_radix(s, 16).ok()?,
+                    u64::from_str_radix(e, 16).ok()?,
+                ))
+            })
+            .is_some_and(|(s, e)| addr >= s && addr < e)
+    })
+}
+
+fn count_rwxp_mappings(pid: u32) -> usize {
+    std::fs::read_to_string(format!("/proc/{pid}/maps"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.split_whitespace().nth(1) == Some("rwxp"))
+        .count()
+}
+
+fn build_bonus_cave_script(session: &cheat_star::scan::Session, bonus_fn: u64) -> String {
+    let insns = session.disassemble(bonus_fn, 8).unwrap();
+    let mut covered = Vec::new();
+    let mut hook_len = 0usize;
+    for insn in &insns {
+        assert!(insn.valid, "invalid prologue instruction: {insn:?}");
+        covered.push(insn.clone());
+        hook_len += insn.bytes.len();
+        if hook_len >= 5 {
+            break;
+        }
+    }
+    assert!(hook_len >= 5, "compute_bonus too short to hook: {insns:?}");
+    let orig_hex: String = covered
+        .iter()
+        .flat_map(|i| i.bytes.iter())
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let reasm_lines: String = covered
+        .iter()
+        .map(|i| format!("  reassemble({:X})\n", i.address))
+        .collect();
+    let nops = "  nop\n".repeat(hook_len - 5);
+    format!(
+        r#"[ENABLE]
+alloc(newmem, 2048, {bonus_fn:X})
+label(returnhere)
+assert({bonus_fn:X}, {orig_hex})
+
+newmem:
+  mov edi, #100
+{reasm_lines}  jmp returnhere
+
+{bonus_fn:X}:
+  jmp newmem
+{nops}returnhere:
+
+[DISABLE]
+{bonus_fn:X}:
+  db {orig_hex}
+dealloc(newmem)
+"#
+    )
+}
+
+#[test]
+fn live_aa_code_cave_injection_enable_disable_and_dry_run() {
+    let mut t = Target::start();
+    let pid = t.child.id();
+    let bonus_fn = t.fields["bonus_fn"];
+    assert_eq!(t.send("CALL_BONUS 41"), "42");
+    // Keep a second background thread actively running during Stop-All + RIP-guarded patching.
+    assert_eq!(t.send("DECAY"), "OK");
+
+    let session = Process::by_pid(pid)
+        .unwrap()
+        .attach_writable_with_policy(cheat_star::scan::WritePolicy::CodePatch)
+        .unwrap();
+    let script = build_bonus_cave_script(&session, bonus_fn);
+    let mut syms = BTreeMap::new();
+
+    // 1. Dry-run autoAssembleCheck MUST have zero side effects (no new mappings, no patch).
+    let rwx_before = count_rwxp_mappings(pid);
+    let check = cheat_star::compat::check_aa_script_session(
+        &session,
+        &script,
+        true,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &syms,
+    );
+    assert!(check.ok, "dry-run check failed: {:?}", check.error);
+    assert_eq!(check.patches.len(), 2);
+    assert_eq!(count_rwxp_mappings(pid), rwx_before);
+    assert!(session.named_allocation("newmem").is_none());
+    assert_eq!(t.send("CALL_BONUS 41"), "42");
+
+    // 2. [ENABLE] allocates cave near bonus_fn, writes cave FIRST, then RIP-guards hook.
+    let enabled = cheat_star::compat::run_aa_script_session(
+        &session,
+        &script,
+        true,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &mut syms,
+    )
+    .unwrap();
+    let &(cave_addr, cave_size) = enabled.allocations.get("newmem").expect("missing newmem");
+    assert_eq!(cave_size, 2048);
+    assert!(
+        cave_addr.abs_diff(bonus_fn) < i32::MAX as u64,
+        "cave {cave_addr:#x} not within ±2 GiB of {bonus_fn:#x}"
+    );
+    assert!(
+        maps_contains_addr(pid, cave_addr),
+        "cave {cave_addr:#x} must be mapped in /proc/{pid}/maps"
+    );
+    assert_eq!(t.send("CALL_BONUS 41"), "101");
+
+    // 3. [DISABLE] restores hook bytes FIRST, then unmaps cave cleanly.
+    let disabled = cheat_star::compat::run_aa_script_session(
+        &session,
+        &script,
+        false,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &mut syms,
+    )
+    .unwrap();
+    assert_eq!(disabled.deallocated, vec!["newmem"]);
+    assert!(
+        !maps_contains_addr(pid, cave_addr),
+        "cave {cave_addr:#x} must be unmapped after [DISABLE]"
+    );
+    assert!(session.named_allocation("newmem").is_none());
+    assert_eq!(t.send("CALL_BONUS 41"), "42");
+
+    assert_eq!(t.send("STOP_DECAY"), "OK");
+    t.quit();
+}
+
+#[test]
+fn live_aa_enable_rollback_deallocates_cave_on_mid_script_failure() {
+    let t = Target::start();
+    let pid = t.child.id();
+    let bonus_fn = t.fields["bonus_fn"];
+    let session = Process::by_pid(pid)
+        .unwrap()
+        .attach_writable_with_policy(cheat_star::scan::WritePolicy::CodePatch)
+        .unwrap();
+
+    let rwx_before = count_rwxp_mappings(pid);
+    let failing_script = format!(
+        r#"[ENABLE]
+alloc(leakcheck, 4096, {bonus_fn:X})
+assert({bonus_fn:X}, FF FF FF FF)
+leakcheck:
+  nop
+"#
+    );
+    let mut syms = BTreeMap::new();
+    let err = cheat_star::compat::run_aa_script_session(
+        &session,
+        &failing_script,
+        true,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &mut syms,
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("assert mismatch"), "{err:#}");
+    assert_eq!(
+        count_rwxp_mappings(pid),
+        rwx_before,
+        "failed [ENABLE] leaked an rwxp mapping"
+    );
+    assert!(session.named_allocation("leakcheck").is_none());
+    assert!(session.remote_allocations().is_empty());
+    t.quit();
+}
+
+#[test]
+fn live_lua_allocate_memory_dealloc_code_cave_and_read_only_rejection() {
+    let mut t = Target::start();
+    let pid = t.child.id();
+    let bonus_fn = t.fields["bonus_fn"];
+    let score = t.fields["score"];
+
+    // 1. Read-only live session rejects allocateMemory and deAlloc with read_only.
+    let ro = t.session();
+    let ro_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+local ok1, err1 = pcall(allocateMemory, 4096)
+assert(not ok1 and tostring(err1):find('read_only'), 'expected read_only, got: ' .. tostring(err1))
+local ok2, err2 = pcall(deAlloc, 0x{score:X})
+assert(not ok2 and tostring(err2):find('read_only'), 'expected read_only, got: ' .. tostring(err2))
+print('ro-alloc-blocked')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let ro_run = ro_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&ro),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ro_run.output, ["ro-alloc-blocked"]);
+
+    // 2. Writable PrivateData session rejects allocateMemory (requires CodePatch).
+    let rw_priv = Process::by_pid(pid).unwrap().attach_writable().unwrap();
+    let priv_table = Table::parse(
+        r#"<CheatTable><LuaScript><![CDATA[
+local ok, err = pcall(allocateMemory, 4096)
+assert(not ok and tostring(err):find('CodePatch'), 'expected CodePatch error, got: ' .. tostring(err))
+print('priv-blocked')
+]]></LuaScript></CheatTable>"#
+            .into(),
+    )
+    .unwrap();
+    let priv_run = priv_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&rw_priv),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(priv_run.output, ["priv-blocked"]);
+
+    // 3. Writable CodePatch session: allocateMemory/deAlloc + autoAssemble code cave!
+    let rw_code = Process::by_pid(pid)
+        .unwrap()
+        .attach_writable_with_policy(cheat_star::scan::WritePolicy::CodePatch)
+        .unwrap();
+    let cave_script = build_bonus_cave_script(&rw_code, bonus_fn);
+    let rwx_before = count_rwxp_mappings(pid);
+    let code_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+local mem = allocateMemory(4096, 0x{bonus_fn:X})
+assert(type(mem) == 'number' and mem > 0)
+writeInteger(mem, 123456)
+assert(readInteger(mem) == 123456)
+assert(deAlloc(mem) == true)
+
+local script = [===[{cave_script}]===]
+local chk, cerr = autoAssembleCheck(script, true)
+assert(chk == true, tostring(cerr))
+local ok, info = autoAssemble(script)
+assert(ok == true and type(info) == 'table' and info.allocs.newmem ~= nil, tostring(info))
+print(string.format('cave=%X', info.allocs.newmem.address))
+local dok, derr = autoAssemble(script, info)
+assert(dok == true, tostring(derr))
+print('lua-cave-ok')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let run = code_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&rw_code),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output.len(), 2, "{:?}", run.output);
+    assert_eq!(run.output[1], "lua-cave-ok");
+    let cave_hex = run.output[0].strip_prefix("cave=").unwrap();
+    let cave_addr = u64::from_str_radix(cave_hex, 16).unwrap();
+    assert!(!maps_contains_addr(pid, cave_addr));
+    assert_eq!(count_rwxp_mappings(pid), rwx_before);
+    assert_eq!(t.send("CALL_BONUS 41"), "42");
+
+    t.quit();
+}
+
+#[test]
+fn live_watch_access_captures_main_and_newly_spawned_threads() {
+    let mut t = Target::start();
+    let pid = t.child.id();
+    let score = t.fields["score"];
+    let session = t.session();
+
+    // 1. Write watchpoint: captures main thread (TOUCH) AND newly cloned thread (SPAWN_WRITER).
+    let mut watcher = session
+        .watch_access(score, cheat_star::scan::WatchAccess::Write, 4)
+        .unwrap();
+    assert_eq!(t.send("TOUCH"), "OK");
+    assert_eq!(t.send("TOUCH"), "OK");
+    assert_eq!(t.send("SPAWN_WRITER"), "OK");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let report = loop {
+        let rep = watcher.hits();
+        if rep.total_hits >= 5
+            && rep.hits.iter().any(|h| h.last_tid == pid)
+            && rep.hits.iter().any(|h| h.last_tid != pid)
+        {
+            break rep;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected main + spawned thread write hits, got: {rep:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(report.active);
+    assert!(report.error.is_none(), "{report:?}");
+    assert!(report.hits.len() >= 2, "expected distinct RIPs: {report:?}");
+    for hit in &report.hits {
+        assert!(
+            hit.instruction_address < hit.rip,
+            "expected preceding instruction address < trap RIP: {hit:?}"
+        );
+        assert!(!hit.instruction.is_empty(), "empty instruction: {hit:?}");
+        assert!(
+            hit.module_offset
+                .as_deref()
+                .is_some_and(|m| m.contains("cheat-star-fixture")),
+            "expected fixture module offset: {hit:?}"
+        );
+        assert_eq!(hit.registers.rip, hit.rip);
+        assert_ne!(hit.registers.rsp, 0);
+    }
+
+    watcher.stop().unwrap();
+    let stopped = watcher.hits();
+    assert!(!stopped.active);
+
+    // Target continues executing cleanly after detach.
+    let before_touch: i32 = t.send("READ score").parse().unwrap();
+    assert_eq!(t.send("TOUCH"), "OK");
+    let after_touch: i32 = t.send("READ score").parse().unwrap();
+    assert_eq!(after_touch, before_touch + 1);
+
+    // 2. ReadWrite watchpoint captures read-only access (READ score).
+    let mut rw_watcher = session
+        .watch_access(score, cheat_star::scan::WatchAccess::ReadWrite, 4)
+        .unwrap();
+    let _ = t.send("READ score");
+    let rw_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let rw_report = loop {
+        let rep = rw_watcher.hits();
+        if rep.total_hits >= 1 {
+            break rep;
+        }
+        assert!(
+            std::time::Instant::now() < rw_deadline,
+            "expected ReadWrite hit on READ score: {rep:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(!rw_report.hits.is_empty());
+    assert!(!rw_report.hits[0].instruction.is_empty());
+    rw_watcher.stop().unwrap();
+
+    t.quit();
+}
+
+#[test]
+fn live_mutual_exclusion_between_watch_access_and_remote_alloc() {
+    let mut t = Target::start();
+    let pid = t.child.id();
+    let score = t.fields["score"];
+    let session = Process::by_pid(pid)
+        .unwrap()
+        .attach_writable_with_policy(cheat_star::scan::WritePolicy::CodePatch)
+        .unwrap();
+
+    let mut watcher = session
+        .watch_access(score, cheat_star::scan::WatchAccess::Write, 4)
+        .unwrap();
+
+    // Remote mmap MUST fail with AccessError::Busy while watcher holds PidGuard.
+    let err = session.allocate_memory(4096, None).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<AccessError>(),
+            Some(AccessError::Busy(_))
+        ),
+        "expected Busy while watch_access active, got: {err:#}"
+    );
+
+    // Watcher remains completely undisturbed and continues recording hits.
+    assert_eq!(t.send("TOUCH"), "OK");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let rep = watcher.hits();
+        if rep.total_hits >= 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "watcher was disturbed after Busy rejection: {rep:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // After stopping watcher, allocate_memory and free_memory succeed cleanly.
+    watcher.stop().unwrap();
+    let addr = session.allocate_memory(4096, None).unwrap();
+    assert!(maps_contains_addr(pid, addr));
+    session.free_memory(addr, None).unwrap();
+    assert!(!maps_contains_addr(pid, addr));
+
+    t.quit();
+}
+
+#[test]
+fn live_remote_allocation_budget_pruning_and_busy_disable_retry() {
+    let t = Target::start();
+    let pid = t.child.id();
+    let score = t.fields["score"];
+    let session = Process::by_pid(pid)
+        .unwrap()
+        .attach_writable_with_policy(cheat_star::scan::WritePolicy::CodePatch)
+        .unwrap();
+
+    // 1. Cumulative byte cap (64 MiB): 4 x 16 MiB succeeds, 5th fails, freeing one allows allocating again.
+    let chunk = cheat_star::scan::MAX_REMOTE_SIZE;
+    let mut blocks = Vec::new();
+    for _ in 0..4 {
+        blocks.push(session.allocate_memory(chunk, None).unwrap());
+    }
+    let cap_err = session.allocate_memory(4096, None).unwrap_err();
+    assert!(
+        format!("{cap_err:#}").contains("byte limit"),
+        "expected byte limit error, got: {cap_err:#}"
+    );
+    session.free_memory(blocks.pop().unwrap(), None).unwrap();
+    let recovered = session.allocate_memory(4096, None).unwrap();
+    session.free_memory(recovered, None).unwrap();
+    for addr in blocks {
+        session.free_memory(addr, None).unwrap();
+    }
+    assert!(session.remote_allocations().is_empty());
+
+    // 2. Direct free_memory prunes matching named_allocations.
+    let mut syms = BTreeMap::new();
+    let script = "[ENABLE]\nalloc(pruneme, 4096)\npruneme:\n  nop\n[DISABLE]\ndealloc(pruneme)\n";
+    let enabled = cheat_star::compat::run_aa_script_session(
+        &session,
+        script,
+        true,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &mut syms,
+    )
+    .unwrap();
+    let (pruned_addr, _) = enabled.allocations["pruneme"];
+    assert!(session.named_allocation("pruneme").is_some());
+    session.free_memory(pruned_addr, None).unwrap();
+    assert!(
+        session.named_allocation("pruneme").is_none(),
+        "free_memory must prune stale named_allocations entry"
+    );
+
+    // 3. Busy during [DISABLE] dealloc preserves cave tracking so retrying [DISABLE] succeeds cleanly.
+    let two_cave = r#"[ENABLE]
+alloc(cave1, 4096)
+alloc(cave2, 4096)
+cave1:
+  nop
+cave2:
+  nop
+[DISABLE]
+dealloc(cave1)
+dealloc(cave2)
+"#;
+    let en2 = cheat_star::compat::run_aa_script_session(
+        &session,
+        two_cave,
+        true,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &mut syms,
+    )
+    .unwrap();
+    let (c1, _) = en2.allocations["cave1"];
+    let (c2, _) = en2.allocations["cave2"];
+    assert!(maps_contains_addr(pid, c1) && maps_contains_addr(pid, c2));
+
+    // Hold PidGuard via watch_access so [DISABLE]'s dealloc returns Busy.
+    let mut watcher = session
+        .watch_access(score, cheat_star::scan::WatchAccess::Write, 4)
+        .unwrap();
+    let busy_err = cheat_star::compat::run_aa_script_session(
+        &session,
+        two_cave,
+        false,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &mut syms,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            busy_err.downcast_ref::<AccessError>(),
+            Some(AccessError::Busy(_))
+        ),
+        "expected Busy on [DISABLE] dealloc while watcher active, got: {busy_err:#}"
+    );
+    // Both caves remain tracked and mapped after Busy.
+    assert!(session.named_allocation("cave1").is_some());
+    assert!(session.named_allocation("cave2").is_some());
+    assert!(maps_contains_addr(pid, c1) && maps_contains_addr(pid, c2));
+    watcher.stop().unwrap();
+
+    // Free cave1 directly, then retry [DISABLE]: cave1 is skipped without double-munmap and cave2 is freed!
+    session.free_memory(c1, None).unwrap();
+    let dis2 = cheat_star::compat::run_aa_script_session(
+        &session,
+        two_cave,
+        false,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &mut syms,
+    )
+    .unwrap();
+    assert_eq!(dis2.deallocated, vec!["cave2"]);
+    assert!(!maps_contains_addr(pid, c1) && !maps_contains_addr(pid, c2));
+    assert!(session.remote_allocations().is_empty());
+
+    // 4. Lua autoAssemble(script, disableInfo) also prunes disableInfo.allocs and avoids double-munmap.
+    let lua_retry = Table::parse(
+        r#"<CheatTable><LuaScript><![CDATA[
+local script = [[
+[ENABLE]
+alloc(lcave1, 4096)
+alloc(lcave2, 4096)
+lcave1:
+  nop
+lcave2:
+  nop
+[DISABLE]
+dealloc(lcave1)
+dealloc(lcave2)
+]]
+local ok, info = autoAssemble(script)
+assert(ok and info.allocs.lcave1 and info.allocs.lcave2)
+assert(deAlloc(info.allocs.lcave1.address) == true)
+-- Retrying disable via disableInfo must skip already-freed lcave1 and free lcave2 cleanly.
+local dok, derr = autoAssemble(script, info)
+assert(dok == true, tostring(derr))
+assert(info.allocs.lcave2 == nil)
+print('lua-retry-ok')
+]]></LuaScript></CheatTable>"#
+            .into(),
+    )
+    .unwrap();
+    let lua_run = lua_retry
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&session),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(lua_run.output, ["lua-retry-ok"]);
+    assert!(session.remote_allocations().is_empty());
+
+    // 5. Unknown/typo dealloc(name) fails with an explicit error (both Session AA and Lua AA).
+    let typo_script = "[DISABLE]\ndealloc(nonexistent_typo)\n";
+    let typo_err = cheat_star::compat::run_aa_script_session(
+        &session,
+        typo_script,
+        false,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &mut syms,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{typo_err:#}").contains("Unknown allocation 'nonexistent_typo' for dealloc"),
+        "expected unknown allocation error, got: {typo_err:#}"
+    );
+    let lua_typo = Table::parse(
+        r#"<CheatTable><LuaScript><![CDATA[
+local ok, err = autoAssemble("[DISABLE]\ndealloc(nonexistent_typo)\n", {})
+assert(not ok and tostring(err):find("Unknown allocation 'nonexistent_typo' for dealloc", 1, true),
+    'expected unknown allocation error, got: ' .. tostring(err))
+print('lua-typo-rejected')
+]]></LuaScript></CheatTable>"#
+            .into(),
+    )
+    .unwrap();
+    let lua_typo_run = lua_typo
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&session),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(lua_typo_run.output, ["lua-typo-rejected"]);
+
+    t.quit();
+}
+
+#[test]
+fn live_concurrent_remote_allocations_respect_session_byte_cap() {
+    let t = Target::start();
+    let pid = t.child.id();
+    let session = std::sync::Arc::new(
+        Process::by_pid(pid)
+            .unwrap()
+            .attach_writable_with_policy(cheat_star::scan::WritePolicy::CodePatch)
+            .unwrap(),
+    );
+
+    // Pre-allocate 3 x 16 MiB = 48 MiB so strictly one more 16 MiB block fits in the 64 MiB cap.
+    let chunk = cheat_star::scan::MAX_REMOTE_SIZE;
+    let mut base_blocks = Vec::new();
+    for _ in 0..3 {
+        base_blocks.push(session.allocate_memory(chunk, None).unwrap());
+    }
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let s = std::sync::Arc::clone(&session);
+        let b = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            s.allocate_memory(chunk, None)
+        }));
+    }
+
+    let mut extra = Vec::new();
+    let mut failures = 0usize;
+    for h in handles {
+        match h.join().unwrap() {
+            Ok(addr) => extra.push(addr),
+            Err(_) => failures += 1,
+        }
+    }
+    assert!(
+        extra.len() <= 1,
+        "concurrent allocate_memory exceeded MAX_TOTAL_REMOTE_BYTES: {extra:?}"
+    );
+    assert!(
+        failures >= 1,
+        "at least one concurrent caller must be rejected"
+    );
+    let tracked = session.remote_allocations();
+    let total_bytes: usize = tracked.iter().map(|a| a.size.next_multiple_of(4096)).sum();
+    assert!(
+        total_bytes <= cheat_star::scan::MAX_TOTAL_REMOTE_BYTES,
+        "tracked remote bytes {total_bytes} exceeded cap"
+    );
+    assert!(tracked.len() <= cheat_star::scan::MAX_REMOTE_ALLOCATIONS);
+
+    // Free everything cleanly and confirm no dangling reservations block subsequent allocations.
+    for addr in extra.into_iter().chain(base_blocks) {
+        session.free_memory(addr, None).unwrap();
+    }
+    assert!(session.remote_allocations().is_empty());
+    let probe = session.allocate_memory(chunk, None).unwrap();
+    session.free_memory(probe, None).unwrap();
+
+    t.quit();
+}

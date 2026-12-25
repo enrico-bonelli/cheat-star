@@ -727,4 +727,135 @@ impl<'a> Backend<'a> {
             Self::Live { .. } => None,
         }
     }
+
+    pub(super) fn has_code_patch_policy(&self) -> bool {
+        matches!(
+            self,
+            Self::Live { session, .. }
+                if session.write_policy() == crate::scan::WritePolicy::CodePatch
+        )
+    }
+
+    pub(super) fn check_remote_alloc(&self) -> Result<()> {
+        match self {
+            Self::Image { .. } => Err(AccessError::Unsupported(
+                "Remote memory allocation requires a live Linux session (not supported on offline images)"
+                    .into(),
+            )
+            .into()),
+            Self::Live { session, .. } => {
+                ensure!(
+                    session.write_policy() == crate::scan::WritePolicy::CodePatch,
+                    "Remote memory and code-cave patching require WritePolicy::CodePatch opt-in"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn allocate_memory(&self, size: usize, near: Option<u64>) -> Result<u64> {
+        match self {
+            Self::Image { .. } => Err(AccessError::Unsupported(
+                "Remote memory allocation requires a live Linux session (not supported on offline images)"
+                    .into(),
+            )
+            .into()),
+            Self::Live {
+                session, progress, ..
+            } => {
+                progress.check()?;
+                let addr = session.allocate_memory(size, near)?;
+                progress.check()?;
+                Ok(addr)
+            }
+        }
+    }
+
+    pub(super) fn free_memory(&self, address: u64, size: Option<usize>) -> Result<()> {
+        match self {
+            Self::Image { .. } => Err(AccessError::Unsupported(
+                "Remote memory deallocation requires a live Linux session (not supported on offline images)"
+                    .into(),
+            )
+            .into()),
+            Self::Live {
+                session, progress, ..
+            } => {
+                progress.check()?;
+                session.free_memory(address, size)?;
+                progress.check()?;
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn has_remote_allocation(&self, address: u64) -> bool {
+        match self {
+            Self::Image { .. } => false,
+            Self::Live { session, .. } => session.has_remote_allocation(address),
+        }
+    }
+
+    pub(super) fn named_allocation(&self, name: &str) -> Option<(u64, usize)> {
+        match self {
+            Self::Image { .. } => None,
+            Self::Live { session, .. } => {
+                session.named_allocation(name).map(|a| (a.address, a.size))
+            }
+        }
+    }
+
+    pub(super) fn all_named_allocations(&self) -> Vec<(String, u64, usize)> {
+        match self {
+            Self::Image { .. } => Vec::new(),
+            Self::Live { session, .. } => session
+                .named_allocations()
+                .into_iter()
+                .map(|(k, a)| (k, a.address, a.size))
+                .collect(),
+        }
+    }
+
+    pub(super) fn record_named_allocation(&self, name: &str, address: u64, size: usize) {
+        if let Self::Live { session, .. } = self {
+            session.record_named_allocation(name, address, size);
+        }
+    }
+
+    pub(super) fn remove_named_allocation(&self, name: &str) -> Option<(u64, usize)> {
+        match self {
+            Self::Image { .. } => None,
+            Self::Live { session, .. } => session
+                .remove_named_allocation(name)
+                .map(|a| (a.address, a.size)),
+        }
+    }
+
+    pub(super) fn was_named_allocation_freed(&self, name: &str) -> bool {
+        match self {
+            Self::Image { .. } => false,
+            Self::Live { session, .. } => session.was_named_allocation_freed(name),
+        }
+    }
+
+    pub(super) fn guarded_code_patch(
+        &self,
+        patches: &[crate::scan::GuardedPatch],
+        guarded_ranges: &[(u64, u64)],
+    ) -> Result<()> {
+        match self {
+            Self::Image { .. } => Err(AccessError::Unsupported(
+                "RIP-guarded code patching requires a live Linux session".into(),
+            )
+            .into()),
+            Self::Live {
+                session, progress, ..
+            } => {
+                progress.check()?;
+                session.guarded_code_patch(patches, guarded_ranges)?;
+                progress.check()?;
+                Ok(())
+            }
+        }
+    }
 }

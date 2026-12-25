@@ -1,0 +1,1355 @@
+//! Multi-thread Stop-All, Linux 6.4+ SUD save/restore, Wine/Proton gate,
+//! remote syscalls (`mmap`/`munmap`/`mprotect`), and RIP-guarded code patching.
+
+use crate::error::PtraceError;
+
+/// Maximum allocation/protection/unmap size allowed by remote memory helpers (16 MiB).
+pub const MAX_REMOTE_SIZE: usize = 16 * 1024 * 1024;
+
+/// Maximum nearby search radius (±2 GiB minus one 64 KiB guard margin) for
+/// `rel32`-reachable allocations.
+pub const NEAR_SEARCH_RADIUS: u64 = 0x7FFF_0000;
+
+/// Memory protection flags for [`remote_mmap`] and [`remote_mprotect`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemProt {
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+}
+
+impl MemProt {
+    pub const NONE: Self = Self {
+        read: false,
+        write: false,
+        exec: false,
+    };
+    pub const R: Self = Self {
+        read: true,
+        write: false,
+        exec: false,
+    };
+    pub const RW: Self = Self {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    pub const RX: Self = Self {
+        read: true,
+        write: false,
+        exec: true,
+    };
+    pub const RWX: Self = Self {
+        read: true,
+        write: true,
+        exec: true,
+    };
+
+    pub const fn new(read: bool, write: bool, exec: bool) -> Self {
+        Self { read, write, exec }
+    }
+}
+
+/// A single contiguous code patch applied atomically under Stop-All + RIP guard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodePatch {
+    /// Target virtual address to patch.
+    pub address: u64,
+    /// Optional expected pre-image bytes; if present and mismatched,
+    /// [`guarded_code_patch`] returns [`PtraceError::StaleBytes`] without writing.
+    pub expected: Option<Vec<u8>>,
+    /// Replacement bytes to write.
+    pub bytes: Vec<u8>,
+}
+
+/// Returns `true` if the executable path or basename identifies a Wine/Proton
+/// loader (`wine`, `wine64`, `wine-preloader`, `wine64-preloader`), matching
+/// Cheat Engine's `native_backend.c:89-103`.
+pub fn is_wine_exe_name(name: &str) -> bool {
+    let stripped = name.strip_suffix(" (deleted)").unwrap_or(name);
+    let base = stripped.rsplit('/').next().unwrap_or(stripped);
+    matches!(
+        base,
+        "wine" | "wine64" | "wine-preloader" | "wine64-preloader"
+    )
+}
+
+/// Inspects `/proc/<pid>/exe` and `/proc/<pid>/comm` to detect Wine/Proton
+/// processes where remote syscall injection is unsafe.
+#[cfg(target_os = "linux")]
+pub fn is_wine_process(pid: u32) -> Result<bool, PtraceError> {
+    if pid == 0 {
+        return Err(PtraceError::InvalidArgument(
+            "target pid must be non-zero".into(),
+        ));
+    }
+
+    let exe_path = format!("/proc/{pid}/exe");
+    match std::fs::read_link(&exe_path) {
+        Ok(target) => {
+            if is_wine_exe_name(&target.to_string_lossy()) {
+                return Ok(true);
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                return Err(PtraceError::ProcessExited);
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(PtraceError::PermissionDenied);
+        }
+        Err(_) => {}
+    }
+
+    let comm_path = format!("/proc/{pid}/comm");
+    match std::fs::read_to_string(&comm_path) {
+        Ok(comm) => {
+            let trimmed = comm.trim();
+            // `TASK_COMM_LEN` is 16 bytes including NUL, so `wine64-preloader`
+            // (16 chars) is truncated to `wine64-preloade` in `/proc/<pid>/comm`.
+            if is_wine_exe_name(trimmed) || trimmed == "wine64-preloade" {
+                return Ok(true);
+            }
+        }
+        Err(err) => return Err(PtraceError::from_proc_io(err)),
+    }
+
+    Ok(false)
+}
+
+/// Stub on non-Linux targets.
+#[cfg(not(target_os = "linux"))]
+pub fn is_wine_process(_pid: u32) -> Result<bool, PtraceError> {
+    Err(PtraceError::Unsupported(
+        "is_wine_process requires Linux".into(),
+    ))
+}
+
+/// Checks whether `[addr, addr + size)` is within `±(i32::MAX - size)` of `target`.
+pub(crate) fn is_within_rel32_range(addr: u64, size: u64, target: u64) -> bool {
+    if addr.checked_add(size).is_none() {
+        return false;
+    }
+    let max_dist = (i32::MAX as u64).saturating_sub(size);
+    addr.abs_diff(target) <= max_dist
+}
+
+/// Parses `/proc/<pid>/maps` text and returns up to `max_candidates` page-aligned
+/// gap start addresses closest to `target` within `[target - 0x7FFF_0000, target + 0x7FFF_0000]`.
+pub fn find_nearby_map_gaps(
+    maps_text: &str,
+    target: u64,
+    size: u64,
+    page_size: u64,
+    max_candidates: usize,
+) -> Vec<u64> {
+    if size == 0 || page_size == 0 || !page_size.is_power_of_two() || max_candidates == 0 {
+        return Vec::new();
+    }
+    let page_mask = page_size - 1;
+    let Some(aligned_size) = size.checked_add(page_mask).map(|v| v & !page_mask) else {
+        return Vec::new();
+    };
+    if aligned_size > NEAR_SEARCH_RADIUS {
+        return Vec::new();
+    }
+
+    // Never allocate below 64 KiB (`mmap_min_addr`) or above 47-bit user VA when
+    // targeting a standard canonical user-space address.
+    const MIN_USER_ADDR: u64 = 0x10000;
+    const MAX_USER_ADDR_47: u64 = 0x0000_7FFF_FFFF_0000;
+
+    let low = target.saturating_sub(NEAR_SEARCH_RADIUS).max(MIN_USER_ADDR);
+    let low = (low + page_mask) & !page_mask;
+    let raw_high = target.saturating_add(NEAR_SEARCH_RADIUS);
+    let high = if target <= MAX_USER_ADDR_47 {
+        raw_high.min(MAX_USER_ADDR_47)
+    } else {
+        raw_high
+    } & !page_mask;
+
+    if high <= low || high - low < aligned_size {
+        return Vec::new();
+    }
+
+    let mut intervals: Vec<(u64, u64)> = Vec::new();
+    for line in maps_text.lines() {
+        let Some(range_part) = line.split_whitespace().next() else {
+            continue;
+        };
+        let Some((start_hex, end_hex)) = range_part.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (
+            u64::from_str_radix(start_hex, 16),
+            u64::from_str_radix(end_hex, 16),
+        ) else {
+            continue;
+        };
+        if end <= low || start >= high || end <= start {
+            continue;
+        }
+        intervals.push((start.max(low), end.min(high)));
+    }
+    intervals.sort_unstable();
+
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+
+    let target_aligned = target & !page_mask;
+    let mut candidates: Vec<(u64, u64)> = Vec::new();
+
+    let mut push_gap = |raw_start: u64, raw_end: u64| {
+        let Some(gap_start) = raw_start.checked_add(page_mask).map(|v| v & !page_mask) else {
+            return;
+        };
+        let gap_end = raw_end & !page_mask;
+        if gap_end <= gap_start || gap_end - gap_start < aligned_size {
+            return;
+        }
+        let max_choice = (gap_end - aligned_size) & !page_mask;
+        let choice = target_aligned.clamp(gap_start, max_choice) & !page_mask;
+        if choice >= gap_start
+            && choice
+                .checked_add(aligned_size)
+                .is_some_and(|e| e <= gap_end)
+            && is_within_rel32_range(choice, aligned_size, target)
+        {
+            candidates.push((choice.abs_diff(target), choice));
+        }
+    };
+
+    let mut cursor = low;
+    for (start, end) in merged {
+        if start > cursor {
+            push_gap(cursor, start);
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < high {
+        push_gap(cursor, high);
+    }
+
+    candidates.sort_unstable();
+    candidates.dedup_by_key(|&mut (_, addr)| addr);
+    candidates
+        .into_iter()
+        .take(max_candidates)
+        .map(|(_, addr)| addr)
+        .collect()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod imp {
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    use crate::error::PtraceError;
+    use crate::lock::PidGuard;
+    use crate::remote::{
+        CodePatch, MAX_REMOTE_SIZE, MemProt, find_nearby_map_gaps, is_wine_process,
+        is_within_rel32_range,
+    };
+    use crate::sys::{
+        self, SudConfig, WaitOutcome, await_stop, pending_delivery_signal, ptrace_cont,
+        ptrace_detach, ptrace_get_sud, ptrace_getregs, ptrace_interrupt, ptrace_peekdata,
+        ptrace_peektext, ptrace_pokedata, ptrace_poketext, ptrace_seize, ptrace_set_sud,
+        ptrace_setregs, waitpid_tid_nohang,
+    };
+
+    const STOP_TIMEOUT: Duration = Duration::from_millis(1000);
+    const TEARDOWN_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+    const MAX_THREADS: usize = 65_536;
+    const MAX_GAP_ATTEMPTS: usize = 8;
+    const SYSCALL_INT3_BYTES: u64 = 0x00cc_050f; // `syscall; int3` (0f 05 cc)
+    const SYSCALL_INT3_MASK: u64 = 0x00ff_ffff;
+
+    fn prot_to_libc(prot: MemProt) -> u64 {
+        let mut flags = 0i32;
+        if prot.read {
+            flags |= libc::PROT_READ;
+        }
+        if prot.write {
+            flags |= libc::PROT_WRITE;
+        }
+        if prot.exec {
+            flags |= libc::PROT_EXEC;
+        }
+        flags as u64
+    }
+
+    fn validate_target_pid(pid: u32) -> Result<(), PtraceError> {
+        if pid == 0 {
+            return Err(PtraceError::InvalidArgument(
+                "target pid must be non-zero".into(),
+            ));
+        }
+        if pid == std::process::id() {
+            return Err(PtraceError::InvalidArgument(
+                "cannot ptrace self process".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_size_and_align(size: usize, page_size: u64) -> Result<u64, PtraceError> {
+        if size == 0 || size > MAX_REMOTE_SIZE {
+            return Err(PtraceError::InvalidArgument(format!(
+                "size {size} out of bounds (1..={MAX_REMOTE_SIZE})"
+            )));
+        }
+        let mask = page_size - 1;
+        let aligned = (size as u64)
+            .checked_add(mask)
+            .map(|v| v & !mask)
+            .ok_or_else(|| PtraceError::InvalidArgument("size overflow".into()))?;
+        if aligned > MAX_REMOTE_SIZE as u64 {
+            return Err(PtraceError::InvalidArgument(format!(
+                "page-aligned size {aligned} exceeds {MAX_REMOTE_SIZE}"
+            )));
+        }
+        Ok(aligned)
+    }
+
+    fn validate_page_aligned_range(
+        address: u64,
+        size: usize,
+        page_size: u64,
+    ) -> Result<u64, PtraceError> {
+        if address == 0 {
+            return Err(PtraceError::InvalidArgument(
+                "address must be non-zero".into(),
+            ));
+        }
+        if address & (page_size - 1) != 0 {
+            return Err(PtraceError::InvalidArgument(format!(
+                "address {address:#x} is not aligned to page size {page_size}"
+            )));
+        }
+        let aligned_size = validate_size_and_align(size, page_size)?;
+        if address.checked_add(aligned_size).is_none() {
+            return Err(PtraceError::InvalidArgument(
+                "address + size overflows u64".into(),
+            ));
+        }
+        Ok(aligned_size)
+    }
+
+    fn enumerate_task_tids(pid: u32) -> Result<Vec<u32>, PtraceError> {
+        let dir =
+            std::fs::read_dir(format!("/proc/{pid}/task")).map_err(PtraceError::from_proc_io)?;
+        let mut tids = Vec::new();
+        for entry in dir {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if let Some(name) = entry.file_name().to_str()
+                && let Ok(tid) = name.parse::<u32>()
+                && tid > 0
+            {
+                tids.push(tid);
+            }
+        }
+        Ok(tids)
+    }
+
+    struct StoppedThread {
+        tid: u32,
+        stopped: bool,
+        delivery_signal: libc::c_int,
+    }
+
+    /// RAII guard that seizes and stops every thread of `pid` using a fixed-point
+    /// `/proc/<pid>/task` scan, and unconditionally detaches every seized thread
+    /// (preserving pending non-ptrace delivery signals) on drop.
+    ///
+    /// Note: Linux `PTRACE_DETACH` requires a ptrace-stopped tracee. During
+    /// teardown, all non-stopped threads receive `PTRACE_INTERRUPT` in parallel
+    /// and are polled under a shared [`TEARDOWN_STOP_TIMEOUT`] deadline; any
+    /// thread stuck in uninterruptible sleep (`D`-state) past
+    /// [`TEARDOWN_STOP_TIMEOUT`] cannot be detached by the kernel until it
+    /// leaves `D`-state.
+    ///
+    /// Field order matters: `Drop::drop` detaches all threads first, and then
+    /// Rust drops `_pid_guard` to release the in-process PID lock.
+    struct StopAllGuard {
+        leader: u32,
+        leader_seized: bool,
+        leader_stopped: Cell<bool>,
+        leader_delivery_signal: Cell<libc::c_int>,
+        /// Set if injected `syscall; int3` bytes could not be restored, forcing
+        /// `SIGSTOP` on BOTH the leader and every worker on detach so no thread
+        /// can resume and execute un-restored injected instructions.
+        code_corrupted: Cell<bool>,
+        workers: Vec<StoppedThread>,
+        _pid_guard: PidGuard,
+    }
+
+    impl StopAllGuard {
+        fn acquire(pid: u32) -> Result<Self, PtraceError> {
+            validate_target_pid(pid)?;
+            let pid_guard = PidGuard::acquire(pid, "StopAll")?;
+            let mut guard = Self {
+                leader: pid,
+                leader_seized: false,
+                leader_stopped: Cell::new(false),
+                leader_delivery_signal: Cell::new(0),
+                code_corrupted: Cell::new(false),
+                workers: Vec::new(),
+                _pid_guard: pid_guard,
+            };
+
+            ptrace_seize(pid, 0)?;
+            guard.leader_seized = true;
+            ptrace_interrupt(pid)?;
+            let status = await_stop(pid, STOP_TIMEOUT)?;
+            guard.leader_stopped.set(true);
+            guard
+                .leader_delivery_signal
+                .set(pending_delivery_signal(status));
+
+            let mut seen: HashSet<u32> = HashSet::new();
+            seen.insert(pid);
+
+            loop {
+                let tids = enumerate_task_tids(pid)?;
+                let mut added = false;
+                for tid in tids {
+                    if !seen.insert(tid) {
+                        continue;
+                    }
+                    if guard.workers.len() >= MAX_THREADS {
+                        return Err(PtraceError::InvalidArgument(format!(
+                            "process {pid} exceeds maximum thread limit ({MAX_THREADS})"
+                        )));
+                    }
+                    match ptrace_seize(tid, 0) {
+                        Ok(()) => {}
+                        Err(PtraceError::ProcessExited) => continue,
+                        Err(e) => return Err(e),
+                    }
+                    // Register immediately so Drop ALWAYS detaches if interrupt/wait fails.
+                    guard.workers.push(StoppedThread {
+                        tid,
+                        stopped: false,
+                        delivery_signal: 0,
+                    });
+                    added = true;
+
+                    let idx = guard.workers.len() - 1;
+                    match ptrace_interrupt(tid) {
+                        Ok(()) => {}
+                        Err(PtraceError::ProcessExited) => {
+                            let _ = waitpid_tid_nohang(tid);
+                            guard.workers.pop();
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    match await_stop(tid, STOP_TIMEOUT) {
+                        Ok(st) => {
+                            guard.workers[idx].stopped = true;
+                            guard.workers[idx].delivery_signal = pending_delivery_signal(st);
+                        }
+                        Err(PtraceError::ProcessExited) => {
+                            guard.workers.pop();
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+
+            Ok(guard)
+        }
+
+        fn all_tids(&self) -> impl Iterator<Item = u32> + '_ {
+            std::iter::once(self.leader).chain(self.workers.iter().map(|w| w.tid))
+        }
+
+        fn ensure_no_rip_in_ranges(&self, ranges: &[(u64, u64)]) -> Result<(), PtraceError> {
+            for tid in self.all_tids() {
+                let regs = ptrace_getregs(tid)?;
+                let rip = regs.rip;
+                for &(start, end) in ranges {
+                    if rip >= start && rip < end {
+                        return Err(PtraceError::Busy(format!(
+                            "thread {tid} RIP {rip:#x} is inside guarded range {start:#x}..{end:#x}"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for StopAllGuard {
+        fn drop(&mut self) {
+            // Track indices of threads that still need to stop: `None` = leader,
+            // `Some(idx)` = `self.workers[idx]`.
+            let mut pending: Vec<Option<usize>> = Vec::new();
+
+            // Phase 1: Reap any already-queued stops and send `PTRACE_INTERRUPT`
+            // in parallel to every non-stopped thread.
+            if self.leader_seized && !self.leader_stopped.get() {
+                match waitpid_tid_nohang(self.leader) {
+                    Ok(WaitOutcome::Stopped(st)) => {
+                        self.leader_stopped.set(true);
+                        if self.leader_delivery_signal.get() == 0 {
+                            self.leader_delivery_signal.set(pending_delivery_signal(st));
+                        }
+                    }
+                    Ok(WaitOutcome::StillRunning) => {
+                        if ptrace_interrupt(self.leader).is_ok() {
+                            pending.push(None);
+                        }
+                    }
+                    Ok(WaitOutcome::Exited) | Err(_) => {}
+                }
+            }
+
+            for (idx, worker) in self.workers.iter_mut().enumerate() {
+                if !worker.stopped {
+                    match waitpid_tid_nohang(worker.tid) {
+                        Ok(WaitOutcome::Stopped(st)) => {
+                            worker.stopped = true;
+                            worker.delivery_signal = pending_delivery_signal(st);
+                        }
+                        Ok(WaitOutcome::StillRunning) => {
+                            if ptrace_interrupt(worker.tid).is_ok() {
+                                pending.push(Some(idx));
+                            }
+                        }
+                        Ok(WaitOutcome::Exited) | Err(_) => {}
+                    }
+                }
+            }
+
+            // Phase 2: Poll all pending threads under a shared `TEARDOWN_STOP_TIMEOUT`
+            // deadline, doing one final non-blocking pass before giving up on any
+            // thread stuck in uninterruptible sleep (`D`-state).
+            if !pending.is_empty() {
+                let deadline = Instant::now() + TEARDOWN_STOP_TIMEOUT;
+                let poll_pending =
+                    |pending: &mut Vec<Option<usize>>,
+                     leader: u32,
+                     leader_stopped: &Cell<bool>,
+                     leader_delivery_signal: &Cell<libc::c_int>,
+                     workers: &mut [StoppedThread]| {
+                        pending.retain(|entry| {
+                            let tid = match *entry {
+                                None => leader,
+                                Some(idx) => workers[idx].tid,
+                            };
+                            match waitpid_tid_nohang(tid) {
+                                Ok(WaitOutcome::StillRunning) => true,
+                                Ok(WaitOutcome::Stopped(st)) => {
+                                    match *entry {
+                                        None => {
+                                            leader_stopped.set(true);
+                                            if leader_delivery_signal.get() == 0 {
+                                                leader_delivery_signal
+                                                    .set(pending_delivery_signal(st));
+                                            }
+                                        }
+                                        Some(idx) => {
+                                            workers[idx].stopped = true;
+                                            workers[idx].delivery_signal =
+                                                pending_delivery_signal(st);
+                                        }
+                                    }
+                                    false
+                                }
+                                Ok(WaitOutcome::Exited) | Err(_) => false,
+                            }
+                        });
+                    };
+
+                loop {
+                    poll_pending(
+                        &mut pending,
+                        self.leader,
+                        &self.leader_stopped,
+                        &self.leader_delivery_signal,
+                        &mut self.workers,
+                    );
+                    if pending.is_empty() {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        // One final non-blocking pass before giving up on D-state threads.
+                        poll_pending(
+                            &mut pending,
+                            self.leader,
+                            &self.leader_stopped,
+                            &self.leader_delivery_signal,
+                            &mut self.workers,
+                        );
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+
+            // Phase 3: Detach every stopped thread. If injected code could not be
+            // restored, force `SIGSTOP` on BOTH leader AND every worker so no
+            // thread can resume and execute un-restored `syscall; int3`.
+            let force_sigstop = self.code_corrupted.get();
+            if self.leader_seized && self.leader_stopped.get() {
+                let sig = if force_sigstop {
+                    libc::SIGSTOP
+                } else {
+                    self.leader_delivery_signal.get()
+                };
+                let _ = ptrace_detach(self.leader, sig);
+            }
+            for worker in self.workers.iter().rev() {
+                if worker.stopped {
+                    let sig = if force_sigstop {
+                        libc::SIGSTOP
+                    } else {
+                        worker.delivery_signal
+                    };
+                    let _ = ptrace_detach(worker.tid, sig);
+                }
+            }
+        }
+    }
+
+    /// RAII guard for Linux 6.4+ Syscall User Dispatch (SUD).
+    /// Queries `PTRACE_GET_SUD`, disables SUD if active, and ALWAYS restores it
+    /// on drop (setting `SIGSTOP` on the leader's delivery signal if restore fails).
+    struct SudGuard<'a> {
+        leader: u32,
+        saved: SudConfig,
+        changed: bool,
+        leader_delivery_signal: &'a Cell<libc::c_int>,
+    }
+
+    impl<'a> SudGuard<'a> {
+        fn disable_if_active(stop: &'a StopAllGuard) -> Result<Self, PtraceError> {
+            let saved = ptrace_get_sud(stop.leader)?;
+            let mut changed = false;
+            if saved.mode != 0 {
+                let disabled = SudConfig::default();
+                ptrace_set_sud(stop.leader, &disabled)?;
+                changed = true;
+            }
+            Ok(Self {
+                leader: stop.leader,
+                saved,
+                changed,
+                leader_delivery_signal: &stop.leader_delivery_signal,
+            })
+        }
+
+        fn restore(&mut self) -> Result<(), PtraceError> {
+            if !self.changed {
+                return Ok(());
+            }
+            self.changed = false;
+            if let Err(err) = ptrace_set_sud(self.leader, &self.saved) {
+                self.leader_delivery_signal.set(libc::SIGSTOP);
+                return Err(err);
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for SudGuard<'_> {
+        fn drop(&mut self) {
+            if self.changed {
+                self.changed = false;
+                if ptrace_set_sud(self.leader, &self.saved).is_err() {
+                    self.leader_delivery_signal.set(libc::SIGSTOP);
+                }
+            }
+        }
+    }
+
+    /// RAII guard for injecting and running a single remote syscall on the
+    /// stopped leader thread while all other threads remain stopped.
+    /// Unconditionally restores the saved 8 bytes at `inject_addr` (`rip & !7`)
+    /// and `user_regs_struct`.
+    struct SyscallGuard<'a> {
+        stop: &'a StopAllGuard,
+        saved_regs: libc::user_regs_struct,
+        inject_addr: u64,
+        original_word: u64,
+        code_patched: bool,
+        regs_modified: bool,
+    }
+
+    impl<'a> SyscallGuard<'a> {
+        fn execute(
+            stop: &'a StopAllGuard,
+            _sud: &SudGuard<'a>,
+            nr: i64,
+            args: [u64; 6],
+        ) -> Result<u64, PtraceError> {
+            let saved_regs = ptrace_getregs(stop.leader)?;
+            // 8-byte align down so `[inject_addr, inject_addr + 8)` is strictly
+            // inside the same mapped executable page as `saved_regs.rip` and can
+            // never cross into an unmapped adjacent page.
+            let inject_addr = saved_regs.rip & !7;
+            let original_word = ptrace_peektext(stop.leader, inject_addr)?;
+
+            let mut guard = Self {
+                stop,
+                saved_regs,
+                inject_addr,
+                original_word,
+                code_patched: false,
+                regs_modified: false,
+            };
+
+            let injected = (original_word & !SYSCALL_INT3_MASK) | SYSCALL_INT3_BYTES;
+            ptrace_poketext(stop.leader, inject_addr, injected)?;
+            guard.code_patched = true;
+
+            let mut regs = saved_regs;
+            regs.rip = inject_addr;
+            regs.rax = nr as u64;
+            regs.orig_rax = u64::MAX;
+            regs.rdi = args[0];
+            regs.rsi = args[1];
+            regs.rdx = args[2];
+            regs.r10 = args[3];
+            regs.r8 = args[4];
+            regs.r9 = args[5];
+            ptrace_setregs(stop.leader, &regs)?;
+            guard.regs_modified = true;
+
+            ptrace_cont(stop.leader, 0)?;
+            stop.leader_stopped.set(false);
+
+            let expected_trap_rip = inject_addr + 3;
+            let deadline = std::time::Instant::now() + STOP_TIMEOUT;
+            let raw_ret: i64 = loop {
+                match waitpid_tid_nohang(stop.leader)? {
+                    WaitOutcome::StillRunning => {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(PtraceError::Timeout);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    WaitOutcome::Exited => return Err(PtraceError::ProcessExited),
+                    WaitOutcome::Stopped(status) => {
+                        stop.leader_stopped.set(true);
+                        let event = (status >> 16) & 0xffff;
+                        let sig = libc::WSTOPSIG(status);
+                        if event == libc::PTRACE_EVENT_STOP && sig == libc::SIGTRAP {
+                            // Delayed PTRACE_INTERRUPT stop: resume to hit `syscall; int3`.
+                            ptrace_cont(stop.leader, 0)?;
+                            stop.leader_stopped.set(false);
+                            continue;
+                        }
+                        if event != 0 || sig != libc::SIGTRAP {
+                            let sig_to_deliver = pending_delivery_signal(status);
+                            if sig_to_deliver != 0 && stop.leader_delivery_signal.get() == 0 {
+                                stop.leader_delivery_signal.set(sig_to_deliver);
+                            }
+                            return Err(PtraceError::from_errno(libc::EINTR));
+                        }
+                        let after = ptrace_getregs(stop.leader)?;
+                        if after.rip != expected_trap_rip {
+                            return Err(PtraceError::Io(std::io::Error::other(format!(
+                                "unexpected SIGTRAP RIP {:#x} during remote syscall (expected {:#x})",
+                                after.rip, expected_trap_rip
+                            ))));
+                        }
+                        break after.rax as i64;
+                    }
+                }
+            };
+
+            // Explicit restore so any restore error is surfaced immediately.
+            guard.restore()?;
+
+            if (-4095..0).contains(&raw_ret) {
+                Err(PtraceError::from_errno((-raw_ret) as i32))
+            } else {
+                Ok(raw_ret as u64)
+            }
+        }
+
+        fn restore(&mut self) -> Result<(), PtraceError> {
+            let mut first_err: Option<PtraceError> = None;
+
+            if !self.stop.leader_stopped.get() {
+                if let Err(e) = ptrace_interrupt(self.stop.leader) {
+                    if !matches!(e, PtraceError::ProcessExited) {
+                        self.stop.leader_delivery_signal.set(libc::SIGSTOP);
+                        if self.code_patched {
+                            self.stop.code_corrupted.set(true);
+                        }
+                    }
+                    return Err(e);
+                }
+                match await_stop(self.stop.leader, TEARDOWN_STOP_TIMEOUT) {
+                    Ok(st) => {
+                        self.stop.leader_stopped.set(true);
+                        let event = (st >> 16) & 0xffff;
+                        let sig = libc::WSTOPSIG(st);
+                        // If our injected `int3` fired right before `PTRACE_INTERRUPT`
+                        // landed, swallow our own SIGTRAP instead of forwarding it to
+                        // the tracee on detach.
+                        let is_own_trap = event == 0
+                            && sig == libc::SIGTRAP
+                            && ptrace_getregs(self.stop.leader).is_ok_and(|r| {
+                                r.rip >= self.inject_addr && r.rip <= self.inject_addr + 3
+                            });
+                        if !is_own_trap && self.stop.leader_delivery_signal.get() == 0 {
+                            self.stop
+                                .leader_delivery_signal
+                                .set(pending_delivery_signal(st));
+                        }
+                    }
+                    Err(e) => {
+                        if !matches!(e, PtraceError::ProcessExited) {
+                            self.stop.leader_delivery_signal.set(libc::SIGSTOP);
+                            if self.code_patched {
+                                self.stop.code_corrupted.set(true);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+
+            if self.code_patched {
+                self.code_patched = false;
+                if let Err(e) =
+                    ptrace_poketext(self.stop.leader, self.inject_addr, self.original_word)
+                {
+                    if !matches!(e, PtraceError::ProcessExited) {
+                        self.stop.leader_delivery_signal.set(libc::SIGSTOP);
+                        self.stop.code_corrupted.set(true);
+                    }
+                    first_err = Some(e);
+                }
+            }
+            if self.regs_modified {
+                self.regs_modified = false;
+                if let Err(e) = ptrace_setregs(self.stop.leader, &self.saved_regs) {
+                    if !matches!(e, PtraceError::ProcessExited) {
+                        self.stop.leader_delivery_signal.set(libc::SIGSTOP);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl Drop for SyscallGuard<'_> {
+        fn drop(&mut self) {
+            if self.code_patched || self.regs_modified {
+                let _ = self.restore();
+            }
+        }
+    }
+
+    pub(super) fn remote_mmap(
+        pid: u32,
+        size: usize,
+        near: Option<u64>,
+        prot: MemProt,
+    ) -> Result<u64, PtraceError> {
+        validate_target_pid(pid)?;
+        let page = sys::page_size()?;
+        let aligned_size = validate_size_and_align(size, page)?;
+
+        if is_wine_process(pid)? {
+            return Err(PtraceError::Unsupported(
+                "remote syscall injection is refused on Wine/Proton processes".into(),
+            ));
+        }
+
+        let stop = StopAllGuard::acquire(pid)?;
+        let mut sud = SudGuard::disable_if_active(&stop)?;
+
+        let prot_flags = prot_to_libc(prot);
+        let base_flags = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64;
+        let hint = near.map(|t| t & !(page - 1)).unwrap_or(0);
+
+        let initial = SyscallGuard::execute(
+            &stop,
+            &sud,
+            libc::SYS_mmap,
+            [hint, aligned_size, prot_flags, base_flags, u64::MAX, 0],
+        )?;
+
+        let result = match near {
+            None => Ok(initial),
+            Some(target) if is_within_rel32_range(initial, aligned_size, target) => Ok(initial),
+            Some(target) => {
+                // Immediately unmap the out-of-range allocation before searching gaps.
+                SyscallGuard::execute(
+                    &stop,
+                    &sud,
+                    libc::SYS_munmap,
+                    [initial, aligned_size, 0, 0, 0, 0],
+                )?;
+
+                let maps_text = std::fs::read_to_string(format!("/proc/{pid}/maps"))
+                    .map_err(PtraceError::from_proc_io)?;
+                let candidates =
+                    find_nearby_map_gaps(&maps_text, target, aligned_size, page, MAX_GAP_ATTEMPTS);
+
+                let fixed_flags =
+                    (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE) as u64;
+                let mut found: Option<u64> = None;
+                for candidate in candidates {
+                    match SyscallGuard::execute(
+                        &stop,
+                        &sud,
+                        libc::SYS_mmap,
+                        [
+                            candidate,
+                            aligned_size,
+                            prot_flags,
+                            fixed_flags,
+                            u64::MAX,
+                            0,
+                        ],
+                    ) {
+                        Ok(mapped) if mapped == candidate => {
+                            found = Some(mapped);
+                            break;
+                        }
+                        Ok(mapped) => {
+                            let _ = SyscallGuard::execute(
+                                &stop,
+                                &sud,
+                                libc::SYS_munmap,
+                                [mapped, aligned_size, 0, 0, 0, 0],
+                            );
+                        }
+                        Err(PtraceError::Io(ref e)) if e.raw_os_error() == Some(libc::EEXIST) => {
+                            continue;
+                        }
+                        Err(e) => {
+                            let _ = sud.restore();
+                            return Err(e);
+                        }
+                    }
+                }
+                found.ok_or_else(|| PtraceError::from_errno(libc::ENOMEM))
+            }
+        };
+
+        sud.restore()?;
+        result
+    }
+
+    pub(super) fn remote_munmap(pid: u32, address: u64, size: usize) -> Result<(), PtraceError> {
+        validate_target_pid(pid)?;
+        let page = sys::page_size()?;
+        let aligned_size = validate_page_aligned_range(address, size, page)?;
+
+        if is_wine_process(pid)? {
+            return Err(PtraceError::Unsupported(
+                "remote syscall injection is refused on Wine/Proton processes".into(),
+            ));
+        }
+
+        let stop = StopAllGuard::acquire(pid)?;
+        stop.ensure_no_rip_in_ranges(&[(address, address + aligned_size)])?;
+
+        let mut sud = SudGuard::disable_if_active(&stop)?;
+        let res = SyscallGuard::execute(
+            &stop,
+            &sud,
+            libc::SYS_munmap,
+            [address, aligned_size, 0, 0, 0, 0],
+        );
+        sud.restore()?;
+        res.map(|_| ())
+    }
+
+    pub(super) fn remote_mprotect(
+        pid: u32,
+        address: u64,
+        size: usize,
+        prot: MemProt,
+    ) -> Result<(), PtraceError> {
+        validate_target_pid(pid)?;
+        let page = sys::page_size()?;
+        let aligned_size = validate_page_aligned_range(address, size, page)?;
+
+        if is_wine_process(pid)? {
+            return Err(PtraceError::Unsupported(
+                "remote syscall injection is refused on Wine/Proton processes".into(),
+            ));
+        }
+
+        let stop = StopAllGuard::acquire(pid)?;
+        if !prot.exec {
+            stop.ensure_no_rip_in_ranges(&[(address, address + aligned_size)])?;
+        }
+        let mut sud = SudGuard::disable_if_active(&stop)?;
+        let res = SyscallGuard::execute(
+            &stop,
+            &sud,
+            libc::SYS_mprotect,
+            [address, aligned_size, prot_to_libc(prot), 0, 0, 0],
+        );
+        sud.restore()?;
+        res.map(|_| ())
+    }
+
+    pub(super) fn guarded_code_patch(
+        pid: u32,
+        patches: &[CodePatch],
+        guarded_ranges: &[(u64, u64)],
+    ) -> Result<(), PtraceError> {
+        validate_target_pid(pid)?;
+        if patches.is_empty() {
+            return Err(PtraceError::InvalidArgument(
+                "patches must not be empty".into(),
+            ));
+        }
+
+        let mut all_guarded: Vec<(u64, u64)> =
+            Vec::with_capacity(patches.len() + guarded_ranges.len());
+        let mut patch_spans: Vec<(u64, u64)> = Vec::with_capacity(patches.len());
+        let mut total_bytes: usize = 0;
+
+        for patch in patches {
+            if patch.address == 0 {
+                return Err(PtraceError::InvalidArgument(
+                    "patch address must be non-zero".into(),
+                ));
+            }
+            if patch.bytes.is_empty() {
+                return Err(PtraceError::InvalidArgument(
+                    "patch bytes must not be empty".into(),
+                ));
+            }
+            if let Some(exp) = &patch.expected
+                && exp.len() != patch.bytes.len()
+            {
+                return Err(PtraceError::InvalidArgument(format!(
+                    "expected length ({}) does not match replacement length ({})",
+                    exp.len(),
+                    patch.bytes.len()
+                )));
+            }
+            let end = patch
+                .address
+                .checked_add(patch.bytes.len() as u64)
+                .ok_or_else(|| PtraceError::InvalidArgument("patch range overflows u64".into()))?;
+            // Ensure aligned word end also does not overflow.
+            let _word_end = end.checked_add(7).ok_or_else(|| {
+                PtraceError::InvalidArgument("patch word end overflows u64".into())
+            })?;
+            total_bytes = total_bytes.saturating_add(patch.bytes.len());
+            patch_spans.push((patch.address, end));
+            all_guarded.push((patch.address, end));
+        }
+
+        // Reject overlapping patches so pre-image checks are unambiguous.
+        patch_spans.sort_unstable();
+        for pair in patch_spans.windows(2) {
+            if pair[1].0 < pair[0].1 {
+                return Err(PtraceError::InvalidArgument(format!(
+                    "overlapping patches: {:#x}..{:#x} and {:#x}..{:#x}",
+                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                )));
+            }
+        }
+
+        for &(start, end) in guarded_ranges {
+            if start > end {
+                return Err(PtraceError::InvalidArgument(format!(
+                    "invalid guarded range: start {start:#x} > end {end:#x}"
+                )));
+            }
+            if start < end {
+                all_guarded.push((start, end));
+            }
+        }
+
+        let stop = StopAllGuard::acquire(pid)?;
+        stop.ensure_no_rip_in_ranges(&all_guarded)?;
+
+        // Stage all 8-byte aligned words into a map `(orig_bytes, new_bytes)`.
+        let mut words: BTreeMap<u64, ([u8; 8], [u8; 8])> = BTreeMap::new();
+
+        for patch in patches {
+            let start = patch.address;
+            let end = start + patch.bytes.len() as u64;
+            let word_start = start & !7;
+            let word_end = (end + 7) & !7;
+
+            let mut w = word_start;
+            while w < word_end {
+                if let std::collections::btree_map::Entry::Vacant(entry) = words.entry(w) {
+                    let raw = ptrace_peekdata(stop.leader, w)?;
+                    let bytes = raw.to_ne_bytes();
+                    entry.insert((bytes, bytes));
+                }
+                w += 8;
+            }
+
+            // Verify optional expected bytes against the original snapshot.
+            if let Some(expected) = &patch.expected {
+                for (i, &exp_byte) in expected.iter().enumerate() {
+                    let addr = start + i as u64;
+                    let w_addr = addr & !7;
+                    let off = (addr & 7) as usize;
+                    let orig_byte = words[&w_addr].0[off];
+                    if orig_byte != exp_byte {
+                        return Err(PtraceError::StaleBytes);
+                    }
+                }
+            }
+
+            // Apply replacement bytes to staged `new_bytes`.
+            for (i, &new_byte) in patch.bytes.iter().enumerate() {
+                let addr = start + i as u64;
+                let w_addr = addr & !7;
+                let off = (addr & 7) as usize;
+                words.get_mut(&w_addr).expect("word staged").1[off] = new_byte;
+            }
+        }
+
+        // Write all staged words; roll back every written word on any error.
+        let mut written_words: Vec<(u64, [u8; 8])> = Vec::with_capacity(words.len());
+        for (word_addr, (orig_bytes, new_bytes)) in words {
+            let new_word = u64::from_ne_bytes(new_bytes);
+            if let Err(err) = ptrace_pokedata(stop.leader, word_addr, new_word) {
+                let mut rollback_err: Option<PtraceError> = None;
+                for &(prev_addr, prev_orig) in written_words.iter().rev() {
+                    if let Err(re) =
+                        ptrace_pokedata(stop.leader, prev_addr, u64::from_ne_bytes(prev_orig))
+                        && rollback_err.is_none()
+                    {
+                        rollback_err = Some(re);
+                    }
+                }
+                let reason = match rollback_err {
+                    Some(re) => format!("{err}; rollback also failed: {re}"),
+                    None => format!("{err} (rolled back)"),
+                };
+                return Err(PtraceError::PartialWrite {
+                    address: word_addr,
+                    written: (written_words.len() * 8).min(total_bytes),
+                    total: total_bytes,
+                    reason,
+                });
+            }
+            written_words.push((word_addr, orig_bytes));
+        }
+
+        Ok(())
+    }
+}
+
+/// Allocates anonymous memory of `size` bytes (`1..=16 MiB`, rounded up to page
+/// size) in target process `pid` with permissions `prot`.
+///
+/// If `near` is `Some(target)` and the kernel's initial `mmap` lands outside
+/// `±(i32::MAX - size)` of `target`, the out-of-range mapping is immediately
+/// unmapped and `/proc/<pid>/maps` gaps within `[target - 0x7FFF_0000, target + 0x7FFF_0000]`
+/// are tried with `MAP_FIXED_NOREPLACE` (up to 8 closest gaps, retrying on `EEXIST`).
+pub fn remote_mmap(
+    pid: u32,
+    size: usize,
+    near: Option<u64>,
+    prot: MemProt,
+) -> Result<u64, PtraceError> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        imp::remote_mmap(pid, size, near, prot)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = (pid, size, near, prot);
+        Err(PtraceError::Unsupported(
+            "remote_mmap is only supported on Linux x86_64".into(),
+        ))
+    }
+}
+
+/// Unmaps `[address, address + aligned_size)` in target process `pid`.
+///
+/// Validates page alignment of `address` and `1..=16 MiB` bounds on `size`.
+/// Rejects with [`PtraceError::Busy`] without unmapping if ANY stopped thread's
+/// `RIP` lies inside `[address, address + aligned_size)`.
+pub fn remote_munmap(pid: u32, address: u64, size: usize) -> Result<(), PtraceError> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        imp::remote_munmap(pid, address, size)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = (pid, address, size);
+        Err(PtraceError::Unsupported(
+            "remote_munmap is only supported on Linux x86_64".into(),
+        ))
+    }
+}
+
+/// Changes memory protection of `[address, address + aligned_size)` in `pid`.
+///
+/// Validates page alignment of `address` and `1..=16 MiB` bounds on `size`.
+/// When removing execute permission (`!prot.exec`), rejects with
+/// [`PtraceError::Busy`] if ANY stopped thread's `RIP` lies inside
+/// `[address, address + aligned_size)`.
+pub fn remote_mprotect(
+    pid: u32,
+    address: u64,
+    size: usize,
+    prot: MemProt,
+) -> Result<(), PtraceError> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        imp::remote_mprotect(pid, address, size, prot)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = (pid, address, size, prot);
+        Err(PtraceError::Unsupported(
+            "remote_mprotect is only supported on Linux x86_64".into(),
+        ))
+    }
+}
+
+/// Applies one or more code patches while all target threads are stopped.
+///
+/// - Rejects with [`PtraceError::Busy`] if ANY stopped thread's `RIP` lies
+///   inside any patch span or any half-open `(start, end)` range in `guarded_ranges`.
+/// - Verifies optional `expected` bytes before mutating any memory, returning
+///   [`PtraceError::StaleBytes`] on mismatch.
+/// - Writes word-aligned via `PTRACE_PEEKDATA`/`PTRACE_POKEDATA` (no syscall
+///   injection, so Wine/Proton processes are permitted) and rolls back all
+///   written words if a partial write error occurs.
+pub fn guarded_code_patch(
+    pid: u32,
+    patches: &[CodePatch],
+    guarded_ranges: &[(u64, u64)],
+) -> Result<(), PtraceError> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        imp::guarded_code_patch(pid, patches, guarded_ranges)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = (pid, patches, guarded_ranges);
+        Err(PtraceError::Unsupported(
+            "guarded_code_patch is only supported on Linux x86_64".into(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wine_exe_detection_matches_loaders() {
+        assert!(is_wine_exe_name("wine"));
+        assert!(is_wine_exe_name("wine64"));
+        assert!(is_wine_exe_name("wine-preloader"));
+        assert!(is_wine_exe_name("wine64-preloader"));
+        assert!(is_wine_exe_name("/usr/bin/wine64"));
+        assert!(is_wine_exe_name(
+            "/opt/proton/files/bin/wine64-preloader (deleted)"
+        ));
+        assert!(is_wine_exe_name("/usr/bin/wine (deleted)"));
+
+        assert!(!is_wine_exe_name("/usr/bin/wineserver"));
+        assert!(!is_wine_exe_name("/usr/bin/winecfg"));
+        assert!(!is_wine_exe_name("/home/user/wine/game"));
+        assert!(!is_wine_exe_name("/usr/bin/cheat-star"));
+        assert!(!is_wine_exe_name(""));
+    }
+
+    #[test]
+    fn gap_finder_picks_closest_within_rel32_window() {
+        let target = 0x0000_5555_5560_0000u64;
+        // Map a block right over target, leaving a small gap below and a close gap above.
+        let maps = "\
+555555500000-555555510000 r-xp 00000000 00:00 0 /bin/app
+5555555f0000-555555610000 r-xp 00000000 00:00 0 /bin/app
+555555620000-555555700000 rw-p 00000000 00:00 0 [heap]
+";
+        let gaps = find_nearby_map_gaps(maps, target, 0x1000, 0x1000, 8);
+        assert!(!gaps.is_empty());
+        // Gap [555555510000, 5555555f0000) closest choice is 5555555ef000 (dist 0x11000).
+        // Gap [555555610000, 555555620000) closest choice is 555555610000 (dist 0x10000).
+        assert_eq!(gaps[0], 0x0000_5555_5561_0000);
+        assert_eq!(gaps[1], 0x0000_5555_555e_f000);
+        for &g in &gaps {
+            assert_eq!(g % 0x1000, 0);
+            assert!(is_within_rel32_range(g, 0x1000, target));
+        }
+    }
+
+    #[test]
+    fn gap_finder_skips_gaps_too_small_and_respects_boundaries() {
+        let target = 0x0000_0000_0002_0000u64;
+        // Near low user address boundary (min 0x10000).
+        let maps = "\
+00010000-0001f000 r-xp 00000000 00:00 0 /bin/low
+00020000-00030000 r-xp 00000000 00:00 0 /bin/target
+00031000-80020000 rw-p 00000000 00:00 0 /bin/huge
+";
+        // Request 0x2000: both [0x1f000, 0x20000) and [0x30000, 0x31000) are only 0x1000!
+        let gaps = find_nearby_map_gaps(maps, target, 0x2000, 0x1000, 8);
+        assert!(gaps.is_empty());
+
+        // Request 0x1000: both 0x1000 gaps fit, closest to 0x20000 is 0x1f000 (dist 0x1000).
+        let gaps = find_nearby_map_gaps(maps, target, 0x1000, 0x1000, 8);
+        assert_eq!(gaps, vec![0x0001_f000, 0x0003_0000]);
+    }
+
+    #[test]
+    fn gap_finder_handles_high_address_cap_and_empty_maps() {
+        // Near 47-bit user VA ceiling.
+        let target = 0x0000_7FFF_FFFE_0000u64;
+        let maps = "7ffffffe0000-7fffffff0000 r-xp 00000000 00:00 0 [vdso]\n";
+        let gaps = find_nearby_map_gaps(maps, target, 0x2000, 0x1000, 8);
+        assert_eq!(gaps, vec![0x0000_7FFF_FFFD_E000]);
+
+        // Empty maps gives the page-aligned target itself.
+        let empty_gaps = find_nearby_map_gaps("", 0x0000_4000_0000_1234, 0x1000, 0x1000, 8);
+        assert_eq!(empty_gaps, vec![0x0000_4000_0000_1000]);
+    }
+
+    #[test]
+    fn gap_finder_caps_candidate_count_and_rejects_invalid_inputs() {
+        let target = 0x0000_4000_0000_0000u64;
+        let mut maps = String::new();
+        for i in 0..20u64 {
+            let start = target + i * 0x4000;
+            let end = start + 0x2000;
+            maps.push_str(&format!("{start:x}-{end:x} rw-p 00000000 00:00 0\n"));
+        }
+        let gaps = find_nearby_map_gaps(&maps, target, 0x1000, 0x1000, 8);
+        assert_eq!(gaps.len(), 8);
+        assert!(find_nearby_map_gaps(&maps, target, 0, 0x1000, 8).is_empty());
+        assert!(find_nearby_map_gaps(&maps, target, 0x1000, 0, 8).is_empty());
+        assert!(find_nearby_map_gaps(&maps, target, 0x1000, 3000, 8).is_empty());
+        assert!(find_nearby_map_gaps(&maps, target, 0x1000, 0x1000, 0).is_empty());
+    }
+}
