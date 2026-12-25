@@ -3,15 +3,35 @@
 use cheat_star::{
     Table,
     scan::{
-        AccessError, AccessMode, Kind, ModuleFormat, PointerScanOptions, Process, Progress, Request,
+        AccessError, AccessMode, Kind, ModuleFormat, PointerScanOptions, Process, Progress,
+        Request, WritePolicy,
     },
 };
 use std::{
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Write},
     path::Path,
     process::{Command, Stdio},
 };
+
+fn maps_contains_addr(pid: u32, addr: u64) -> bool {
+    let Ok(text) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        line.split_whitespace()
+            .next()
+            .and_then(|span| span.split_once('-'))
+            .and_then(|(s, e)| {
+                Some((
+                    u64::from_str_radix(s, 16).ok()?,
+                    u64::from_str_radix(e, 16).ok()?,
+                ))
+            })
+            .is_some_and(|(s, e)| addr >= s && addr < e)
+    })
+}
 
 fn replay(mut cmd: Command) {
     cheat_star::scan::enable_subreaper().unwrap();
@@ -280,6 +300,167 @@ print('wine-rw-ok')
     child.stdin.as_mut().unwrap().write_all(b"i").unwrap();
     assert_eq!(read(), 4322);
     eprintln!("Verified live Lua read/write bridge on {exe_basename}");
+
+    // Query `compute_bonus` address and verify baseline `compute_bonus(41) == 42`.
+    child.stdin.as_mut().unwrap().write_all(b"a").unwrap();
+    let compute_bonus = read();
+    assert!(
+        compute_bonus >= module.base && compute_bonus < module.base + module.size,
+        "compute_bonus {compute_bonus:#x} outside PE module {:#x}..{:#x}",
+        module.base,
+        module.base + module.size
+    );
+    child.stdin.as_mut().unwrap().write_all(b"b").unwrap();
+    assert_eq!(read(), 42);
+
+    let target_pid = processes[0].pid;
+    let writable_code = processes[0]
+        .attach_writable_with_policy(WritePolicy::CodePatch)
+        .unwrap();
+
+    if width == 8 {
+        // Wine x64 & Proton x64: live Auto Assembler [ENABLE]/[DISABLE] code cave!
+        let bonus_insns = writable_code.disassemble(compute_bonus, 8).unwrap();
+        let mut covered = Vec::new();
+        let mut hook_len = 0usize;
+        for insn in &bonus_insns {
+            assert!(insn.valid, "invalid compute_bonus prologue: {insn:?}");
+            covered.push(insn.clone());
+            hook_len += insn.bytes.len();
+            if hook_len >= 5 {
+                break;
+            }
+        }
+        assert!(
+            hook_len >= 5,
+            "compute_bonus too short to hook: {bonus_insns:?}"
+        );
+        let orig_hex: String = covered
+            .iter()
+            .flat_map(|i| i.bytes.iter())
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let nops = "  nop\n".repeat(hook_len - 5);
+        let aa_script = format!(
+            r#"[ENABLE]
+alloc(newmem, 2048, {compute_bonus:X})
+label(cave_hits)
+assert({compute_bonus:X}, {orig_hex})
+
+newmem:
+  inc dword ptr [cave_hits]
+  lea eax, [rcx+#1000]
+  ret
+cave_hits:
+  dd 0
+
+{compute_bonus:X}:
+  jmp newmem
+{nops}
+[DISABLE]
+{compute_bonus:X}:
+  db {orig_hex}
+dealloc(newmem)
+"#
+        );
+
+        let mut syms = BTreeMap::new();
+        let enabled = cheat_star::compat::run_aa_script_session(
+            &writable_code,
+            &aa_script,
+            true,
+            WritePolicy::CodePatch,
+            &mut syms,
+        )
+        .unwrap();
+        let &(cave_addr, cave_size) = enabled
+            .allocations
+            .get("newmem")
+            .expect("missing newmem allocation");
+        assert!(cave_size >= 2048);
+        assert!(
+            maps_contains_addr(target_pid, cave_addr),
+            "allocated code cave {cave_addr:#x} not present in /proc/{target_pid}/maps"
+        );
+        assert!(
+            cave_addr.abs_diff(compute_bonus) <= (i32::MAX as u64),
+            "code cave {cave_addr:#x} outside ±2 GiB of compute_bonus {compute_bonus:#x}"
+        );
+
+        for _ in 0..3 {
+            child.stdin.as_mut().unwrap().write_all(b"b").unwrap();
+            assert_eq!(read(), 1041);
+        }
+        let cave_hits_addr = *enabled
+            .symbols
+            .get("cave_hits")
+            .expect("missing cave_hits label");
+        let hits_bytes = writable_code.read_bytes(cave_hits_addr, 4).unwrap();
+        assert_eq!(u32::from_le_bytes(hits_bytes.try_into().unwrap()), 3);
+
+        let disabled = cheat_star::compat::run_aa_script_session(
+            &writable_code,
+            &aa_script,
+            false,
+            WritePolicy::CodePatch,
+            &mut syms,
+        )
+        .unwrap();
+        assert!(disabled.deallocated.iter().any(|n| n == "newmem"));
+        assert!(
+            !maps_contains_addr(target_pid, cave_addr),
+            "code cave {cave_addr:#x} still mapped after [DISABLE]"
+        );
+        child.stdin.as_mut().unwrap().write_all(b"b").unwrap();
+        assert_eq!(read(), 42);
+        eprintln!(
+            "Verified live Auto Assembler code cave on x64 PE {exe_basename} (cave={cave_addr:#x})"
+        );
+
+        // Live Lua allocateMemory / writeInteger / readInteger / deAlloc on Wine/Proton x64.
+        let lua_alloc = Table::parse(format!(
+            r#"<CheatTable><LuaScript><![CDATA[
+local mem = allocateMemory(4096, 0x{compute_bonus:X})
+assert(type(mem) == 'number' and mem > 0, tostring(mem))
+assert(writeInteger(mem, 0x13572468))
+assert(readInteger(mem) == 0x13572468)
+assert(deAlloc(mem) == true)
+print(string.format('lua-alloc=%X', mem))
+]]></LuaScript></CheatTable>"#
+        ))
+        .unwrap();
+        let alloc_run = lua_alloc
+            .run_lua_with_options(cheat_star::lua::Session {
+                live: Some(&writable_code),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(alloc_run.output.len(), 1, "{:?}", alloc_run.output);
+        let mem_hex = alloc_run.output[0]
+            .strip_prefix("lua-alloc=")
+            .expect("unexpected lua-alloc output");
+        let mem_addr = u64::from_str_radix(mem_hex, 16).unwrap();
+        assert!(!maps_contains_addr(target_pid, mem_addr));
+        child.stdin.as_mut().unwrap().write_all(b"b").unwrap();
+        assert_eq!(read(), 42);
+        eprintln!("Verified live Lua allocateMemory/deAlloc on x64 PE {exe_basename}");
+    } else {
+        // Wine32 / Proton32 WoW64: remote_mmap cleanly returns Unsupported and leaves child healthy.
+        let err = writable_code
+            .allocate_memory(4096, Some(compute_bonus))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<AccessError>(),
+                Some(AccessError::Unsupported(_))
+            ),
+            "expected AccessError::Unsupported on 32-bit WoW64, got: {err:#}"
+        );
+        child.stdin.as_mut().unwrap().write_all(b"b").unwrap();
+        assert_eq!(read(), 42);
+        eprintln!("Verified clean Unsupported on 32-bit WoW64 PE {exe_basename}: {err}");
+    }
 
     child.stdin.take().unwrap().write_all(b"q").unwrap();
     assert!(child.wait().unwrap().success());

@@ -16,7 +16,7 @@ pub enum PtraceError {
     /// or a thread's `RIP` lies inside a guarded/unmapped range).
     Busy(String),
     /// The operation is not supported on this platform, kernel, or target
-    /// runtime (e.g., non-x86_64, missing Linux 6.4+ SUD support, or Wine/Proton).
+    /// runtime (e.g., non-x86_64, missing Linux 6.4+ SUD support, or 32-bit WoW64).
     Unsupported(String),
     /// A bounded wait for a tracee stop timed out.
     Timeout,

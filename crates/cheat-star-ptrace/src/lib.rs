@@ -22,6 +22,6 @@ pub use debug::{
 pub use error::PtraceError;
 pub use lock::PidGuard;
 pub use remote::{
-    CodePatch, MemProt, find_nearby_map_gaps, guarded_code_patch, is_wine_exe_name,
-    is_wine_process, remote_mmap, remote_mprotect, remote_munmap,
+    CodePatch, MemProt, find_nearby_map_gaps, find_nearby_map_gaps_bounded, guarded_code_patch,
+    is_wine_exe_name, is_wine_process, remote_mmap, remote_mprotect, remote_munmap,
 };
