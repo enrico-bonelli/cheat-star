@@ -1954,3 +1954,47 @@ fn cli_alloc_dealloc_code_cave_and_watchpoint_commands() {
     assert_eq!(rw.call(json!({"op":"quit"})), json!({"quit":true}));
     rw.finish();
 }
+
+#[test]
+fn cli_session_run_lua_preserves_read_only_code_and_rejects_spoofing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("pause.ct", "pause()"),
+        ("unpause.ct", "unpause()"),
+        ("patch.ct", "patchCode(0x1000, '2A', '90')"),
+        ("full.ct", "fullAccess(0x1000, 4)"),
+        ("cas.ct", "compareExchangeInteger(0x1000, 42, 99)"),
+        ("spoof.ct", "error('read_only')"),
+    ];
+    let mut cmds = Vec::new();
+    for (file, script) in cases {
+        let path = dir.path().join(file);
+        std::fs::write(
+            &path,
+            format!("<CheatTable><LuaScript><![CDATA[{script}]]></LuaScript></CheatTable>"),
+        )
+        .unwrap();
+        cmds.push(json!({"op":"open","path":path.to_str().unwrap()}));
+        cmds.push(json!({"op":"run_lua"}));
+    }
+    cmds.push(json!({"op":"quit"}));
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    cmd.args(["--session", "--image", "tests/fixtures/bytes.json"]);
+    let replies = replay(cmd, cmds);
+
+    // Every genuine ReadOnly violation must preserve "code": "read_only" across scope.raise.
+    for (idx, (file, _)) in cases[..5].iter().enumerate() {
+        let run_reply = &replies[idx * 2 + 1];
+        assert_eq!(
+            run_reply["code"], "read_only",
+            "expected read_only code for {file}, got: {run_reply}"
+        );
+    }
+    // User `error('read_only')` must NOT spoof AccessError::ReadOnly!
+    let spoof_reply = &replies[5 * 2 + 1];
+    assert_eq!(
+        spoof_reply["code"], "request",
+        "user error('read_only') spoofed read_only code: {spoof_reply}"
+    );
+}

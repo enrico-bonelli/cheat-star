@@ -1,6 +1,6 @@
 -- Each activation attempt has its own lifetime, even if a callback disables
 -- and re-enables its record before returning. Only the adapter sees these tables.
-local current = ...
+local current, raiseHost = ...
 local scope = {}
 local assigned = setmetatable({}, {__mode='k'})
 
@@ -8,13 +8,21 @@ local assigned = setmetatable({}, {__mode='k'})
 -- Add each enclosing frame as it unwinds. Ordinary callback errors remain
 -- catchable until they cross one of those boundaries.
 function scope.raise(frame, err, fatal)
+  local raw = scope.failure_err or err
   local message = frame..': '..(scope.failure or tostring(err))
-  if fatal or scope.failure then scope.failure = message end
+  if fatal or scope.failure then
+    scope.failure = message
+    scope.failure_err = raw
+  end
+  if raiseHost then raiseHost(message, raw) end
   error(message, 0)
 end
 
 function scope.check()
-  if scope.failure then error(scope.failure, 0) end
+  if scope.failure then
+    if raiseHost then raiseHost(scope.failure, scope.failure_err) end
+    error(scope.failure, 0)
+  end
 end
 
 function scope.new()

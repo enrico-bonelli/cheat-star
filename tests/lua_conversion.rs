@@ -300,15 +300,25 @@ fn resource_limits_survive_repeated_buffer_creation_and_destruction() {
 
 #[test]
 fn audit_distinguishes_streams_images_and_unavailable_native_types() {
-    let r=fixture("createMemoryStream() getCustomType('x') registerCustomTypeLua() copyMemory() registerCustomTypeAutoAssembler()","","").audit_lua().unwrap();
+    let r = fixture(
+        "createMemoryStream() getCustomType('x') registerCustomTypeLua() copyMemory() registerCustomTypeAutoAssembler() executeCodeEx()",
+        "",
+        "",
+    )
+    .audit_lua()
+    .unwrap();
     assert_eq!(r.unresolved_calls, 1);
     for g in r.globals {
         let expected = match g.name.as_str() {
             "copyMemory" => Availability::Memory,
-            "registerCustomTypeAutoAssembler" => Availability::Unresolved,
+            "executeCodeEx" => Availability::Unresolved,
             _ => Availability::Offline,
         };
-        assert_eq!(g.availability, expected);
+        assert_eq!(
+            g.availability, expected,
+            "unexpected availability for {}",
+            g.name
+        );
     }
 }
 

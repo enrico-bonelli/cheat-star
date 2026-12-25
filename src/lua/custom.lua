@@ -4,7 +4,236 @@ local host, env, proxy, method, scope, invoke = ...
 local registry, total, depth = {}, 0, 0
 local integer, huge = math.tointeger, math.huge
 local pack, unpack, lower = table.pack, table.unpack, string.lower
-local char, byte = string.char, string.byte
+local char, byte, spack, sunpack = string.char, string.byte, string.pack, string.unpack
+local function truncDiv(a, b)
+  local q = a // b
+  if a < 0 and (a % b) ~= 0 then q = q + 1 end
+  return q
+end
+local function udivrem64(raw, scale)
+  if raw >= 0 then return raw // scale, raw % scale end
+  local q = ((raw >> 1) // scale) * 2
+  local r = raw - q * scale
+  if not math.ult(r, scale) then
+    q = q + 1
+    r = r - scale
+  end
+  return q, r
+end
+local function roundNearestEven(x)
+  local f = math.floor(x)
+  local diff = x - f
+  if diff < 0.5 then return f end
+  if diff > 0.5 then return f + 1 end
+  return (f % 2 == 0) and f or (f + 1)
+end
+local function intFmt(size, signed)
+  if size == 1 then return signed and '<i1' or '<I1' end
+  if size == 2 then return signed and '<i2' or '<I2' end
+  if size == 4 then return signed and '<i4' or '<I4' end
+  if size == 8 then return '<i8' end
+  error('Unsupported custom integer width', 3)
+end
+local function floatFmt(size)
+  if size == 4 then return '<f' end
+  if size == 8 then return '<d' end
+  error('Unsupported custom float width', 3)
+end
+local function reverseStr(s)
+  local out = {}
+  local n = #s
+  for i = 1, n do out[i] = byte(s, n - i + 1) end
+  return char(unpack(out, 1, n))
+end
+local function makeAaConverters(spec)
+  local name, size, usesFloat, mode, scale = spec.name, spec.byteSize, spec.usesFloat, spec.mode, spec.scale
+  local function firstBytes(...)
+    local args = pack(...)
+    return char(unpack(args, 1, size))
+  end
+  if mode == 'fixed_int' then
+    local divKind = spec.divKind or 'idiv'
+    local preserveRemainder = not not spec.preserveRemainder
+    local function readExistingRaw(at, fmt)
+      if not at or at <= 0 or not host.bytes then
+        error('Auto Assembler custom type "'..name..'" preserves the existing memory remainder and requires a readable target address', 3)
+      end
+      local prev = host.bytes(at, size)
+      if not prev or #prev ~= size then
+        error('Auto Assembler custom type "'..name..'" preserves the existing memory remainder and requires a readable target address', 3)
+      end
+      return (sunpack(fmt, prev))
+    end
+    if divKind == 'idiv' then
+      local fmt = intFmt(size, true)
+      local maxRaw = size == 1 and 127 or size == 2 and 32767 or size == 4 and 2147483647 or math.maxinteger
+      local minRaw = size == 1 and -128 or size == 2 and -32768 or size == 4 and -2147483648 or math.mininteger
+      local maxV = maxRaw // scale
+      local minV = truncDiv(minRaw, scale)
+      local function dec(...)
+        local raw = firstBytes(...)
+        return truncDiv((sunpack(fmt, raw)), scale)
+      end
+      local function enc(v, at)
+        local rem = 0
+        if preserveRemainder then
+          local oldRaw = readExistingRaw(at, fmt)
+          rem = oldRaw - truncDiv(oldRaw, scale) * scale
+        end
+        if v < minV or v > maxV then
+          error('Custom fixed-point value out of range', 2)
+        end
+        local scaled = v * scale
+        if (rem > 0 and scaled > maxRaw - rem) or (rem < 0 and scaled < minRaw - rem) then
+          error('Custom fixed-point value out of range', 2)
+        end
+        local raw = spack(fmt, scaled + rem)
+        return byte(raw, 1, size)
+      end
+      return dec, enc
+    elseif divKind == 'div' then
+      local fmt = intFmt(size, false)
+      local function dec(...)
+        local raw = firstBytes(...)
+        local q = udivrem64((sunpack(fmt, raw)), scale)
+        return q
+      end
+      local function enc(v, at)
+        local rem = 0
+        if preserveRemainder then
+          local oldRaw = readExistingRaw(at, fmt)
+          local _, r = udivrem64(oldRaw, scale)
+          rem = r
+        end
+        if size < 8 then
+          local maxRaw = (1 << (size * 8)) - 1
+          local maxV = maxRaw // scale
+          if v < 0 or v > maxV then
+            error('Custom fixed-point value out of range', 2)
+          end
+          local scaled = v * scale
+          if scaled > maxRaw - rem then
+            error('Custom fixed-point value out of range', 2)
+          end
+          local raw = spack(fmt, scaled + rem)
+          return byte(raw, 1, size)
+        else
+          local maxV = udivrem64(-1, scale)
+          if math.ult(maxV, v) then
+            error('Custom fixed-point value out of range', 2)
+          end
+          local scaled = v * scale
+          if math.ult(-1 - rem, scaled) then
+            error('Custom fixed-point value out of range', 2)
+          end
+          local raw = spack(fmt, scaled + rem)
+          return byte(raw, 1, size)
+        end
+      end
+      return dec, enc
+    elseif divKind == 'sar' then
+      local fmt = intFmt(size, true)
+      local maxRaw = size == 1 and 127 or size == 2 and 32767 or size == 4 and 2147483647 or math.maxinteger
+      local minRaw = size == 1 and -128 or size == 2 and -32768 or size == 4 and -2147483648 or math.mininteger
+      local maxV = maxRaw // scale
+      local minV = minRaw // scale
+      local function dec(...)
+        local raw = firstBytes(...)
+        return (sunpack(fmt, raw)) // scale
+      end
+      local function enc(v)
+        if v < minV or v > maxV then
+          error('Custom fixed-point value out of range', 2)
+        end
+        local raw = spack(fmt, v * scale)
+        return byte(raw, 1, size)
+      end
+      return dec, enc
+    elseif divKind == 'shr' then
+      local fmt = intFmt(size, false)
+      local shift, s = 0, scale
+      while s > 1 do
+        s = s >> 1
+        shift = shift + 1
+      end
+      local maxV = size < 8 and (((1 << (size * 8)) - 1) >> shift) or ((-1) >> shift)
+      local function dec(...)
+        local raw = firstBytes(...)
+        return (sunpack(fmt, raw)) >> shift
+      end
+      local function enc(v)
+        if v < 0 or v > maxV then
+          error('Custom fixed-point value out of range', 2)
+        end
+        local raw = spack(fmt, v << shift)
+        return byte(raw, 1, size)
+      end
+      return dec, enc
+    else
+      local msg = 'Auto Assembler custom type "'..name..'" uses an unsupported integer scaling mode'
+      local function fail() error(msg, 2) end
+      return fail, fail
+    end
+  elseif mode == 'fixed_float' then
+    local integerBacked = spec.integerBacked
+    local rounding = spec.rounding or 'none'
+    local fmt = integerBacked and intFmt(size, true) or floatFmt(size)
+    local minRaw = size == 4 and -2147483648 or math.mininteger
+    local maxRaw = size == 4 and 2147483647 or math.maxinteger
+    local function dec(...)
+      local raw = firstBytes(...)
+      return (sunpack(fmt, raw)) / scale
+    end
+    local function enc(v)
+      local scaled = v * scale
+      if scaled ~= scaled or scaled == huge or scaled == -huge then
+        error('Custom fixed-point value out of range', 2)
+      end
+      if integerBacked then
+        if rounding == 'trunc_toward_zero' then
+          scaled = scaled >= 0 and math.floor(scaled) or math.ceil(scaled)
+        elseif rounding == 'round_nearest_even' then
+          scaled = roundNearestEven(scaled)
+        else
+          error('Unsupported custom float rounding mode', 2)
+        end
+        scaled = integer(scaled)
+        if not scaled or scaled < minRaw or scaled > maxRaw then
+          error('Custom fixed-point value out of range', 2)
+        end
+      end
+      local raw = spack(fmt, scaled)
+      return byte(raw, 1, size)
+    end
+    return dec, enc
+  elseif mode == 'byteswap' then
+    local fmt = usesFloat and floatFmt(size) or intFmt(size, false)
+    local function dec(...)
+      local raw = reverseStr(firstBytes(...))
+      return (sunpack(fmt, raw))
+    end
+    local function enc(v)
+      local raw = reverseStr(spack(fmt, v))
+      return byte(raw, 1, size)
+    end
+    return dec, enc
+  elseif mode == 'identity' then
+    local fmt = usesFloat and floatFmt(size) or intFmt(size, false)
+    local function dec(...)
+      local raw = firstBytes(...)
+      return (sunpack(fmt, raw))
+    end
+    local function enc(v)
+      local raw = spack(fmt, v)
+      return byte(raw, 1, size)
+    end
+    return dec, enc
+  else
+    local msg = 'Auto Assembler custom type "'..name..'" uses an unsupported native conversion routine'
+    local function fail() error(msg, 2) end
+    return fail, fail
+  end
+end
 local function number(v, float)
   local n = tonumber(v)
   if not n or n~=n or n==huge or n==-huge then error('Expected finite custom value', 3) end
@@ -85,6 +314,34 @@ env.registerCustomTypeLua=function(name,size,decodeFn,encodeFn,float)
   end)
   t.size,t.float,t.decode,t.encode,t.owner=integer(size),not not float,read,write,owner
   t.props.name,t.props.Name,t.props.ByteSize,t.props.scriptUsesFloat=name,name,t.size,t.float
+  t.props.CustomTypeType,t.props.script,t.props.functiontypename=1,'',''
+  return t.object
+end
+env.registerCustomTypeAutoAssembler=function(script)
+  if type(script)~='string' or not script:find('%S') then
+    error('Expected Auto Assembler custom type script string',2)
+  end
+  local spec=host.parseCustomTypeAA(script)
+  local name,size,float=spec.name,spec.byteSize,not not spec.usesFloat
+  local read,write=makeAaConverters(spec)
+  local key=lower(name)
+  local owner=scope.context()
+  local t=registry[key]
+  if not t then
+    if total>=256 then error('Custom type limit exceeded',2) end
+    local props={CustomTypeType=0, script=script, functiontypename=''}
+    t={props=props,object=proxy(props)}
+    props.byteTableToValue=method(t.object,function(data,at) return decode(t,data,at) end)
+    props.valueToByteTable=method(t.object,function(v,at) return encode(t,v,at) end)
+    total=total+1
+  end
+  if t.busy then error('Cannot replace an active converter',2) end
+  scope.assign(registry,key,t,function()
+    t.expired,t.decode,t.encode,t.owner=true,nil,nil,nil
+  end)
+  t.size,t.float,t.decode,t.encode,t.owner=integer(size),float,read,write,owner
+  t.props.name,t.props.Name,t.props.ByteSize,t.props.scriptUsesFloat=name,name,t.size,t.float
+  t.props.CustomTypeType,t.props.script,t.props.functiontypename=0,script,''
   return t.object
 end
 local function lookup(row)

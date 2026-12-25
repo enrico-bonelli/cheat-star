@@ -353,6 +353,7 @@ impl Editor {
             self.collapsed[positions[key]] = before.collapsed[old];
         }
         self.watches.remap(&keys, &self.table);
+        self.scripts.remap(&self.table);
         self.organization.reset_selection();
         if let Some((&first, others)) = copies.split_first() {
             self.selected = Some(first);
@@ -395,6 +396,7 @@ impl Editor {
                 self.selected = snapshot.selected;
                 self.organization.extra = snapshot.extra;
                 self.watches.remap(&keys, &self.table);
+                self.scripts.remap(&self.table);
             }
             Undo::Value(index, old) => {
                 self.table.entries[index] = *old;

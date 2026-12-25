@@ -1,5 +1,5 @@
 -- Timer objects and their callbacks are local to a single offline run.
-local env, clock, method, scope, invoke, timerOwner, keys = ...
+local env, clock, method, scope, invoke, timerOwner, keys, host = ...
 local live = {}
 local pack, unpack, integer = table.pack, table.unpack, math.tointeger
 
@@ -87,7 +87,9 @@ end
 env.createTimer = create
 env.sleep = function(delay)
   scope.allowMutation()
-  clock:sleep(interval(delay))
+  local ms = interval(delay)
+  if host and host.liveSleep then host.liveSleep(ms) end
+  clock:sleep(ms)
 end
 env.getTickCount = function() return clock:now() end
 env.timer_getEnabled = function(t) return t.Enabled end

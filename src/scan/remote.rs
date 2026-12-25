@@ -339,6 +339,54 @@ impl Session {
         Ok(())
     }
 
+    /// Suspend execution of the attached process via `SIGSTOP`.
+    ///
+    /// Requires `AccessMode::ReadWrite`.
+    pub fn pause(&self) -> Result<()> {
+        ensure!(self.mode == AccessMode::ReadWrite, AccessError::ReadOnly);
+        self.process.check()?;
+        #[cfg(target_os = "linux")]
+        {
+            let raw = i32::try_from(self.process.pid).context("Process ID out of range")?;
+            let pid = rustix::process::Pid::from_raw(raw).context("Invalid process ID")?;
+            rustix::process::kill_process(pid, rustix::process::Signal::STOP)
+                .map_err(|err| super::access::classify(std::io::Error::from(err).into()))?;
+            self.process.check()?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(
+                AccessError::Unsupported("Process pause/unpause is only supported on Linux".into())
+                    .into(),
+            )
+        }
+    }
+
+    /// Resume execution of the attached process via `SIGCONT`.
+    ///
+    /// Requires `AccessMode::ReadWrite`.
+    pub fn unpause(&self) -> Result<()> {
+        ensure!(self.mode == AccessMode::ReadWrite, AccessError::ReadOnly);
+        self.process.check()?;
+        #[cfg(target_os = "linux")]
+        {
+            let raw = i32::try_from(self.process.pid).context("Process ID out of range")?;
+            let pid = rustix::process::Pid::from_raw(raw).context("Invalid process ID")?;
+            rustix::process::kill_process(pid, rustix::process::Signal::CONT)
+                .map_err(|err| super::access::classify(std::io::Error::from(err).into()))?;
+            self.process.check()?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(
+                AccessError::Unsupported("Process pause/unpause is only supported on Linux".into())
+                    .into(),
+            )
+        }
+    }
+
     /// Atomically apply one or more code patches under Stop-All + RIP guard.
     ///
     /// Every patch span must lie inside a private mapping allowed by

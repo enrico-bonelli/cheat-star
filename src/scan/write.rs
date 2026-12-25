@@ -88,8 +88,18 @@ impl Session {
         expected: &[u8],
         bytes: &[u8],
     ) -> Result<bool> {
+        self.write_bytes_if_unchanged_with_policy(address, expected, bytes, self.write_policy)
+    }
+
+    pub(crate) fn write_bytes_if_unchanged_with_policy(
+        &self,
+        address: u64,
+        expected: &[u8],
+        bytes: &[u8],
+        policy: WritePolicy,
+    ) -> Result<bool> {
         ensure!(expected.len() == bytes.len(), "Mismatched sample length");
-        self.write_checked(address, bytes, self.write_policy, Some(expected))
+        self.write_checked(address, bytes, policy, Some(expected))
     }
 
     fn write_checked(
@@ -135,12 +145,6 @@ impl Session {
             }));
         }
         Ok(true)
-    }
-
-    /// Check whether `[address, address + count)` lies inside a single
-    /// writable mapping allowed by this session's `WritePolicy`.
-    pub(crate) fn can_write_span(&self, address: u64, count: usize) -> Result<bool> {
-        self.can_write_span_with_policy(address, count, self.write_policy)
     }
 
     /// Check whether `[address, address + count)` lies inside a single

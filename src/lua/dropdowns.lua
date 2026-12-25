@@ -210,5 +210,7 @@ local function copy(row)
   end
   return result
 end
+local autoAttachList = newList('', false)
+env.getAutoAttachList = function() return autoAttachList end
 env.createStringList = function() return newList(nil, true) end
 return attach, get, set, copy, function(text) return newList(text, true) end

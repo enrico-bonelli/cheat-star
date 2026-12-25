@@ -24,6 +24,7 @@ use backend::Backend;
 pub use capability::Capability;
 
 mod clock;
+mod custom_aa;
 mod lookup;
 mod packed;
 mod program;
@@ -81,6 +82,13 @@ pub struct Session<'a, T = u32> {
     pub extended_stdlib: bool,
     pub responses: Option<&'a Responses>,
     pub timeout: Option<Duration>,
+    /// Optional single-phase override (`Some(true)` = `[ENABLE]` only,
+    /// `Some(false)` = `[DISABLE]` only). `None` runs the default full cycle.
+    pub phase: Option<bool>,
+    /// Optional `WritePolicy` override for live sessions (still requires `ReadWrite`).
+    pub write_policy: Option<crate::scan::WritePolicy>,
+    /// Optional initial symbol bindings carried across interactive script toggles.
+    pub symbols: Option<&'a BTreeMap<String, u64>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -123,6 +131,13 @@ pub(super) fn globals(mode: super::Availability) -> mlua::Result<Vec<(String, bo
     let host = lua.create_table()?;
     let stub = lua.create_function(|_, ()| Ok(()))?;
     host.set("unregister", stub.clone())?;
+    host.set("load", stub.clone())?;
+    host.set("parseCustomTypeAA", stub.clone())?;
+    host.set("utf8ToUtf16", stub.clone())?;
+    host.set("utf16ToUtf8", stub.clone())?;
+    host.set("processList", stub.clone())?;
+    host.set("processIdByName", stub.clone())?;
+    host.set("openProcess", stub.clone())?;
     match mode {
         Offline => {}
         LocalData => {
@@ -135,12 +150,22 @@ pub(super) fn globals(mode: super::Availability) -> mlua::Result<Vec<(String, bo
             host.set("aobModule", stub.clone())?;
             host.set("aobUnique", stub.clone())?;
             host.set("aobModuleUnique", stub.clone())?;
+            host.set("previousOpcode", stub.clone())?;
+            host.set("debugSetBreakpoint", stub.clone())?;
+            host.set("debugGetBreakpointList", stub.clone())?;
+            host.set("debugRemoveBreakpoint", stub.clone())?;
+            host.set("debugGetBreakpointHits", stub.clone())?;
             if mode == Simulation {
                 host.set("simulation", true)?;
                 host.set("patch", stub.clone())?;
                 host.set("writeRecord", stub.clone())?;
                 host.set("allocateMemory", stub.clone())?;
-                host.set("deAlloc", stub)?;
+                host.set("deAlloc", stub.clone())?;
+                host.set("patchCode", stub.clone())?;
+                host.set("compareExchangeInteger", stub.clone())?;
+                host.set("fullAccess", stub.clone())?;
+                host.set("pause", stub.clone())?;
+                host.set("unpause", stub)?;
             }
         }
         _ => return Err(Error::runtime("Invalid Lua catalog mode")),
@@ -692,6 +717,183 @@ impl Drop for DepthGuard<'_> {
     }
 }
 
+struct EnvGuard<'a> {
+    slot: &'a RefCell<Option<mlua::Table>>,
+    previous: Option<mlua::Table>,
+}
+
+impl<'a> EnvGuard<'a> {
+    fn push(slot: &'a RefCell<Option<mlua::Table>>, next: mlua::Table) -> Self {
+        let previous = slot.borrow_mut().replace(next);
+        Self { slot, previous }
+    }
+}
+
+impl Drop for EnvGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot.borrow_mut() = self.previous.take();
+    }
+}
+
+fn std_error_is_read_only(mut cur: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if cur.downcast_ref::<crate::scan::AccessError>()
+            == Some(&crate::scan::AccessError::ReadOnly)
+        {
+            return true;
+        }
+        let Some(next) = cur.source() else {
+            return false;
+        };
+        cur = next;
+    }
+}
+
+fn lua_error_is_read_only(err: &Error) -> bool {
+    match err {
+        Error::CallbackError { cause, .. } => lua_error_is_read_only(cause),
+        Error::ExternalError(ext) => std_error_is_read_only(ext.as_ref()),
+        _ => false,
+    }
+}
+
+const MAX_LOAD_CHUNK_BYTES: usize = 256 * 1024;
+
+fn strip_exe_suffix(name: &str) -> &str {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+    if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    }
+}
+
+fn process_name_matches(actual: &str, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return false;
+    }
+    actual.eq_ignore_ascii_case(q)
+        || strip_exe_suffix(actual).eq_ignore_ascii_case(strip_exe_suffix(q))
+}
+
+fn process_matches_query(pid: u32, comm: &str, query: &str) -> bool {
+    if process_name_matches(comm, query) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if comm.len() >= 15
+        && let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe"))
+        && let Some(base) = exe.file_name().and_then(|s| s.to_str())
+        && process_name_matches(base, query)
+    {
+        return true;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+    false
+}
+
+fn parse_hex_bytes(input: &str) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        input.len() <= 4096,
+        "patchCode hex input exceeds maximum length"
+    );
+    let compact: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    anyhow::ensure!(
+        !compact.is_empty()
+            && compact.len() <= 512
+            && compact.len().is_multiple_of(2)
+            && compact.bytes().all(|b| b.is_ascii_hexdigit()),
+        "patchCode requires equal hex byte strings in 1..256 bytes"
+    );
+    let mut out = Vec::with_capacity(compact.len() / 2);
+    for pair in compact.as_bytes().as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair).expect("ascii hex");
+        out.push(u8::from_str_radix(s, 16)?);
+    }
+    Ok(out)
+}
+
+fn read_only_lua_error() -> Error {
+    Error::external(anyhow::Error::new(crate::scan::AccessError::ReadOnly).context("read_only"))
+}
+
+fn watch_report_to_lua(
+    lua: &Lua,
+    report: Option<crate::scan::WatchReport>,
+) -> mlua::Result<mlua::Table> {
+    let tbl = lua.create_table()?;
+    let Some(report) = report else {
+        tbl.raw_set("active", false)?;
+        tbl.raw_set("total_hits", 0u64)?;
+        tbl.raw_set("truncated", false)?;
+        tbl.raw_set("error", mlua::Value::Nil)?;
+        tbl.raw_set("hits", lua.create_table()?)?;
+        return Ok(tbl);
+    };
+    tbl.raw_set("address", report.address)?;
+    if !report.specs.is_empty() {
+        let specs = lua.create_table_with_capacity(report.specs.len(), 0)?;
+        for (i, s) in report.specs.iter().enumerate() {
+            let entry = lua.create_table()?;
+            entry.raw_set("address", s.address)?;
+            entry.raw_set("size", s.size)?;
+            entry.raw_set(
+                "kind",
+                match s.kind {
+                    crate::scan::WatchAccess::Execute => "execute",
+                    crate::scan::WatchAccess::Write => "write",
+                    crate::scan::WatchAccess::ReadWrite => "read_write",
+                },
+            )?;
+            entry.raw_set("slot", i as u8)?;
+            specs.raw_set(i + 1, entry)?;
+        }
+        tbl.raw_set("specs", specs)?;
+    }
+    tbl.raw_set("active", report.active)?;
+    tbl.raw_set("total_hits", report.total_hits)?;
+    tbl.raw_set("truncated", report.truncated)?;
+    tbl.raw_set("error", report.error)?;
+    let hits = lua.create_table_with_capacity(report.hits.len(), 0)?;
+    for (i, h) in report.hits.into_iter().enumerate() {
+        let entry = lua.create_table()?;
+        entry.raw_set("rip", h.rip)?;
+        entry.raw_set("instruction_address", h.instruction_address)?;
+        entry.raw_set("instruction", h.instruction)?;
+        entry.raw_set("module_offset", h.module_offset)?;
+        entry.raw_set("slot", h.slot)?;
+        entry.raw_set("count", h.count)?;
+        entry.raw_set("last_tid", h.last_tid)?;
+        let regs = lua.create_table()?;
+        let r = h.registers;
+        regs.raw_set("RAX", r.rax)?;
+        regs.raw_set("RBX", r.rbx)?;
+        regs.raw_set("RCX", r.rcx)?;
+        regs.raw_set("RDX", r.rdx)?;
+        regs.raw_set("RSI", r.rsi)?;
+        regs.raw_set("RDI", r.rdi)?;
+        regs.raw_set("RBP", r.rbp)?;
+        regs.raw_set("RSP", r.rsp)?;
+        regs.raw_set("R8", r.r8)?;
+        regs.raw_set("R9", r.r9)?;
+        regs.raw_set("R10", r.r10)?;
+        regs.raw_set("R11", r.r11)?;
+        regs.raw_set("R12", r.r12)?;
+        regs.raw_set("R13", r.r13)?;
+        regs.raw_set("R14", r.r14)?;
+        regs.raw_set("R15", r.r15)?;
+        regs.raw_set("RIP", r.rip)?;
+        regs.raw_set("EFLAGS", r.eflags)?;
+        regs.raw_set("CS", r.cs)?;
+        entry.raw_set("registers", regs)?;
+        hits.raw_set(i + 1, entry)?;
+    }
+    tbl.raw_set("hits", hits)?;
+    Ok(tbl)
+}
+
 // These names deliberately bypass numeric, module and pointer resolution.
 fn local_address(value: &str) -> Option<(&str, usize)> {
     let (name, offset) = match value.trim().split_once('+') {
@@ -839,6 +1041,8 @@ impl Table {
             extended_stdlib,
             responses,
             timeout,
+            write_policy,
+            symbols,
             ..
         } = options;
         anyhow::ensure!(
@@ -897,7 +1101,15 @@ impl Table {
         }
         let backend = match (image, live) {
             (Some(m), None) => Some(Backend::image_with(m, progress.clone(), offline_budget)),
-            (None, Some(s)) => Some(Backend::live_with(s, progress.clone(), live_budget)),
+            (None, Some(s)) => {
+                let policy = write_policy.unwrap_or_else(|| s.write_policy());
+                Some(Backend::live_with_policy(
+                    s,
+                    progress.clone(),
+                    live_budget,
+                    policy,
+                ))
+            }
             (None, None) => None,
             (Some(_), Some(_)) => unreachable!(),
         };
@@ -908,6 +1120,7 @@ impl Table {
             simulate,
             extended_stdlib || live.is_some(),
             responses,
+            symbols,
             run_start,
             progress,
             result,
@@ -923,6 +1136,7 @@ impl Table {
         simulate: bool,
         extended: bool,
         responses: Option<&Responses>,
+        initial_symbols: Option<&BTreeMap<String, u64>>,
         run_start: Instant,
         progress: Rc<Progress>,
         result: Option<&mut Option<MemoryImage>>,
@@ -934,8 +1148,19 @@ impl Table {
         let mut virtual_ui = None;
         let mut dependencies = Vec::new();
         let stack = RefCell::new(Vec::new());
-        let offline = RefCell::new(Offline::default());
-        let names = RefCell::new(lookup::Names::default());
+        let mut initial_offline = Offline::default();
+        let mut initial_names = lookup::Names::default();
+        if let Some(syms) = initial_symbols {
+            for (name, &addr) in syms {
+                let key = name.to_ascii_lowercase();
+                if initial_offline.symbols.len() < MAX_SYMBOLS {
+                    initial_offline.symbols.insert(key.clone(), addr);
+                    initial_names.register(&key, Some(name.clone()));
+                }
+            }
+        }
+        let offline = RefCell::new(initial_offline);
+        let names = RefCell::new(initial_names);
         let writable = backend.as_ref().is_some_and(|b| b.is_writable(simulate));
         let writes = Cell::new(WriteReport::default());
         let fatal = Rc::new(RefCell::new(None::<Fatal>));
@@ -1021,6 +1246,239 @@ impl Table {
         let scope_result = lua.scope(|scope| {
             let host = lua.create_table()?;
             host.set("pid", backend.as_ref().map_or(0, Backend::pid))?;
+            if let Some(name) = backend.as_ref().and_then(Backend::process_name) {
+                host.set("processName", name)?;
+            }
+            host.set(
+                "load",
+                scope.create_function(
+                    |lua,
+                     (chunk, chunkname, mode, custom_env): (
+                        mlua::String,
+                        Option<String>,
+                        Option<String>,
+                        Option<mlua::Table>,
+                    )| {
+                        check_fatal(&fatal, &progress)?;
+                        let raw = chunk.as_bytes();
+                        if raw.len() > MAX_LOAD_CHUNK_BYTES {
+                            return Err(Error::runtime(
+                                "Lua load chunk exceeds 256 KiB limit",
+                            ));
+                        }
+                        if let Some(m) = mode.as_deref()
+                            && m != "t"
+                        {
+                            return Ok((
+                                None::<mlua::Function>,
+                                Some("Binary Lua chunks are disabled (text mode 't' only)".to_owned()),
+                            ));
+                        }
+                        if raw.first() == Some(&0x1b) {
+                            return Ok((
+                                None::<mlua::Function>,
+                                Some("Binary Lua chunks are disabled (text mode 't' only)".to_owned()),
+                            ));
+                        }
+                        let target_env = match custom_env {
+                            Some(e) => e,
+                            None => lua_env_slot
+                                .borrow()
+                                .clone()
+                                .ok_or_else(|| Error::runtime("Lua environment not ready"))?,
+                        };
+                        let name = chunkname
+                            .as_deref()
+                            .unwrap_or("=(load)")
+                            .chars()
+                            .take(256)
+                            .collect::<String>();
+                        let source = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+                        match lua
+                            .load(source)
+                            .set_name(name)
+                            .set_mode(mlua::ChunkMode::Text)
+                            .set_environment(target_env)
+                            .into_function()
+                        {
+                            Ok(func) => Ok((Some(func), None)),
+                            Err(err) => Ok((None, Some(err.to_string()))),
+                        }
+                    },
+                )?,
+            )?;
+            host.set(
+                "utf8ToUtf16",
+                lua.create_function(|lua, text: mlua::String| {
+                    let raw = text.as_bytes();
+                    if raw.len() > 512 * 1024 {
+                        return Err(Error::runtime("Wide string exceeds 512 KiB limit"));
+                    }
+                    let s = std::str::from_utf8(&raw).map_err(Error::external)?;
+                    let mut out = Vec::with_capacity(s.len().saturating_mul(2));
+                    for unit in s.encode_utf16() {
+                        out.extend_from_slice(&unit.to_le_bytes());
+                    }
+                    lua.create_string(out)
+                })?,
+            )?;
+            host.set(
+                "utf16ToUtf8",
+                lua.create_function(|lua, raw: mlua::String| {
+                    let bytes = raw.as_bytes();
+                    if bytes.len() > 1024 * 1024 {
+                        return Err(Error::runtime("Wide byte table exceeds 1 MiB limit"));
+                    }
+                    let mut units = Vec::with_capacity(bytes.len().div_ceil(2));
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        let lo = bytes[i];
+                        let hi = bytes.get(i + 1).copied().unwrap_or(0);
+                        let u = u16::from_le_bytes([lo, hi]);
+                        if u == 0 {
+                            break;
+                        }
+                        units.push(u);
+                        i += 2;
+                    }
+                    let decoded: String = char::decode_utf16(units)
+                        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                        .collect();
+                    lua.create_string(decoded)
+                })?,
+            )?;
+            host.set(
+                "parseCustomTypeAA",
+                scope.create_function(|lua, script: String| {
+                    check_fatal(&fatal, &progress)?;
+                    let bitness = memory_width.map_or(64, |w| (w * 8) as u32);
+                    let parsed = custom_aa::parse_custom_type_aa(&script, bitness)
+                        .map_err(Error::external)?;
+                    let tbl = lua.create_table()?;
+                    tbl.raw_set("name", parsed.name)?;
+                    tbl.raw_set("byteSize", parsed.byte_size)?;
+                    tbl.raw_set("usesFloat", parsed.uses_float)?;
+                    match parsed.mode {
+                        custom_aa::CustomAaMode::Identity => {
+                            tbl.raw_set("mode", "identity")?;
+                        }
+                        custom_aa::CustomAaMode::ByteSwap => {
+                            tbl.raw_set("mode", "byteswap")?;
+                        }
+                        custom_aa::CustomAaMode::FixedPointInt {
+                            scale,
+                            div_kind,
+                            preserve_remainder,
+                        } => {
+                            tbl.raw_set("mode", "fixed_int")?;
+                            tbl.raw_set("scale", scale)?;
+                            tbl.raw_set(
+                                "divKind",
+                                match div_kind {
+                                    custom_aa::IntDivKind::SignedDiv => "idiv",
+                                    custom_aa::IntDivKind::UnsignedDiv => "div",
+                                    custom_aa::IntDivKind::SignedShift => "sar",
+                                    custom_aa::IntDivKind::UnsignedShift => "shr",
+                                },
+                            )?;
+                            tbl.raw_set("preserveRemainder", preserve_remainder)?;
+                        }
+                        custom_aa::CustomAaMode::FixedPointFloat {
+                            scale,
+                            integer_backed,
+                            rounding,
+                        } => {
+                            tbl.raw_set("mode", "fixed_float")?;
+                            tbl.raw_set("scale", scale)?;
+                            tbl.raw_set("integerBacked", integer_backed)?;
+                            tbl.raw_set(
+                                "rounding",
+                                match rounding {
+                                    custom_aa::FloatRounding::None => "none",
+                                    custom_aa::FloatRounding::TruncTowardZero => {
+                                        "trunc_toward_zero"
+                                    }
+                                    custom_aa::FloatRounding::RoundNearestEven => {
+                                        "round_nearest_even"
+                                    }
+                                },
+                            )?;
+                        }
+                        custom_aa::CustomAaMode::Unsupported => {
+                            tbl.raw_set("mode", "unsupported")?;
+                        }
+                    }
+                    Ok(tbl)
+                })?,
+            )?;
+            host.set(
+                "processList",
+                scope.create_function(|lua, ()| {
+                    check_fatal(&fatal, &progress)?;
+                    let tbl = lua.create_table()?;
+                    if backend.as_ref().is_some_and(Backend::is_live) {
+                        for proc in crate::scan::Process::list().map_err(Error::external)? {
+                            tbl.raw_set(proc.pid, proc.name)?;
+                        }
+                    }
+                    Ok(tbl)
+                })?,
+            )?;
+            host.set(
+                "processIdByName",
+                scope.create_function(|_, name: String| {
+                    check_fatal(&fatal, &progress)?;
+                    if let Some(Backend::Live { session, .. }) = &backend {
+                        let attached = session.process();
+                        if process_matches_query(attached.pid, &attached.name, &name) {
+                            return Ok(Some(attached.pid));
+                        }
+                        for proc in crate::scan::Process::list().map_err(Error::external)? {
+                            if process_matches_query(proc.pid, &proc.name, &name) {
+                                return Ok(Some(proc.pid));
+                            }
+                        }
+                    }
+                    Ok(None::<u32>)
+                })?,
+            )?;
+            host.set(
+                "raise",
+                scope.create_function(|_, (message, raw): (String, mlua::Value)| {
+                    if let mlua::Value::Error(err) = raw
+                        && lua_error_is_read_only(&err)
+                    {
+                        return Err::<(), Error>(Error::external(
+                            anyhow::Error::new(crate::scan::AccessError::ReadOnly)
+                                .context(message),
+                        ));
+                    }
+                    Ok(())
+                })?,
+            )?;
+            host.set(
+                "openProcess",
+                scope.create_function(|_, target: mlua::Value| {
+                    check_fatal(&fatal, &progress)?;
+                    let matched = match (&backend, target) {
+                        (Some(Backend::Live { session, .. }), mlua::Value::Integer(pid)) => {
+                            u32::try_from(pid).ok() == Some(session.process().pid)
+                        }
+                        (Some(Backend::Live { session, .. }), mlua::Value::String(name)) => {
+                            let q = name.to_str()?;
+                            let attached = session.process();
+                            process_matches_query(attached.pid, &attached.name, &q)
+                        }
+                        (_, mlua::Value::Integer(_)) | (_, mlua::Value::String(_)) => false,
+                        _ => {
+                            return Err(Error::runtime(
+                                "openProcess expects a process ID integer or process name string",
+                            ));
+                        }
+                    };
+                    Ok(matched)
+                })?,
+            )?;
             if extended {
                 host.set("extendedStdlib", true)?;
                 host.set(
@@ -1246,6 +1704,280 @@ impl Table {
             if let Some(memory) = &backend {
                 host.set("width", memory_width)?;
                 host.set(
+                    "pause",
+                    scope.create_function(|_, ()| {
+                        allow_mutation()?;
+                        if !writable {
+                            return Err(read_only_lua_error());
+                        }
+                        check_fatal(&fatal, &progress)?;
+                        memory.pause().map_err(Error::external)?;
+                        Ok(true)
+                    })?,
+                )?;
+                host.set(
+                    "unpause",
+                    scope.create_function(|_, ()| {
+                        allow_mutation()?;
+                        if !writable {
+                            return Err(read_only_lua_error());
+                        }
+                        check_fatal(&fatal, &progress)?;
+                        memory.unpause().map_err(Error::external)?;
+                        Ok(true)
+                    })?,
+                )?;
+                host.set(
+                    "debugSetBreakpoint",
+                    scope.create_function(|_, (at, size, trigger): (u64, u8, i64)| {
+                        allow_mutation()?;
+                        check_fatal(&fatal, &progress)?;
+                        let kind = match trigger {
+                            0 => crate::scan::WatchAccess::Execute,
+                            1 => crate::scan::WatchAccess::ReadWrite,
+                            2 => crate::scan::WatchAccess::Write,
+                            other => {
+                                return Err(Error::runtime(format!(
+                                    "Unsupported breakpoint trigger {other}; expected bptExecute (0), bptAccess (1), or bptWrite (2)"
+                                )));
+                            }
+                        };
+                        let effective_size = if kind == crate::scan::WatchAccess::Execute {
+                            1
+                        } else {
+                            size
+                        };
+                        memory
+                            .debug_set_breakpoint(at, effective_size, kind)
+                            .map_err(Error::external)?;
+                        Ok(true)
+                    })?,
+                )?;
+                host.set(
+                    "debugGetBreakpointList",
+                    scope.create_function(|lua, ()| {
+                        check_fatal(&fatal, &progress)?;
+                        let list = memory.debug_get_breakpoint_list();
+                        let tbl = lua.create_table_with_capacity(list.len(), 0)?;
+                        for (i, addr) in list.into_iter().enumerate() {
+                            tbl.raw_set(i + 1, addr)?;
+                        }
+                        Ok(tbl)
+                    })?,
+                )?;
+                host.set(
+                    "debugRemoveBreakpoint",
+                    scope.create_function(|_, at: u64| {
+                        allow_mutation()?;
+                        check_fatal(&fatal, &progress)?;
+                        memory.debug_remove_breakpoint(at).map_err(Error::external)
+                    })?,
+                )?;
+                host.set(
+                    "debugGetBreakpointHits",
+                    scope.create_function(|lua, filter: Option<u64>| {
+                        check_fatal(&fatal, &progress)?;
+                        let report = memory.debug_get_breakpoint_hits(filter);
+                        watch_report_to_lua(lua, report)
+                    })?,
+                )?;
+                if memory.is_live() {
+                    host.set(
+                        "liveSleep",
+                        scope.create_function(|_, ms: u32| {
+                            check_fatal(&fatal, &progress)?;
+                            let target = Instant::now() + Duration::from_millis(u64::from(ms));
+                            while Instant::now() < target {
+                                check_fatal(&fatal, &progress)?;
+                                let rem = target.saturating_duration_since(Instant::now());
+                                std::thread::sleep(rem.min(Duration::from_millis(5)));
+                            }
+                            check_fatal(&fatal, &progress)?;
+                            Ok(())
+                        })?,
+                    )?;
+                }
+                host.set(
+                    "previousOpcode",
+                    scope.create_function(|_, at: u64| {
+                        check_fatal(&fatal, &progress)?;
+                        memory.previous_opcode(at).map_err(Error::external)
+                    })?,
+                )?;
+                host.set(
+                    "patchCode",
+                    scope.create_function(
+                        |_,
+                         (at, expected_hex, replacement_hex, tramp_addr, tramp_size): (
+                            u64,
+                            String,
+                            String,
+                            Option<u64>,
+                            Option<usize>,
+                        )| {
+                            allow_mutation()?;
+                            if !writable {
+                                return Err(read_only_lua_error());
+                            }
+                            check_fatal(&fatal, &progress)?;
+                            let expected =
+                                parse_hex_bytes(&expected_hex).map_err(Error::external)?;
+                            let replacement =
+                                parse_hex_bytes(&replacement_hex).map_err(Error::external)?;
+                            if expected.len() != replacement.len() {
+                                return Err(Error::runtime(
+                                    "patchCode requires equal hex byte strings in 1..256 bytes",
+                                ));
+                            }
+                            let mut guarded_ranges = Vec::new();
+                            if let (Some(t_addr), Some(t_size)) = (tramp_addr, tramp_size)
+                                && t_addr != 0
+                                && t_size > 0
+                            {
+                                if t_size > crate::scan::MAX_REMOTE_SIZE {
+                                    return Err(Error::runtime(
+                                        "patchCode trampoline size exceeds maximum",
+                                    ));
+                                }
+                                let t_end = t_addr
+                                    .checked_add(t_size as u64)
+                                    .ok_or_else(|| Error::runtime("Trampoline address overflow"))?;
+                                guarded_ranges.push((t_addr, t_end));
+                            }
+                            let mut report = writes.get();
+                            if report.operations >= 4096
+                                || report.bytes + replacement.len() > 1024 * 1024
+                            {
+                                return Err(Error::runtime(if simulate {
+                                    "Simulated write limit exceeded"
+                                } else {
+                                    "Live write limit exceeded"
+                                }));
+                            }
+                            match memory.patch_code(at, &expected, &replacement, &guarded_ranges) {
+                                Ok(()) => {
+                                    report.operations += 1;
+                                    report.bytes += replacement.len();
+                                    names.borrow_mut().invalidate();
+                                    writes.set(report);
+                                    Ok(true)
+                                }
+                                Err(err) => {
+                                    if let Some(&crate::scan::AccessError::PartialWrite {
+                                        address,
+                                        written,
+                                        total,
+                                    }) = err.downcast_ref::<crate::scan::AccessError>()
+                                    {
+                                        report.operations += 1;
+                                        report.bytes += written;
+                                        names.borrow_mut().invalidate();
+                                        writes.set(report);
+                                        let detail = format!(
+                                            "{err:#} (total writes recorded: {} ops, {} bytes)",
+                                            report.operations, report.bytes
+                                        );
+                                        *fatal.borrow_mut() = Some(Fatal::PartialWrite {
+                                            address,
+                                            written,
+                                            total,
+                                            detail: detail.clone(),
+                                        });
+                                        return Err(Error::runtime(detail));
+                                    }
+                                    Err(Error::external(err))
+                                }
+                            }
+                        },
+                    )?,
+                )?;
+                host.set(
+                    "compareExchangeInteger",
+                    scope.create_function(|_, (at, expected, desired): (u64, i64, i64)| {
+                        allow_mutation()?;
+                        if !writable {
+                            return Err(read_only_lua_error());
+                        }
+                        check_fatal(&fatal, &progress)?;
+                        let min32 = i64::from(i32::MIN);
+                        let max32 = i64::from(u32::MAX);
+                        if !(min32..=max32).contains(&expected)
+                            || !(min32..=max32).contains(&desired)
+                        {
+                            return Err(Error::runtime(
+                                "compareExchangeInteger values must fit in 32-bit signed/unsigned range",
+                            ));
+                        }
+                        let mut report = writes.get();
+                        if report.operations >= 4096 || report.bytes + 4 > 1024 * 1024 {
+                            return Err(Error::runtime(if simulate {
+                                "Simulated write limit exceeded"
+                            } else {
+                                "Live write limit exceeded"
+                            }));
+                        }
+                        match memory.compare_exchange_u32(at, expected as u32, desired as u32) {
+                            Ok(swapped) => {
+                                if swapped {
+                                    report.operations += 1;
+                                    report.bytes += 4;
+                                    names.borrow_mut().invalidate();
+                                    writes.set(report);
+                                }
+                                Ok(swapped)
+                            }
+                            Err(err) => {
+                                if let Some(&crate::scan::AccessError::PartialWrite {
+                                    address,
+                                    written,
+                                    total,
+                                }) = err.downcast_ref::<crate::scan::AccessError>()
+                                {
+                                    report.operations += 1;
+                                    report.bytes += written;
+                                    names.borrow_mut().invalidate();
+                                    writes.set(report);
+                                    let detail = format!(
+                                        "{err:#} (total writes recorded: {} ops, {} bytes)",
+                                        report.operations, report.bytes
+                                    );
+                                    *fatal.borrow_mut() = Some(Fatal::PartialWrite {
+                                        address,
+                                        written,
+                                        total,
+                                        detail: detail.clone(),
+                                    });
+                                    return Err(Error::runtime(detail));
+                                }
+                                Err(Error::external(err))
+                            }
+                        }
+                    })?,
+                )?;
+                host.set(
+                    "fullAccess",
+                    scope.create_function(|_, (at, size): (u64, usize)| {
+                        allow_mutation()?;
+                        if !writable {
+                            return Err(read_only_lua_error());
+                        }
+                        check_fatal(&fatal, &progress)?;
+                        let mut report = writes.get();
+                        if report.operations >= 4096 {
+                            return Err(Error::runtime(if simulate {
+                                "Simulated write limit exceeded"
+                            } else {
+                                "Live write limit exceeded"
+                            }));
+                        }
+                        memory.full_access(at, size).map_err(Error::external)?;
+                        report.operations += 1;
+                        names.borrow_mut().invalidate();
+                        writes.set(report);
+                        Ok(true)
+                    })?,
+                )?;
+                host.set(
                     "scan",
                     scope.create_function(
                         |_, (params, old): (mlua::Table, Option<mlua::AnyUserData>)| {
@@ -1368,6 +2100,7 @@ impl Table {
                         mt.raw_set("__metatable", false)?;
                         sandbox.set_metatable(Some(mt))?;
                         sandbox.raw_set("_G", sandbox.clone())?;
+                        let _env_guard = EnvGuard::push(&lua_env_slot, sandbox.clone());
                         let mut aa_backend = LuaAaBackend {
                             lua,
                             env: sandbox,
@@ -1895,13 +2628,22 @@ impl Table {
             check_fatal(&fatal, &progress)?;
             Ok(())
         });
+        if let Some(memory) = &backend {
+            memory.teardown_live();
+        }
         if let Some(terminal) = fatal.borrow().clone() {
             return Err(terminal.into_anyhow());
         }
         if progress.cancelled() {
             anyhow::bail!("Lua wall time limit exceeded");
         }
-        scope_result?;
+        if let Err(err) = scope_result {
+            if lua_error_is_read_only(&err) {
+                return Err(anyhow::Error::new(crate::scan::AccessError::ReadOnly)
+                    .context(format!("{err}")));
+            }
+            return Err(err.into());
+        }
         let report = clock.take::<clock::Clock>()?.report;
         if let Some(result) = result {
             *result = backend.and_then(Backend::into_image);
@@ -1971,6 +2713,7 @@ writeInteger(0x100C, 99)
                 clock,
                 true,
                 false,
+                None,
                 None,
                 Instant::now(),
                 progress,

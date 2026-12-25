@@ -1003,6 +1003,7 @@ fn build_instruction(
         "add" | "sub" | "adc" | "sbb" | "cmp" | "and" | "or" | "xor" => build_alu(&m, ops, mem),
         "test" => build_test(ops, mem),
         "inc" | "dec" | "neg" | "not" | "mul" | "div" | "idiv" => build_unary(&m, ops, mem),
+        "bswap" => build_bswap(ops),
         "imul" => build_imul(ops, mem),
         "shl" | "sal" | "shr" | "sar" | "rol" | "ror" => build_shift(&m, ops, mem),
         "sete" | "setz" | "setne" | "setnz" | "setg" | "setnle" | "setge" | "setnl" | "setl"
@@ -1013,9 +1014,8 @@ fn build_instruction(
         "movss" | "movsd" | "movaps" | "movups" | "movd" | "movq" | "addss" | "addsd" | "subss"
         | "subsd" | "mulss" | "mulsd" | "divss" | "divsd" | "xorps" | "xorpd" | "ucomiss"
         | "ucomisd" | "comiss" | "comisd" | "cvtsi2ss" | "cvtsi2sd" | "cvttss2si" | "cvttsd2si"
-        | "cvtss2sd" | "cvtsd2ss" | "minss" | "minsd" | "maxss" | "maxsd" => {
-            build_sse(&m, ops, mem)
-        }
+        | "cvtss2si" | "cvtsd2si" | "cvtss2sd" | "cvtsd2ss" | "minss" | "minsd" | "maxss"
+        | "maxsd" => build_sse(&m, ops, mem),
 
         _ => bail!("Unsupported instruction '{mnemonic}'"),
     }
@@ -1857,6 +1857,19 @@ fn build_unary(
     }
 }
 
+fn build_bswap(ops: &[Operand]) -> Result<Instruction> {
+    ensure!(ops.len() == 1, "'bswap' expects 1 operand");
+    match &ops[0] {
+        Operand::Reg(r, RegClass::Gpr32) => {
+            Instruction::with1(Code::Bswap_r32, *r).map_err(iced_err)
+        }
+        Operand::Reg(r, RegClass::Gpr64) => {
+            Instruction::with1(Code::Bswap_r64, *r).map_err(iced_err)
+        }
+        _ => bail!("'bswap' requires a 32-bit or 64-bit general-purpose register"),
+    }
+}
+
 fn build_imul(
     ops: &[Operand],
     mem: impl Fn(&MemSpec) -> Result<MemoryOperand>,
@@ -2214,11 +2227,13 @@ fn build_sse(
                 _ => bail!("Invalid source operand for '{m}'"),
             }
         }
-        "cvttss2si" | "cvttsd2si" => {
-            let (c32, c64) = if m == "cvttss2si" {
-                (Code::Cvttss2si_r32_xmmm32, Code::Cvttss2si_r64_xmmm32)
-            } else {
-                (Code::Cvttsd2si_r32_xmmm64, Code::Cvttsd2si_r64_xmmm64)
+        "cvttss2si" | "cvttsd2si" | "cvtss2si" | "cvtsd2si" => {
+            let (c32, c64) = match m {
+                "cvttss2si" => (Code::Cvttss2si_r32_xmmm32, Code::Cvttss2si_r64_xmmm32),
+                "cvttsd2si" => (Code::Cvttsd2si_r32_xmmm64, Code::Cvttsd2si_r64_xmmm64),
+                "cvtss2si" => (Code::Cvtss2si_r32_xmmm32, Code::Cvtss2si_r64_xmmm32),
+                "cvtsd2si" => (Code::Cvtsd2si_r32_xmmm64, Code::Cvtsd2si_r64_xmmm64),
+                _ => unreachable!(),
             };
             let code = match ops[0] {
                 Operand::Reg(_, RegClass::Gpr32) => c32,

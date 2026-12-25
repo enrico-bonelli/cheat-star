@@ -163,6 +163,7 @@ impl App {
             .doc
             .get_or_insert_with(|| Editor::new(Table::empty(), None));
         doc.watches.bind(self.scanner.session.as_ref());
+        doc.scripts.bind(self.scanner.session.as_ref());
         if records.is_empty() {
             return true;
         }
@@ -282,6 +283,7 @@ impl App {
                 doc.table = table;
                 doc.organization = Default::default();
                 doc.watches.rekey(&old_keys, &doc.table);
+                doc.scripts.rekey(&old_keys, &doc.table);
                 self.error = None;
             }
             Err(err) => {
@@ -455,6 +457,7 @@ impl App {
         }
         if let Some(doc) = &mut self.doc {
             doc.watches.bind(self.scanner.session.as_ref());
+            doc.scripts.bind(self.scanner.session.as_ref());
             Panel::bottom("status")
                 .frame(Frame::new().fill(SURFACE).inner_margin(5))
                 .resizable(false)
@@ -484,6 +487,7 @@ impl App {
                             );
                         }
                         doc.watches.status(ui);
+                        doc.scripts.status(ui);
                     });
                 });
         }
@@ -576,6 +580,11 @@ impl App {
             }
             if let Some(doc) = &mut self.doc {
                 doc.watches.bind(self.scanner.session.as_ref());
+                doc.scripts.bind(self.scanner.session.as_ref());
+                if doc.scripts.poll(&ctx, &doc.table, &mut doc.collapsed) {
+                    doc.watches.refresh();
+                    self.scanner.visible.invalidate();
+                }
                 doc.watches.tick(&panes.table.list);
                 if active {
                     doc.organization.shortcuts(&ctx);
@@ -766,6 +775,7 @@ struct Editor {
     selected: Option<usize>,
     show_lua: bool,
     watches: watch::Watches,
+    scripts: scripts::ScriptRunner,
     add_requested: bool,
     browse: Option<(u64, Kind)>,
     find_pointers: Option<(u64, Kind)>,
@@ -775,6 +785,8 @@ struct Editor {
 
 #[path = "desktop/editor.rs"]
 mod editor;
+#[path = "desktop/scripts.rs"]
+mod scripts;
 #[cfg(test)]
 #[path = "desktop/tests.rs"]
 mod tests;

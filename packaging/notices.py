@@ -37,6 +37,17 @@ for package in sorted(packages, key=lambda p: (p["name"], p["version"])):
         assert package["repository"] == parent["repository"] and package["license"] == parent["license"] == "MIT"
         root = Path(parent["manifest_path"]).parent
         files.append(root / "LICENSE")
+    if name == "iced-x86" and not files:
+        # Published from the iced monorepo without a root LICENSE file; extract SPDX + copyright from src/lib.rs.
+        assert package["license"] == "MIT"
+        header = (root / "src/lib.rs").read_text().splitlines()[:2]
+        assert header[0] == "// SPDX-License-Identifier: MIT" and header[1].startswith("// Copyright ")
+        mit_body = (Path(__file__).resolve().parent.parent / "LICENSE").read_text()
+        mit_body = mit_body[mit_body.index("Permission is hereby granted"):].strip()
+        notice = f"MIT License\n\n{header[1].removeprefix('// ')}\n\n{mit_body}"
+        print(f"  [{texts.setdefault(notice, len(texts) + 1)}] src/lib.rs (SPDX-License-Identifier: MIT)")
+        print()
+        continue
     if not any(p.is_file() and p.parent == root for p in files):
         if "Apache-2.0" not in package["license"]:
             raise SystemExit(f"Review missing license for {name}")

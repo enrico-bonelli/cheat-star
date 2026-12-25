@@ -492,6 +492,7 @@ pub fn dispatch() -> Action {
                     extended_stdlib: live.is_some(),
                     responses: responses.as_ref(),
                     timeout: Some(std::time::Duration::from_secs(timeout_seconds)),
+                    ..Default::default()
                 },
                 &local_data,
             );

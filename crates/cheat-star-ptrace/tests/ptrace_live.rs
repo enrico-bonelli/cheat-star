@@ -124,8 +124,9 @@ fn helper_child() {
         }
     });
 
-    // Watched 4-byte aligned value.
+    // Watched 4-byte aligned values (var A and var B).
     let watched = Box::into_raw(Box::new(0x1234_5678u32));
+    let watched_b = Box::into_raw(Box::new(0x8765_4321u32));
 
     // RWX spin page:
     //   0: f3 90        pause
@@ -184,10 +185,11 @@ fn helper_child() {
     let mut out = std::io::stdout().lock();
     writeln!(
         out,
-        "READY pid={} anchor={:#x} watched={:#x} spin={:#x} exec={:#x} patch={:#x} leader_flag={:#x}",
+        "READY pid={} anchor={:#x} watched={:#x} watched_b={:#x} spin={:#x} exec={:#x} patch={:#x} leader_flag={:#x}",
         std::process::id(),
         anchor_addr,
         watched as usize as u64,
+        watched_b as usize as u64,
         spin_page as usize as u64,
         exec_page as usize as u64,
         patch_page as usize as u64,
@@ -259,6 +261,20 @@ fn helper_child() {
                 });
                 h.join().unwrap();
                 writeln!(out, "wrote_spawned {count}").unwrap();
+            }
+            "write_b_main" => {
+                let count: u32 = parts[1].parse().unwrap();
+                child_write_from_main(watched_b, count);
+                writeln!(out, "wrote_b_main {count}").unwrap();
+            }
+            "write_b_spawned" => {
+                let count: u32 = parts[1].parse().unwrap();
+                let addr = watched_b as usize;
+                let h = thread::spawn(move || {
+                    child_write_from_spawned(addr as *mut u32, count);
+                });
+                h.join().unwrap();
+                writeln!(out, "wrote_b_spawned {count}").unwrap();
             }
             "read_main" => {
                 let count: u32 = parts[1].parse().unwrap();
@@ -374,10 +390,11 @@ fn helper_child() {
     bg_stop.store(true, Ordering::Release);
     let _ = bg_thread.join();
 
-    // SAFETY: `watched` and `leader_spin_flag` were created by `Box::into_raw` above
-    // and all threads are joined.
+    // SAFETY: `watched`, `watched_b`, and `leader_spin_flag` were created by
+    // `Box::into_raw` above and all threads are joined.
     unsafe {
         drop(Box::from_raw(watched));
+        drop(Box::from_raw(watched_b));
         drop(Box::from_raw(leader_spin_flag));
     }
     // Exit immediately so the test harness does not print extra noise after helper_child.
@@ -391,6 +408,7 @@ struct TargetChild {
     pid: u32,
     anchor: u64,
     watched: u64,
+    watched_b: u64,
     spin_page: u64,
     exec_page: u64,
     patch_page: u64,
@@ -425,6 +443,7 @@ impl TargetChild {
         let mut pid = 0u32;
         let mut anchor = 0u64;
         let mut watched = 0u64;
+        let mut watched_b = 0u64;
         let mut spin_page = 0u64;
         let mut exec_page = 0u64;
         let mut patch_page = 0u64;
@@ -439,6 +458,9 @@ impl TargetChild {
                     }
                     "watched" => {
                         watched = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap()
+                    }
+                    "watched_b" => {
+                        watched_b = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap()
                     }
                     "spin" => {
                         spin_page = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap()
@@ -465,6 +487,7 @@ impl TargetChild {
             pid,
             anchor,
             watched,
+            watched_b,
             spin_page,
             exec_page,
             patch_page,
@@ -1237,5 +1260,93 @@ fn live_remote_mprotect_rip_guard() {
         find_map_perms(child.pid, child.spin_page).as_deref(),
         Some("rw-p")
     );
+    assert_eq!(child.cmd("ping"), "pong");
+}
+
+#[test]
+fn live_hwwatcher_multi_slot_write_and_execute() {
+    let mut child = TargetChild::spawn();
+
+    // Arm 3 simultaneous hardware watchpoints across DR0, DR1, DR2:
+    // - DR0: Write on var A (`watched`)
+    // - DR1: Write on var B (`watched_b`)
+    // - DR2: Execute on helper stub (`exec_page`)
+    let mut watcher = HwWatcher::start_multi(
+        child.pid,
+        &[
+            WatchConfig {
+                address: child.watched,
+                kind: WatchKind::Write,
+                size: WatchSize::Byte4,
+                max_unique_rips: 32,
+            },
+            WatchConfig {
+                address: child.watched_b,
+                kind: WatchKind::Write,
+                size: WatchSize::Byte4,
+                max_unique_rips: 32,
+            },
+            WatchConfig {
+                address: child.exec_page,
+                kind: WatchKind::Execute,
+                size: WatchSize::Byte1,
+                max_unique_rips: 32,
+            },
+        ],
+    )
+    .expect("start 3-slot HwWatcher");
+
+    assert_eq!(child.cmd("write_main 4"), "wrote_main 4");
+    assert_eq!(child.cmd("write_spawned 3"), "wrote_spawned 3");
+    assert_eq!(child.cmd("write_b_main 5"), "wrote_b_main 5");
+    assert_eq!(child.cmd("write_b_spawned 2"), "wrote_b_spawned 2");
+    assert_eq!(child.cmd("exec 6"), "exec_sum 21");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let snap = loop {
+        let s = watcher.hits();
+        if s.total_hits >= 20 || Instant::now() >= deadline {
+            break s;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+
+    assert!(snap.active, "multi-slot watcher should remain active");
+    assert!(snap.error.is_none(), "unexpected error: {:?}", snap.error);
+    assert_eq!(
+        snap.total_hits, 20,
+        "expected 7 (DR0) + 7 (DR1) + 6 (DR2) = 20 hits, got {snap:?}"
+    );
+
+    let slot0_hits: Vec<_> = snap.hits.iter().filter(|h| h.slot == 0).collect();
+    let slot1_hits: Vec<_> = snap.hits.iter().filter(|h| h.slot == 1).collect();
+    let slot2_hits: Vec<_> = snap.hits.iter().filter(|h| h.slot == 2).collect();
+
+    let sum0: u64 = slot0_hits.iter().map(|h| h.count).sum();
+    let sum1: u64 = slot1_hits.iter().map(|h| h.count).sum();
+    let sum2: u64 = slot2_hits.iter().map(|h| h.count).sum();
+    assert_eq!(sum0, 7, "DR0 hits: {slot0_hits:?}");
+    assert_eq!(sum1, 7, "DR1 hits: {slot1_hits:?}");
+    assert_eq!(sum2, 6, "DR2 hits: {slot2_hits:?}");
+    assert!(
+        slot0_hits.len() >= 2,
+        "expected main + cloned thread RIPs on DR0: {slot0_hits:?}"
+    );
+    assert!(
+        slot1_hits.len() >= 2,
+        "expected main + cloned thread RIPs on DR1: {slot1_hits:?}"
+    );
+    assert_eq!(slot2_hits.len(), 1, "DR2 hits: {slot2_hits:?}");
+    assert_eq!(slot2_hits[0].rip, child.exec_page);
+
+    watcher.stop().expect("clean 3-slot watcher stop");
+    assert!(!watcher.hits().active);
+
+    // Continued execution of all 3 targets must proceed cleanly with zero leftover traps.
+    assert_eq!(child.cmd("write_main 2"), "wrote_main 2");
+    assert_eq!(child.cmd("write_spawned 2"), "wrote_spawned 2");
+    assert_eq!(child.cmd("write_b_main 2"), "wrote_b_main 2");
+    assert_eq!(child.cmd("write_b_spawned 2"), "wrote_b_spawned 2");
+    assert_eq!(child.cmd("exec 5"), "exec_sum 15");
     assert_eq!(child.cmd("ping"), "pong");
 }

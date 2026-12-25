@@ -174,7 +174,9 @@ fn host_interfaces_are_not_in_the_script_environment() {
     table(
         r#"
         assert(os==nil and io==nil and debug==nil and require==nil and package==nil)
-        assert(load==nil and loadfile==nil and dofile==nil and string.dump==nil)
+        assert(loadfile==nil and dofile==nil and string.dump==nil)
+        assert(type(load)=='function' and load('\27Lua')==nil and load('return 1','x','b')==nil)
+        assert(load('return io')()==nil and load('return 6*7')()==42)
         assert(_G._G==_G and rawset==nil and setmetatable==nil and getmetatable==nil)
         assert(readInteger==nil and writeInteger==nil and autoAssemble==nil)
         assert(host==nil and rows==nil and coroutine==nil)

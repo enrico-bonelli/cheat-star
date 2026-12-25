@@ -2107,7 +2107,8 @@ local t0 = os.clock()
 local t1 = os.clock()
 assert(type(t0) == 'number' and t0 >= 0 and t1 >= t0)
 assert(os.execute == nil and os.remove == nil and os.getenv == nil)
-assert(io == nil and load == nil and require == nil)
+assert(io == nil and loadfile == nil and dofile == nil and require == nil)
+assert(type(load) == 'function' and load('\27Lua') == nil and load('return 1', 'x', 'b') == nil)
 
 -- Read-only session must never expose or permit writes
 assert(writeInteger == nil and writeBytes == nil and writeString == nil and memoryrecord_setValue == nil)
@@ -3914,5 +3915,727 @@ fn live_concurrent_remote_allocations_respect_session_byte_cap() {
     let probe = session.allocate_memory(chunk, None).unwrap();
     session.free_memory(probe, None).unwrap();
 
+    t.quit();
+}
+
+#[test]
+fn live_lua_patch_code_hook_stale_restore_and_ro_rejection() {
+    let mut t = Target::start();
+    let pid = t.child.id();
+    let bonus_fn = t.fields["bonus_fn"];
+    assert_eq!(t.send("CALL_BONUS 41"), "42");
+
+    let rw_code = Process::by_pid(pid)
+        .unwrap()
+        .attach_writable_with_policy(cheat_star::scan::WritePolicy::CodePatch)
+        .unwrap();
+    let orig = rw_code.read_bytes(bonus_fn, 6).unwrap();
+    let orig_hex: String = orig
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // `mov eax, 777; ret` = B8 09 03 00 00 C3 (6 bytes)
+    let repl_hex = "B8 09 03 00 00 C3";
+
+    // 1. Read-only live session rejects patchCode with read_only.
+    let ro = t.session();
+    let ro_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+local ok, err = pcall(patchCode, 0x{bonus_fn:X}, '{orig_hex}', '{repl_hex}')
+assert(not ok and tostring(err):find('read_only'), 'expected read_only, got: ' .. tostring(err))
+print('ro-patchcode-blocked')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let ro_run = ro_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&ro),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ro_run.output, ["ro-patchcode-blocked"]);
+    assert_eq!(t.send("CALL_BONUS 41"), "42");
+
+    // 2. Writable CodePatch session: patchCode hooks compute_bonus, rejects stale bytes, restores cleanly.
+    let patch_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+assert(patchCode(0x{bonus_fn:X}, '{orig_hex}', '{repl_hex}') == true)
+-- Mismatched expected bytes must fail with StaleBytes ("did not match").
+local okStale, errStale = pcall(patchCode, 0x{bonus_fn:X}, '{orig_hex}', '90 90 90 90 90 90')
+assert(not okStale and tostring(errStale):lower():find('did not match'), 'expected stale error, got: ' .. tostring(errStale))
+print('patchcode-applied')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let run = patch_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&rw_code),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, ["patchcode-applied"]);
+    assert_eq!(t.send("CALL_BONUS 41"), "777");
+
+    // 3. Restore original bytes via patchCode and verify CALL_BONUS returns 42 again.
+    let restore_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+assert(patchCode(0x{bonus_fn:X}, '{repl_hex}', '{orig_hex}') == true)
+print('patchcode-restored')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let r2 = restore_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&rw_code),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r2.output, ["patchcode-restored"]);
+    assert_eq!(t.send("CALL_BONUS 41"), "42");
+    t.quit();
+}
+
+#[test]
+fn live_lua_compare_exchange_integer_cas_and_ro_rejection() {
+    let mut t = Target::start();
+    let pid = t.child.id();
+    let score = t.fields["score"];
+    assert_eq!(t.send("SET score 100"), "OK");
+
+    // 1. Read-only live session rejects compareExchangeInteger with read_only.
+    let ro = t.session();
+    let ro_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+local ok, err = pcall(compareExchangeInteger, 0x{score:X}, 100, 200)
+assert(not ok and tostring(err):find('read_only'), 'expected read_only, got: ' .. tostring(err))
+print('ro-cas-blocked')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let ro_run = ro_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&ro),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ro_run.output, ["ro-cas-blocked"]);
+
+    // 2. Default WritePolicy::PrivateData writable session is sufficient for CAS.
+    let rw = Process::by_pid(pid).unwrap().attach_writable().unwrap();
+    let cas_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+assert(compareExchangeInteger(0x{score:X}, 999, 200) == false)
+assert(readInteger(0x{score:X}) == 100)
+assert(compareExchangeInteger(0x{score:X}, 100, 555) == true)
+assert(readInteger(0x{score:X}) == 555)
+assert(compareExchangeInteger(0x{score:X}, 100, 666) == false)
+print('cas-ok')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let run = cas_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&rw),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, ["cas-ok"]);
+    assert_eq!(t.send("READ score"), "555");
+    t.quit();
+}
+
+#[test]
+fn live_lua_full_access_makes_rw_page_rwx_and_ro_rejection() {
+    let t = Target::start();
+    let pid = t.child.id();
+
+    let rw_code = Process::by_pid(pid)
+        .unwrap()
+        .attach_writable_with_policy(cheat_star::scan::WritePolicy::CodePatch)
+        .unwrap();
+    let page = rw_code
+        .allocate_memory_with_prot(4096, None, cheat_star::scan::RemoteProt::ReadWrite)
+        .unwrap();
+
+    let perm_of = |addr: u64| -> Option<String> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let (s, e) = parts.next()?.split_once('-')?;
+            let perms = parts.next()?;
+            let start = u64::from_str_radix(s, 16).ok()?;
+            let end = u64::from_str_radix(e, 16).ok()?;
+            if addr >= start && addr < end {
+                return Some(perms.to_owned());
+            }
+        }
+        None
+    };
+    assert_eq!(perm_of(page).as_deref(), Some("rw-p"));
+
+    // 1. Read-only live session rejects fullAccess with read_only.
+    let ro = t.session();
+    let ro_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+local ok, err = pcall(fullAccess, 0x{page:X}, 64)
+assert(not ok and tostring(err):find('read_only'), 'expected read_only, got: ' .. tostring(err))
+print('ro-fullaccess-blocked')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let ro_run = ro_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&ro),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ro_run.output, ["ro-fullaccess-blocked"]);
+    assert_eq!(perm_of(page).as_deref(), Some("rw-p"));
+
+    // 2. Writable CodePatch session promotes the unaligned interior span to rwxp.
+    let ok_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+assert(fullAccess(0x{:X}, 32) == true)
+print('fullaccess-ok')
+]]></LuaScript></CheatTable>"#,
+        page + 0x123
+    ))
+    .unwrap();
+    let run = ok_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&rw_code),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, ["fullaccess-ok"]);
+    assert_eq!(perm_of(page).as_deref(), Some("rwxp"));
+
+    rw_code.free_memory(page, None).unwrap();
+    t.quit();
+}
+
+#[test]
+fn live_lua_pause_unpause_freezes_decay_and_auto_resumes_on_error() {
+    let mut t = Target::start();
+    let pid = t.child.id();
+    let score = t.fields["score"];
+    assert_eq!(t.send("SET score 10000"), "OK");
+    assert_eq!(t.send("DECAY"), "OK");
+
+    // 1. Read-only live session rejects pause/unpause with read_only.
+    let ro = t.session();
+    let ro_table = Table::parse(
+        r#"<CheatTable><LuaScript><![CDATA[
+local ok1, e1 = pcall(pause)
+assert(not ok1 and tostring(e1):find('read_only'), tostring(e1))
+local ok2, e2 = pcall(unpause)
+assert(not ok2 and tostring(e2):find('read_only'), tostring(e2))
+print('ro-pause-blocked')
+]]></LuaScript></CheatTable>"#
+            .into(),
+    )
+    .unwrap();
+    let ro_run = ro_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&ro),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ro_run.output, ["ro-pause-blocked"]);
+
+    // 2. Writable session: pause freezes DECAY, unpause resumes DECAY.
+    let rw = Process::by_pid(pid).unwrap().attach_writable().unwrap();
+    let pause_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+pause()
+sleep(20)
+local frozen1 = readInteger(0x{score:X})
+sleep(60)
+local frozen2 = readInteger(0x{score:X})
+assert(frozen1 == frozen2, 'SCORE changed while paused: ' .. tostring(frozen1) .. ' vs ' .. tostring(frozen2))
+unpause()
+sleep(80)
+local resumed = readInteger(0x{score:X})
+assert(resumed < frozen2, 'SCORE did not resume decaying after unpause: ' .. tostring(resumed) .. ' vs ' .. tostring(frozen2))
+print('pause-unpause-ok')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let run = pause_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&rw),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, ["pause-unpause-ok"]);
+
+    // 3. Lua error while paused MUST automatically unpause the target process!
+    let err_table = Table::parse(
+        r#"<CheatTable><LuaScript><![CDATA[
+pause()
+error('boom while paused')
+]]></LuaScript></CheatTable>"#
+            .into(),
+    )
+    .unwrap();
+    let err = err_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&rw),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("boom while paused"), "{err:#}");
+
+    // Target must be responsive (not stuck in SIGSTOP)!
+    let before = rw.read_bytes(score, 4).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let after = rw.read_bytes(score, 4).unwrap();
+    assert_ne!(
+        before, after,
+        "target remained frozen after Lua error teardown!"
+    );
+    assert_eq!(t.send("STOP_DECAY"), "OK");
+    t.quit();
+}
+
+#[test]
+fn live_lua_process_metadata_open_process_and_previous_opcode() {
+    let t = Target::start();
+    let pid = t.child.id();
+    let bonus_fn = t.fields["bonus_fn"];
+    let ro = t.session();
+    let insns = ro.disassemble(bonus_fn, 3).unwrap();
+    assert!(insns.len() >= 2 && insns[0].valid && insns[1].valid);
+    let second_addr = insns[1].address;
+    let first_addr = insns[0].address;
+
+    let lua_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+assert(type(process) == 'string' and #process > 0)
+assert(getCEVersion() == 7.5)
+local plist = getProcesslist()
+assert(plist[{pid}] == process)
+local sl = createStringList()
+sl.add('stale-entry')
+getProcessList(sl)
+assert(sl.indexOf('stale-entry') == -1)
+local expectedLine = string.format('%08X-%s', {pid}, process)
+assert(sl.indexOf(expectedLine) >= 0, 'missing formatted pid line: ' .. expectedLine)
+local firstCount = sl.Count
+getProcesslist(sl)
+assert(sl.Count == firstCount or sl.indexOf('stale-entry') == -1)
+assert(sl.indexOf(expectedLine) >= 0)
+assert(getProcessIDFromProcessName(process) == {pid})
+assert(getProcessIDFromProcessName('cheat-star-fixture') == {pid})
+assert(getProcessIDFromProcessName('CHEAT-STAR-FIXTURE.EXE') == {pid})
+assert(getProcessIDFromProcessName('definitely-not-running-99999') == nil)
+
+-- Safe scoped openProcess: authorized target matches -> true; anything else -> false
+assert(openProcess({pid}) == true)
+assert(OpenProcess(process) == true)
+assert(openProcess('cheat-star-fixture.exe') == true)
+assert(openProcess({pid} + 999999) == false)
+assert(openProcess('init') == false)
+
+-- getPreviousOpcode on live code
+assert(getPreviousOpcode(0x{second_addr:X}) == 0x{first_addr:X})
+print('live-meta-ok')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let run = lua_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&ro),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, ["live-meta-ok"]);
+    t.quit();
+}
+
+#[test]
+fn live_lua_debug_breakpoints_capture_hits_and_auto_detach_on_error() {
+    let mut t = Target::start();
+    let pid = t.child.id();
+    let score = t.fields["score"];
+    assert_eq!(t.send("SET score 50000"), "OK");
+    assert_eq!(t.send("DECAY"), "OK");
+
+    let ro = Process::by_pid(pid).unwrap().attach().unwrap();
+
+    // 1. Set hardware write watchpoint, capture hits from DECAY, verify registers incl. CS, remove cleanly.
+    let bp_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+assert(#debug_getBreakpointList() == 0)
+assert(debug_setBreakpoint(0x{score:X}, 4, bptWrite, bpmDebugRegister) == true)
+local list = debug_getBreakpointList()
+assert(#list == 1 and list[1] == 0x{score:X})
+
+-- Setting a second concurrent breakpoint returns a clean Busy error.
+local ok2, err2 = pcall(debug_setBreakpoint, 0x{score:X}, 4, bptWrite)
+assert(not ok2 and tostring(err2):lower():find('active'), 'expected busy error, got: ' .. tostring(err2))
+
+sleep(80)
+local snap = debug_getBreakpointHits(0x{score:X})
+assert(snap.active == true, 'watcher should be active')
+assert(snap.total_hits >= 1 and #snap.hits >= 1, 'expected hits from DECAY, got ' .. tostring(snap.total_hits))
+local hit = snap.hits[1]
+assert(hit.count >= 1 and hit.rip > 0 and hit.instruction_address > 0)
+assert(type(hit.instruction) == 'string' and #hit.instruction > 0)
+assert(type(hit.registers) == 'table')
+assert(hit.registers.RIP == hit.rip)
+assert(hit.registers.CS == 0x33 or hit.registers.CS == 0x23, 'unexpected CS: ' .. tostring(hit.registers.CS))
+assert(type(hit.registers.RAX) == 'number' and type(hit.registers.RSP) == 'number')
+
+assert(debug_removeBreakpoint(0x{score:X}) == true)
+assert(#debug_getBreakpointList() == 0)
+assert(debug_removeBreakpoint(0x{score:X}) == false)
+print('bp-ok')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let run = bp_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&ro),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, ["bp-ok"]);
+
+    // 2. Lua error while watchpoint is active MUST automatically stop & detach ptrace!
+    let err_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+assert(debug_setBreakpoint(0x{score:X}, 4, bptWrite) == true)
+sleep(20)
+error('boom while watching')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let err = err_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&ro),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("boom while watching"),
+        "{err:#}"
+    );
+
+    // Immediately starting a fresh native watch_access proves ptrace detached cleanly (no EBUSY/EPERM)!
+    let mut fresh = ro
+        .watch_access(score, cheat_star::scan::WatchAccess::Write, 4)
+        .expect("previous Lua watchpoint did not detach on error");
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert!(fresh.hits().total_hits >= 1);
+    fresh.stop().unwrap();
+
+    assert_eq!(t.send("STOP_DECAY"), "OK");
+    t.quit();
+}
+
+#[test]
+fn live_lua_pause_auto_resumes_on_timeout_normal_exit_and_works_with_patch_code() {
+    let mut t = Target::start();
+    let pid = t.child.id();
+    let score = t.fields["score"];
+    let bonus_fn = t.fields["bonus_fn"];
+    assert_eq!(t.send("SET score 100000"), "OK");
+    assert_eq!(t.send("DECAY"), "OK");
+
+    let rw_code = Process::by_pid(pid)
+        .unwrap()
+        .attach_writable_with_policy(cheat_star::scan::WritePolicy::CodePatch)
+        .unwrap();
+
+    // 1. Normal exit after pause() WITHOUT unpause() MUST auto-resume the target!
+    let normal_table = Table::parse(
+        r#"<CheatTable><LuaScript><![CDATA[
+pause()
+print('left-paused')
+]]></LuaScript></CheatTable>"#
+            .into(),
+    )
+    .unwrap();
+    let run = normal_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&rw_code),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, ["left-paused"]);
+    let b1 = rw_code.read_bytes(score, 4).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let b2 = rw_code.read_bytes(score, 4).unwrap();
+    assert_ne!(b1, b2, "target stayed frozen after normal Lua exit!");
+
+    // 2. Real wall-clock timeout while paused MUST auto-resume the target!
+    let timeout_table = Table::parse(
+        r#"<CheatTable><LuaScript><![CDATA[
+pause()
+sleep(2000)
+]]></LuaScript></CheatTable>"#
+            .into(),
+    )
+    .unwrap();
+    let err = timeout_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&rw_code),
+            timeout: Some(std::time::Duration::from_millis(80)),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("wall time limit"),
+        "expected wall time timeout, got: {err:#}"
+    );
+    let b3 = rw_code.read_bytes(score, 4).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let b4 = rw_code.read_bytes(score, 4).unwrap();
+    assert_ne!(b3, b4, "target stayed frozen after wall-clock timeout!");
+
+    // 3. pause() + patchCode() + unpause() interaction cleanly patches and resumes target!
+    let orig = rw_code.read_bytes(bonus_fn, 6).unwrap();
+    let orig_hex: String = orig
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let repl_hex = "B8 E7 03 00 00 C3"; // mov eax, 999; ret
+    let combo_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+pause()
+assert(patchCode(0x{bonus_fn:X}, '{orig_hex}', '{repl_hex}') == true)
+unpause()
+print('pause-patch-unpause-ok')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let combo_run = combo_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&rw_code),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(combo_run.output, ["pause-patch-unpause-ok"]);
+    assert_eq!(t.send("CALL_BONUS 41"), "999");
+
+    // Restore original bytes cleanly.
+    let restore = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+assert(patchCode(0x{bonus_fn:X}, '{repl_hex}', '{orig_hex}') == true)
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    restore
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&rw_code),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(t.send("CALL_BONUS 41"), "42");
+    assert_eq!(t.send("STOP_DECAY"), "OK");
+    t.quit();
+}
+
+#[test]
+fn live_lua_debug_breakpoint_auto_detaches_on_wall_clock_timeout() {
+    let mut t = Target::start();
+    let pid = t.child.id();
+    let score = t.fields["score"];
+    assert_eq!(t.send("SET score 50000"), "OK");
+    assert_eq!(t.send("DECAY"), "OK");
+
+    let ro = Process::by_pid(pid).unwrap().attach().unwrap();
+    let timeout_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+assert(debug_setBreakpoint(0x{score:X}, 4, bptWrite, bpmDebugRegister) == true)
+sleep(2000)
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+    let err = timeout_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&ro),
+            timeout: Some(std::time::Duration::from_millis(80)),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("wall time limit"),
+        "expected wall time timeout, got: {err:#}"
+    );
+
+    // Fresh native watch_access succeeds immediately, proving ptrace detached on timeout!
+    let mut fresh = ro
+        .watch_access(score, cheat_star::scan::WatchAccess::Write, 4)
+        .expect("Lua watchpoint did not detach on wall-clock timeout");
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert!(fresh.hits().total_hits >= 1);
+    fresh.stop().unwrap();
+
+    assert_eq!(t.send("STOP_DECAY"), "OK");
+    t.quit();
+}
+
+#[test]
+fn live_multislot_watch_access_and_lua_breakpoints() {
+    use cheat_star::scan::{WatchAccess, WatchSpec};
+
+    let mut t = Target::start();
+    let pid = t.child.id();
+    let score = t.fields["score"];
+    let reserve = t.fields["reserve"];
+    let u32_field = t.fields["u32"];
+    let f32_field = t.fields["f32"];
+    let bonus_fn = t.fields["bonus_fn"];
+    assert_eq!(t.send("SET score 90000"), "OK");
+    assert_eq!(t.send("SET reserve 80000"), "OK");
+    assert_eq!(t.send("DECAY"), "OK");
+
+    let ro = Process::by_pid(pid).unwrap().attach().unwrap();
+
+    // (a) Session::watch_access_multi on BOTH SCORE (slot 0) and RESERVE (slot 1) simultaneously.
+    assert!(ro.watch_access_multi(&[]).is_err());
+    let mut watcher = ro
+        .watch_access_multi(&[
+            WatchSpec {
+                address: score,
+                kind: WatchAccess::Write,
+                size: 4,
+            },
+            WatchSpec {
+                address: reserve,
+                kind: WatchAccess::Write,
+                size: 4,
+            },
+        ])
+        .expect("start 2-slot watch_access_multi");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let report = loop {
+        let r = watcher.hits();
+        let has_slot0 = r.hits.iter().any(|h| h.slot == 0 && h.count >= 1);
+        let has_slot1 = r.hits.iter().any(|h| h.slot == 1 && h.count >= 1);
+        if (has_slot0 && has_slot1) || std::time::Instant::now() >= deadline {
+            break r;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+
+    assert!(report.active, "multi-slot watcher should be active");
+    assert!(
+        report.error.is_none(),
+        "unexpected error: {:?}",
+        report.error
+    );
+    assert_eq!(report.address, score);
+    assert_eq!(report.specs.len(), 2);
+    assert_eq!(report.specs[0].address, score);
+    assert_eq!(report.specs[1].address, reserve);
+    let slot0_hits: Vec<_> = report.hits.iter().filter(|h| h.slot == 0).collect();
+    let slot1_hits: Vec<_> = report.hits.iter().filter(|h| h.slot == 1).collect();
+    assert!(
+        !slot0_hits.is_empty(),
+        "expected DR0 hits on SCORE: {:?}",
+        report.hits
+    );
+    assert!(
+        !slot1_hits.is_empty(),
+        "expected DR1 hits on RESERVE: {:?}",
+        report.hits
+    );
+    for h in slot0_hits.iter().chain(slot1_hits.iter()) {
+        assert!(
+            !h.instruction.is_empty(),
+            "expected decoded instruction: {h:?}"
+        );
+    }
+
+    watcher.stop().expect("clean multi-slot watcher stop");
+    assert!(!watcher.hits().active);
+
+    // (b) Lua debug_setBreakpoint on 2 simultaneous addresses (SCORE & RESERVE),
+    //     4-slot max enforcement, per-address filtering, selective removal, and clean teardown.
+    let lua_table = Table::parse(format!(
+        r#"<CheatTable><LuaScript><![CDATA[
+assert(#debug_getBreakpointList() == 0)
+assert(debug_setBreakpoint(0x{score:X}, 4, bptWrite, bpmDebugRegister) == true)
+assert(debug_setBreakpoint(0x{reserve:X}, 4, bptWrite, bpmDebugRegister) == true)
+
+local list = debug_getBreakpointList()
+assert(#list == 2 and list[1] == 0x{score:X} and list[2] == 0x{reserve:X}, 'unexpected list len: ' .. tostring(#list))
+
+-- Duplicate address is rejected cleanly.
+local okDup, errDup = pcall(debug_setBreakpoint, 0x{score:X}, 4, bptWrite)
+assert(not okDup and tostring(errDup):lower():find('active'), 'expected duplicate error: ' .. tostring(errDup))
+
+sleep(80)
+local allSnap = debug_getBreakpointHits()
+assert(allSnap.active == true)
+assert(#allSnap.specs == 2)
+local seen0, seen1 = false, false
+for _, h in ipairs(allSnap.hits) do
+  if h.slot == 0 then seen0 = true end
+  if h.slot == 1 then seen1 = true end
+end
+assert(seen0 and seen1, 'expected hits on both slot 0 and slot 1')
+
+local scoreSnap = debug_getBreakpointHits(0x{score:X})
+assert(scoreSnap.active == true and scoreSnap.address == 0x{score:X} and scoreSnap.total_hits >= 1)
+for _, h in ipairs(scoreSnap.hits) do
+  assert(h.slot == 0, 'score filter returned non-slot-0 hit: ' .. tostring(h.slot))
+end
+
+local reserveSnap = debug_getBreakpointHits(0x{reserve:X})
+assert(reserveSnap.active == true and reserveSnap.address == 0x{reserve:X} and reserveSnap.total_hits >= 1)
+local reserveBeforeRemove = reserveSnap.total_hits
+for _, h in ipairs(reserveSnap.hits) do
+  assert(h.slot == 1, 'reserve filter returned non-slot-1 hit: ' .. tostring(h.slot))
+end
+
+-- Removing SCORE keeps RESERVE active and preserves its accumulated hits.
+assert(debug_removeBreakpoint(0x{score:X}) == true)
+local listAfter = debug_getBreakpointList()
+assert(#listAfter == 1 and listAfter[1] == 0x{reserve:X})
+local removedScoreSnap = debug_getBreakpointHits(0x{score:X})
+assert(removedScoreSnap.active == false and removedScoreSnap.total_hits == 0)
+
+sleep(60)
+local reserveAfter = debug_getBreakpointHits(0x{reserve:X})
+assert(reserveAfter.active == true and reserveAfter.total_hits > reserveBeforeRemove,
+  'RESERVE should remain active and accumulate hits: ' .. tostring(reserveAfter.total_hits) .. ' vs ' .. tostring(reserveBeforeRemove))
+
+-- Arm up to 4 slots total, then verify 5th slot is rejected cleanly.
+assert(debug_setBreakpoint(0x{score:X}, 4, bptWrite) == true)
+assert(debug_setBreakpoint(0x{u32_field:X}, 4, bptWrite) == true)
+assert(debug_setBreakpoint(0x{bonus_fn:X}, 1, bptExecute) == true)
+assert(#debug_getBreakpointList() == 4)
+local ok5, err5 = pcall(debug_setBreakpoint, 0x{f32_field:X}, 4, bptWrite)
+assert(not ok5 and tostring(err5):lower():find('4'), 'expected 4-slot limit error: ' .. tostring(err5))
+
+-- Remove all remaining breakpoints cleanly.
+assert(debug_removeBreakpoint(0x{reserve:X}) == true)
+assert(debug_removeBreakpoint(0x{score:X}) == true)
+assert(debug_removeBreakpoint(0x{u32_field:X}) == true)
+assert(debug_removeBreakpoint(0x{bonus_fn:X}) == true)
+assert(#debug_getBreakpointList() == 0)
+print('multislot-lua-ok')
+]]></LuaScript></CheatTable>"#
+    ))
+    .unwrap();
+
+    let run = lua_table
+        .run_lua_with_options(cheat_star::lua::Session {
+            live: Some(&ro),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(run.output, ["multislot-lua-ok"]);
+
+    // Verify target is completely healthy and ptrace detached cleanly.
+    assert_eq!(t.send("STOP_DECAY"), "OK");
+    assert_eq!(t.send("CALL_BONUS 41"), "42");
     t.quit();
 }

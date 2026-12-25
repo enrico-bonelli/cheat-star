@@ -154,6 +154,14 @@ impl Script {
         Self::walk(source, budget, entry, index_lua, |_| {}).0
     }
 
+    /// Return `true` when `source` contains any `{$lua}` block outside comments.
+    pub fn has_lua(source: &str) -> bool {
+        let mut budget = 0;
+        Self::walk(source, &mut budget, 0, &mut Default::default(), |_| {})
+            .0
+            .lua
+    }
+
     /// The syntax checker and static index share one lexer and section rules.
     pub(crate) fn lua_blocks(source: &str) -> anyhow::Result<(Vec<Block<'_>>, bool)> {
         let mut blocks = Vec::new();

@@ -17,6 +17,7 @@ mod sys;
 
 pub use debug::{
     HwWatcher, Registers, WatchConfig, WatchHit, WatchKind, WatchSize, WatchSnapshot, encode_dr7,
+    encode_dr7_slots,
 };
 pub use error::PtraceError;
 pub use lock::PidGuard;

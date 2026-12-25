@@ -5,7 +5,7 @@
 //! user code and `execve(2)` transitions are detected cleanly, preserves
 //! external job-control group-stops via `PTRACE_LISTEN`, polls individual
 //! tracked TIDs via `waitpid(tid, ..., __WALL | WNOHANG)` (never `waitpid(-1)`),
-//! and cleanly clears `DR0`/`DR6`/`DR7` on every thread before detaching.
+//! and cleanly clears `DR0`–`DR3`/`DR6`/`DR7` on every thread before detaching.
 
 use crate::error::PtraceError;
 
@@ -152,6 +152,34 @@ pub fn encode_dr7(slot: u8, kind: WatchKind, size: WatchSize) -> Result<u64, Ptr
     Ok(enable | ctrl)
 }
 
+/// Encodes combined x86-64 `DR7` control bits for `1..=4` hardware debug
+/// register slots (`DR0`..=`DR3`).
+///
+/// Validates each [`WatchConfig`], rejects empty slices, slices with more than
+/// 4 entries, and duplicate `(address, kind, size)` configurations.
+pub fn encode_dr7_slots(configs: &[WatchConfig]) -> Result<u64, PtraceError> {
+    if configs.is_empty() || configs.len() > 4 {
+        return Err(PtraceError::InvalidArgument(format!(
+            "expected 1..=4 watchpoint configs, got {}",
+            configs.len()
+        )));
+    }
+    let mut dr7 = 0u64;
+    for (slot, cfg) in configs.iter().enumerate() {
+        cfg.validate()?;
+        if configs[..slot].iter().any(|prev| {
+            prev.address == cfg.address && prev.kind == cfg.kind && prev.size == cfg.size
+        }) {
+            return Err(PtraceError::InvalidArgument(format!(
+                "duplicate watchpoint configuration at {:#x}",
+                cfg.address
+            )));
+        }
+        dr7 |= encode_dr7(slot as u8, cfg.kind, cfg.size)?;
+    }
+    Ok(dr7)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -160,7 +188,9 @@ mod imp {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use crate::debug::{Registers, WatchConfig, WatchHit, WatchKind, WatchSnapshot, encode_dr7};
+    use crate::debug::{
+        Registers, WatchConfig, WatchHit, WatchKind, WatchSnapshot, encode_dr7_slots,
+    };
     use crate::error::PtraceError;
     use crate::lock::PidGuard;
     use crate::sys::{
@@ -170,7 +200,6 @@ mod imp {
         waitpid_tid_nohang,
     };
 
-    const SLOT: u8 = 0;
     const STOP_TIMEOUT: Duration = Duration::from_millis(1000);
     const TEARDOWN_STOP_TIMEOUT: Duration = Duration::from_secs(3);
     const MIN_IDLE_POLL_SLEEP: Duration = Duration::from_micros(250);
@@ -204,6 +233,7 @@ mod imp {
     #[derive(Default)]
     struct SharedState {
         hits: HashMap<(u64, u8), WatchHit>,
+        slot_unique_counts: [usize; 4],
         total_hits: u64,
         truncated: bool,
         active: bool,
@@ -218,19 +248,22 @@ mod imp {
         group_stopped: bool,
     }
 
-    fn program_dr(tid: u32, address: u64, dr7: u64) -> Result<(), PtraceError> {
-        ptrace_set_debugreg(tid, usize::from(SLOT), address)?;
+    fn program_dr(tid: u32, configs: &[WatchConfig], dr7: u64) -> Result<(), PtraceError> {
+        for (slot, cfg) in configs.iter().enumerate() {
+            ptrace_set_debugreg(tid, slot, cfg.address)?;
+        }
         ptrace_set_debugreg(tid, 6, 0)?;
         ptrace_set_debugreg(tid, 7, dr7)?;
         Ok(())
     }
 
-    fn clear_dr(tid: u32) -> Result<(), PtraceError> {
-        // Disable DR7 first so the hardware breakpoint cannot re-fire, then clear DR0 & DR6.
-        let r7 = ptrace_set_debugreg(tid, 7, 0);
-        let r0 = ptrace_set_debugreg(tid, usize::from(SLOT), 0);
-        let r6 = ptrace_set_debugreg(tid, 6, 0);
-        r7.and(r0).and(r6)
+    fn clear_dr(tid: u32, slot_count: usize) -> Result<(), PtraceError> {
+        // Disable DR7 first so no hardware breakpoint can re-fire, then clear DR0..DR(n-1) & DR6.
+        let mut res = ptrace_set_debugreg(tid, 7, 0);
+        for slot in 0..slot_count {
+            res = res.and(ptrace_set_debugreg(tid, slot, 0));
+        }
+        res.and(ptrace_set_debugreg(tid, 6, 0))
     }
 
     fn enumerate_task_tids(pid: u32) -> Result<Vec<u32>, PtraceError> {
@@ -251,8 +284,8 @@ mod imp {
         Ok(tids)
     }
 
-    /// Stops all tracked threads in parallel, clears `DR0`/`DR6`/`DR7`, and
-    /// detaches cleanly while preserving pending signals (including external
+    /// Stops all tracked threads in parallel, clears `DR0`–`DR(n-1)`/`DR6`/`DR7`,
+    /// and detaches cleanly while preserving pending signals (including external
     /// job-control group-stops interrupted out of `PTRACE_LISTEN`).
     ///
     /// Note: Linux `PTRACE_DETACH` requires a ptrace-stopped tracee. Threads
@@ -260,7 +293,11 @@ mod imp {
     /// cannot be detached by the kernel until they leave `D`-state; in that case
     /// all other stopped threads are detached and [`PtraceError::Timeout`] is
     /// returned.
-    fn detach_all_cleanly(tracked: &mut BTreeMap<u32, TrackedTid>) -> Result<(), PtraceError> {
+    fn detach_all_cleanly(
+        tracked: &mut BTreeMap<u32, TrackedTid>,
+        slot_count: usize,
+    ) -> Result<(), PtraceError> {
+        let active_mask = (1u64 << slot_count) - 1;
         let mut first_err: Option<PtraceError> = None;
         let mut seen: HashSet<u32> = tracked.keys().copied().collect();
         let mut ready: Vec<(u32, TrackedTid)> = Vec::with_capacity(tracked.len());
@@ -287,7 +324,7 @@ mod imp {
                 match waitpid_tid_nohang(tid) {
                     Ok(WaitOutcome::Stopped(st)) => {
                         info.stopped = true;
-                        inspect_shutdown_stop(tid, st, &mut info, batch, seen);
+                        inspect_shutdown_stop(tid, st, active_mask, &mut info, batch, seen);
                         ready.push((tid, info));
                     }
                     Ok(WaitOutcome::Exited) | Err(PtraceError::ProcessExited) => {}
@@ -327,7 +364,14 @@ mod imp {
                     Ok(WaitOutcome::Stopped(st)) => {
                         if let Some(mut info) = pending.remove(&tid) {
                             info.stopped = true;
-                            inspect_shutdown_stop(tid, st, &mut info, newly_cloned, seen);
+                            inspect_shutdown_stop(
+                                tid,
+                                st,
+                                active_mask,
+                                &mut info,
+                                newly_cloned,
+                                seen,
+                            );
                             ready.push((tid, info));
                         }
                     }
@@ -414,9 +458,9 @@ mod imp {
             first_err = Some(PtraceError::Timeout);
         }
 
-        // Phase 3: Clear DR0/DR6/DR7 and detach every stopped thread.
+        // Phase 3: Clear DR0..DR(n-1)/DR6/DR7 and detach every stopped thread.
         for (tid, info) in ready {
-            if let Err(e) = clear_dr(tid)
+            if let Err(e) = clear_dr(tid, slot_count)
                 && !matches!(e, PtraceError::ProcessExited)
                 && first_err.is_none()
             {
@@ -446,6 +490,7 @@ mod imp {
     fn inspect_shutdown_stop(
         tid: u32,
         status: libc::c_int,
+        active_mask: u64,
         info: &mut TrackedTid,
         newly_cloned: &mut Vec<(u32, TrackedTid)>,
         seen: &mut HashSet<u32>,
@@ -473,7 +518,7 @@ mod imp {
             info.pending_signal = 0;
         } else if event == 0 && sig == libc::SIGTRAP {
             let dr6 = ptrace_get_debugreg(tid, 6).unwrap_or(0);
-            if (dr6 & (1u64 << SLOT)) != 0 {
+            if (dr6 & active_mask) != 0 {
                 // Our own hardware breakpoint triggered right during shutdown.
                 info.pending_signal = 0;
             } else {
@@ -486,7 +531,7 @@ mod imp {
 
     fn initial_attach_and_arm(
         pid: u32,
-        config: WatchConfig,
+        configs: &[WatchConfig],
         dr7: u64,
     ) -> Result<BTreeMap<u32, TrackedTid>, PtraceError> {
         let mut tracked: BTreeMap<u32, TrackedTid> = BTreeMap::new();
@@ -558,12 +603,12 @@ mod imp {
             }
 
             // Phase 2: All threads are now simultaneously stopped. Enable
-            // `PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC` and program DR0/DR6/DR7
+            // `PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC` and program DR0..DR(n-1)/DR6/DR7
             // on every thread before resuming any thread.
             let tids: Vec<u32> = tracked.keys().copied().collect();
             for tid in tids {
                 match ptrace_setoptions(tid, trace_opts)
-                    .and_then(|()| program_dr(tid, config.address, dr7))
+                    .and_then(|()| program_dr(tid, configs, dr7))
                 {
                     Ok(()) => {
                         if let Some(info) = tracked.get_mut(&tid) {
@@ -606,7 +651,7 @@ mod imp {
         })();
 
         if let Err(err) = res {
-            let _ = detach_all_cleanly(&mut tracked);
+            let _ = detach_all_cleanly(&mut tracked, configs.len());
             return Err(err);
         }
         Ok(tracked)
@@ -614,7 +659,8 @@ mod imp {
 
     fn record_hit(
         state: &Mutex<SharedState>,
-        config: WatchConfig,
+        slot: u8,
+        max_unique_rips: usize,
         tid: u32,
         regs: &libc::user_regs_struct,
     ) {
@@ -622,17 +668,18 @@ mod imp {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.total_hits = guard.total_hits.saturating_add(1);
-        let key = (regs.rip, SLOT);
+        let key = (regs.rip, slot);
         if let Some(entry) = guard.hits.get_mut(&key) {
             entry.count = entry.count.saturating_add(1);
             entry.last_tid = tid;
             entry.registers = registers_from_libc(regs);
-        } else if guard.hits.len() < config.max_unique_rips {
+        } else if guard.slot_unique_counts[usize::from(slot)] < max_unique_rips {
+            guard.slot_unique_counts[usize::from(slot)] += 1;
             guard.hits.insert(
                 key,
                 WatchHit {
                     rip: regs.rip,
-                    slot: SLOT,
+                    slot,
                     count: 1,
                     last_tid: tid,
                     registers: registers_from_libc(regs),
@@ -645,13 +692,13 @@ mod imp {
 
     fn debugger_loop(
         pid: u32,
-        config: WatchConfig,
+        configs: Vec<WatchConfig>,
         dr7: u64,
         state: Arc<Mutex<SharedState>>,
         stop_flag: Arc<AtomicBool>,
         ready_tx: mpsc::SyncSender<Result<(), PtraceError>>,
     ) -> Result<(), PtraceError> {
-        let mut tracked = match initial_attach_and_arm(pid, config, dr7) {
+        let mut tracked = match initial_attach_and_arm(pid, &configs, dr7) {
             Ok(t) => t,
             Err(e) => {
                 let _ = ready_tx.send(Err(e));
@@ -667,6 +714,7 @@ mod imp {
         }
         let _ = ready_tx.send(Ok(()));
 
+        let active_mask = (1u64 << configs.len()) - 1;
         let mut runtime_err: Option<PtraceError> = None;
         let mut idle_sleep = MIN_IDLE_POLL_SLEEP;
 
@@ -712,10 +760,10 @@ mod imp {
                         }
 
                         // If a newly cloned thread stops for ANY event before we have
-                        // programmed its debug registers, arm DR0/DR6/DR7 right away.
+                        // programmed its debug registers, arm DR0..DR(n-1)/DR6/DR7 right away.
                         let needs_program = tracked.get(&tid).is_some_and(|info| !info.programmed);
                         if needs_program {
-                            match program_dr(tid, config.address, dr7) {
+                            match program_dr(tid, &configs, dr7) {
                                 Ok(()) => {
                                     if let Some(info) = tracked.get_mut(&tid) {
                                         info.programmed = true;
@@ -764,37 +812,49 @@ mod imp {
                             }
                         } else if event == 0 && sig == libc::SIGTRAP {
                             match ptrace_get_debugreg(tid, 6) {
-                                Ok(dr6) if (dr6 & (1u64 << SLOT)) != 0 => {
-                                    match ptrace_getregs(tid) {
-                                        Ok(mut regs) => {
-                                            record_hit(&state, config, tid, &regs);
-                                            if let Err(e) = ptrace_set_debugreg(tid, 6, 0)
+                                Ok(dr6) if (dr6 & active_mask) != 0 => match ptrace_getregs(tid) {
+                                    Ok(mut regs) => {
+                                        let mut needs_rf = false;
+                                        for (slot, cfg) in configs.iter().enumerate() {
+                                            if (dr6 & (1u64 << slot)) != 0 {
+                                                record_hit(
+                                                    &state,
+                                                    slot as u8,
+                                                    cfg.max_unique_rips,
+                                                    tid,
+                                                    &regs,
+                                                );
+                                                if cfg.kind == WatchKind::Execute {
+                                                    needs_rf = true;
+                                                }
+                                            }
+                                        }
+                                        if let Err(e) = ptrace_set_debugreg(tid, 6, 0)
+                                            && !matches!(e, PtraceError::ProcessExited)
+                                        {
+                                            runtime_err = Some(e);
+                                            break;
+                                        }
+                                        if needs_rf {
+                                            regs.eflags |= EFLAGS_RF;
+                                            if let Err(e) = ptrace_setregs(tid, &regs)
                                                 && !matches!(e, PtraceError::ProcessExited)
                                             {
                                                 runtime_err = Some(e);
                                                 break;
                                             }
-                                            if config.kind == WatchKind::Execute {
-                                                regs.eflags |= EFLAGS_RF;
-                                                if let Err(e) = ptrace_setregs(tid, &regs)
-                                                    && !matches!(e, PtraceError::ProcessExited)
-                                                {
-                                                    runtime_err = Some(e);
-                                                    break;
-                                                }
-                                            }
-                                            forward_sig = 0;
                                         }
-                                        Err(PtraceError::ProcessExited) => {
-                                            tracked.remove(&tid);
-                                            continue;
-                                        }
-                                        Err(e) => {
-                                            runtime_err = Some(e);
-                                            break;
-                                        }
+                                        forward_sig = 0;
                                     }
-                                }
+                                    Err(PtraceError::ProcessExited) => {
+                                        tracked.remove(&tid);
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        runtime_err = Some(e);
+                                        break;
+                                    }
+                                },
                                 Ok(_) => {
                                     // Not our hardware breakpoint; forward SIGTRAP faithfully.
                                     forward_sig = libc::SIGTRAP;
@@ -857,7 +917,7 @@ mod imp {
             }
         }
 
-        let detach_res = detach_all_cleanly(&mut tracked);
+        let detach_res = detach_all_cleanly(&mut tracked, configs.len());
 
         let final_err = runtime_err.or_else(|| detach_res.err());
         {
@@ -883,7 +943,7 @@ mod imp {
     }
 
     impl HwWatcherInner {
-        pub(super) fn start(pid: u32, config: WatchConfig) -> Result<Self, PtraceError> {
+        pub(super) fn start_multi(pid: u32, configs: &[WatchConfig]) -> Result<Self, PtraceError> {
             if pid == 0 {
                 return Err(PtraceError::InvalidArgument(
                     "target pid must be non-zero".into(),
@@ -894,8 +954,7 @@ mod imp {
                     "cannot attach HwWatcher to self process".into(),
                 ));
             }
-            config.validate()?;
-            let dr7 = encode_dr7(SLOT, config.kind, config.size)?;
+            let dr7 = encode_dr7_slots(configs)?;
             let pid_guard = PidGuard::acquire(pid, "HwWatcher")?;
 
             let state = Arc::new(Mutex::new(SharedState::default()));
@@ -904,9 +963,12 @@ mod imp {
 
             let thread_state = Arc::clone(&state);
             let thread_stop = Arc::clone(&stop_flag);
+            let owned_configs = configs.to_vec();
             let handle = thread::Builder::new()
                 .name(format!("cs-ptrace-dbg-{pid}"))
-                .spawn(move || debugger_loop(pid, config, dr7, thread_state, thread_stop, ready_tx))
+                .spawn(move || {
+                    debugger_loop(pid, owned_configs, dr7, thread_state, thread_stop, ready_tx)
+                })
                 .map_err(PtraceError::Io)?;
 
             match ready_rx.recv() {
@@ -987,15 +1049,22 @@ impl HwWatcher {
     /// Attaches to all threads of `pid`, arms hardware debug register `DR0`
     /// with `config`, and tracks newly cloned threads via `PTRACE_O_TRACECLONE`.
     pub fn start(pid: u32, config: WatchConfig) -> Result<Self, PtraceError> {
+        Self::start_multi(pid, &[config])
+    }
+
+    /// Attaches to all threads of `pid`, arms `1..=4` hardware debug registers
+    /// (`DR0`–`DR3`) with `configs`, and tracks newly cloned threads via
+    /// `PTRACE_O_TRACECLONE`.
+    pub fn start_multi(pid: u32, configs: &[WatchConfig]) -> Result<Self, PtraceError> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             Ok(Self {
-                inner: imp::HwWatcherInner::start(pid, config)?,
+                inner: imp::HwWatcherInner::start_multi(pid, configs)?,
             })
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
-            let _ = (pid, config);
+            let _ = (pid, configs);
             Err(PtraceError::Unsupported(
                 "HwWatcher is only supported on Linux x86_64".into(),
             ))
@@ -1089,6 +1158,98 @@ mod tests {
             encode_dr7(0, WatchKind::Execute, WatchSize::Byte4),
             Err(PtraceError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn encode_dr7_slots_supports_one_to_four_and_rejects_invalid() {
+        let c0 = WatchConfig {
+            address: 0x1000,
+            kind: WatchKind::Write,
+            size: WatchSize::Byte4,
+            max_unique_rips: 16,
+        };
+        let c1 = WatchConfig {
+            address: 0x1008,
+            kind: WatchKind::ReadWrite,
+            size: WatchSize::Byte8,
+            max_unique_rips: 16,
+        };
+        let c2 = WatchConfig {
+            address: 0x40_1235,
+            kind: WatchKind::Execute,
+            size: WatchSize::Byte1,
+            max_unique_rips: 16,
+        };
+        let c3 = WatchConfig {
+            address: 0x2002,
+            kind: WatchKind::Write,
+            size: WatchSize::Byte2,
+            max_unique_rips: 16,
+        };
+        let c4 = WatchConfig {
+            address: 0x3000,
+            kind: WatchKind::Write,
+            size: WatchSize::Byte4,
+            max_unique_rips: 16,
+        };
+
+        // Empty and >4 slots must fail with InvalidArgument.
+        assert!(matches!(
+            encode_dr7_slots(&[]),
+            Err(PtraceError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            encode_dr7_slots(&[c0, c1, c2, c3, c4]),
+            Err(PtraceError::InvalidArgument(_))
+        ));
+
+        // Duplicate (address, kind, size) must fail.
+        assert!(matches!(
+            encode_dr7_slots(&[c0, c0]),
+            Err(PtraceError::InvalidArgument(_))
+        ));
+
+        // Invalid config inside slice must fail (e.g. Execute with Byte4 or misaligned).
+        let bad_align = WatchConfig {
+            address: 0x1002,
+            kind: WatchKind::Write,
+            size: WatchSize::Byte4,
+            max_unique_rips: 16,
+        };
+        assert!(matches!(
+            encode_dr7_slots(&[c0, bad_align]),
+            Err(PtraceError::InvalidArgument(_))
+        ));
+
+        // 1..=4 slots combine cleanly with zero bit overlap.
+        let individual = [
+            encode_dr7(0, c0.kind, c0.size).unwrap(),
+            encode_dr7(1, c1.kind, c1.size).unwrap(),
+            encode_dr7(2, c2.kind, c2.size).unwrap(),
+            encode_dr7(3, c3.kind, c3.size).unwrap(),
+        ];
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert_eq!(
+                    individual[i] & individual[j],
+                    0,
+                    "slot {i} and slot {j} DR7 bits must not overlap"
+                );
+            }
+        }
+        assert_eq!(encode_dr7_slots(&[c0]).unwrap(), individual[0]);
+        assert_eq!(
+            encode_dr7_slots(&[c0, c1]).unwrap(),
+            individual[0] | individual[1]
+        );
+        assert_eq!(
+            encode_dr7_slots(&[c0, c1, c2]).unwrap(),
+            individual[0] | individual[1] | individual[2]
+        );
+        assert_eq!(
+            encode_dr7_slots(&[c0, c1, c2, c3]).unwrap(),
+            individual[0] | individual[1] | individual[2] | individual[3]
+        );
     }
 
     #[test]

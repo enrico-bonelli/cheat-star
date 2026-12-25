@@ -165,7 +165,10 @@ pub use remote::{
     GuardedPatch, MAX_REMOTE_ALLOCATIONS, MAX_REMOTE_SIZE, MAX_TOTAL_REMOTE_BYTES,
     RemoteAllocation, RemoteProt,
 };
-pub use watchpoint::{AccessWatcher, WatchAccess, WatchHitEntry, WatchRegisters, WatchReport};
+pub use watchpoint::{
+    AccessWatcher, WatchAccess, WatchHitEntry, WatchRegisters, WatchReport, WatchSpec,
+    previous_opcode_in_bytes,
+};
 mod pagemap;
 mod query;
 pub use offline::Request;

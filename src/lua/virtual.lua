@@ -122,7 +122,7 @@ local function event(object, key)
   if not fn then return end
   if s.active[key] then error('Recursive component event '..key, 3) end
   if stats.events >= 4096 then error('Component event limit exceeded', 3) end
-  stats.events, s.active[key] = stats.events+1, true
+  stats.used, stats.events, s.active[key] = true, stats.events+1, true
   local ok, value = pcall(invoke, scope.owner(s.props, key), fn, object, key)
   s.active[key] = nil
   if not ok then error(value, 0) end
@@ -183,7 +183,9 @@ local function component(kind, owner, visible, builtin)
   setmetatable(object,{__index=read,__newindex=assign,__metatable=false})
   methods.destroy = function() destroy(object) end
   methods.show = function() object.Visible=true end
+  methods.Show = methods.show
   methods.hide = function() object.Visible=false end
+  methods.Hide = methods.hide
   methods.bringToFront = function() object.Visible=true end
   methods.close = function()
     local action = event(object,'OnClose')
@@ -236,5 +238,27 @@ api.MainForm = main
 function api.getMainForm()
   stats.used=true
   return main
+end
+local memoryView = component('Form',nil,false,true)
+memoryView.Name = 'MemoryBrowser'
+memoryView.Caption = 'Memory Viewer'
+local disasmView = component('Disassemblerview',memoryView,true,true)
+disasmView.Name = 'DisassemblerView'
+disasmView.SelectedAddress, disasmView.SelectedAddress2, disasmView.TopAddress = 0, 0, 0
+disasmView.ShowSymbols, disasmView.ShowModuleNames = true, true
+local hexView = component('Hexview',memoryView,true,true)
+hexView.Name = 'HexadecimalView'
+hexView.Address, hexView.SelectionStart, hexView.SelectionStop, hexView.DisplayType = 0, 0, 0, 0
+local userSymsMenu = component('MenuItem',memoryView,true,true)
+userSymsMenu.Name = 'miuserdefinedsymbols'
+memoryView.DisassemblerView = disasmView
+memoryView.disassemblerview = disasmView
+memoryView.HexadecimalView = hexView
+memoryView.hexview = hexView
+memoryView.miuserdefinedsymbols = userSymsMenu
+api.MemoryBrowser = memoryView
+function api.getMemoryViewForm()
+  stats.used=true
+  return memoryView
 end
 return api, timerOwner, finish

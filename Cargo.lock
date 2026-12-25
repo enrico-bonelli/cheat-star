@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "cheat-star"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "cheat-star-ptrace",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "cheat-star-ptrace"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "libc",
 ]

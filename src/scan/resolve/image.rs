@@ -263,6 +263,21 @@ impl MemoryImage {
             .filter(|s| !s.is_empty())
     }
 
+    /// Return the maximal contiguous byte tail of length `<= max_len` ending
+    /// immediately before `at` (covering `[at - tail.len() .. at)`).
+    pub(crate) fn bytes_before(&self, at: u64, max_len: usize) -> Option<&[u8]> {
+        if at == 0 || max_len == 0 {
+            return None;
+        }
+        let (&start, data) = self.segments.range(..at).next_back()?;
+        let end_off = usize::try_from(at - start).ok()?;
+        if end_off == 0 || end_off > data.len() {
+            return None;
+        }
+        let begin_off = end_off.saturating_sub(max_len);
+        Some(&data[begin_off..end_off])
+    }
+
     pub(crate) fn bytes(&self, at: u64, size: usize) -> Option<&[u8]> {
         self.available(at)?.get(..size)
     }

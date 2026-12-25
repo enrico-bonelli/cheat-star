@@ -8,6 +8,7 @@ archive=$dest/cheat-star-$version-source.tar.gz
 (cd "$dest" && sha256sum --check SHA256SUMS)
 testdir=$(mktemp -d)
 trap 'rm -rf -- "$testdir"' EXIT
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export HOME=$testdir XDG_DATA_HOME="$testdir/data space" XDG_CONFIG_HOME="$testdir/config"
 unset DISPLAY WAYLAND_DISPLAY
 tar -C "$testdir" -xzf "$archive"
@@ -34,6 +35,16 @@ cmp examples/local_memory.rs "$src/examples/local_memory.rs"
 cmp tests/table_tabs.rs "$src/tests/table_tabs.rs"
 cmp tests/linux_child.rs "$src/tests/linux_child.rs"
 cmp tests/fixtures/scan_target.rs "$src/tests/fixtures/scan_target.rs"
+for file in \
+    crates/cheat-star-ptrace/Cargo.toml \
+    crates/cheat-star-ptrace/src/lib.rs \
+    crates/cheat-star-ptrace/src/sys.rs \
+    src/lua/runtime/custom_aa.rs \
+    src/desktop/scripts.rs \
+    tests/lua_api_parity.rs; do
+    cmp "$file" "$src/$file"
+done
+cargo metadata --offline --locked --no-deps --format-version 1 --manifest-path "$src/Cargo.toml" >/dev/null
 (
     cd "$testdir"
     "$image" --appimage-extract 'usr/bin/*' >/dev/null
@@ -90,7 +101,7 @@ python3 - "$testdir/session.jsonl" <<'PYTHON'
 import json,sys
 first,second,added,watch,end,stale=map(json.loads,open(sys.argv[1]))
 assert first["rows"]==second["rows"] and first["count"]==1
-assert added["entry"]==0 and watch==dict(context="image",address=4100,value="40")
+assert added["entry"]==0 and watch==dict(context="image",address=4100,value="40",editable="40")
 assert end["context"]=="disconnected" and "error" in stale
 PYTHON
 run --check-lua "$testdir/tabs.CT" | python3 -c 'import json,sys; assert json.load(sys.stdin)["table_chunks"]==2'
@@ -649,6 +660,8 @@ grep -Fxq "Icon=$dir/cheat-star.png" "$entry"
 cmp packaging/cheat-star.png "$dir/cheat-star.png"
 cmp LICENSE "$dir/LICENSE"
 grep -Fq 'epaint_default_fonts' "$dir/THIRD-PARTY.txt"
+grep -Fq 'iced-x86' "$dir/THIRD-PARTY.txt"
+grep -Fq 'rustix' "$dir/THIRD-PARTY.txt"
 for doc in LICENSE README.md GUIDE.md GUIDA.md ROADMAP.md pianificazione.md COMPATIBILITY.md RELEASE.md; do
     cmp "$src/$doc" "$dir/$doc"
 done

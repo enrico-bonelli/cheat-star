@@ -32,6 +32,7 @@ impl Editor {
             organization: Default::default(),
             show_lua: false,
             watches: watch::Watches::default(),
+            scripts: scripts::ScriptRunner::default(),
             add_requested: false,
             browse: None,
             find_pointers: None,
@@ -88,6 +89,7 @@ impl Editor {
                 ui.selectable_value(&mut self.show_lua, true, tr("Table Lua"));
             }
         });
+        self.scripts.header_controls(ui);
         ui.separator();
         ScrollArea::vertical()
             .id_salt(("inspector", self.selected, self.show_lua))
@@ -241,7 +243,11 @@ impl Editor {
                     rows = Some(visible);
                 }
             } else {
-                let expand = self.collapsed.iter().any(|b| *b);
+                let expand = self
+                    .collapsed
+                    .iter()
+                    .enumerate()
+                    .any(|(i, b)| *b && !self.table.entries[i].options().always_hide_children);
                 if ui
                     .button(if expand {
                         tr("Expand all")
@@ -251,7 +257,13 @@ impl Editor {
                     .clicked()
                 {
                     self.organization.reset_selection();
-                    self.collapsed.fill(!expand);
+                    for (i, slot) in self.collapsed.iter_mut().enumerate() {
+                        *slot = if self.table.entries[i].options().always_hide_children {
+                            true
+                        } else {
+                            !expand
+                        };
+                    }
                     if !expand {
                         while let Some(parent) =
                             self.selected.and_then(|i| self.table.entries[i].parent)
@@ -324,8 +336,14 @@ impl Editor {
             name.to_owned()
         };
         let entry_key = entry.key();
+        let entry_opts = entry.options();
+        let toggleable = scripts::is_toggleable(&self.table, index);
+        let script_active = self.scripts.is_active(entry_key);
+        let script_running = self.scripts.is_running(entry_key);
+        let script_err = self.scripts.error(entry_key).map(str::to_owned);
+        let can_toggle = self.scripts.can_execute();
+        let has_script = entry.script.is_some();
         let frozen_val = self.watches.frozen_value(entry_key);
-        let frozen = frozen_val.is_some();
         let profile = live
             .resource(entry)
             .filter(|_| !self.watches.contains(index));
@@ -334,12 +352,17 @@ impl Editor {
             .value(index)
             .map(|s| s.replace(['\r', '\n'], " "))
             .or_else(|| profile.map(|(v, _)| v.to_string()));
-        let kind = if entry.script.is_some() {
+        let kind = if has_script {
             "Script"
         } else {
             entry.custom_type.as_ref().unwrap_or(&entry.kind)
         };
-        let address = &entry.address.value;
+        let address = entry.address.value.clone();
+        let title_left = if toggleable {
+            if group { x + 36. } else { x + 26. }
+        } else {
+            x + 11.
+        };
         let draw = |left: f32, right: f32, text: &str, font: FontId, color: Color32| {
             let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
             job.wrap = egui::text::TextWrapping::truncate_at_width((right - left - 5.).max(1.));
@@ -347,7 +370,7 @@ impl Editor {
             painter.galley(egui::pos2(left, y - galley.size().y / 2.), galley, color);
         };
         draw(
-            x + 11.,
+            title_left,
             columns.address,
             &title,
             FontId::proportional(13.),
@@ -356,7 +379,7 @@ impl Editor {
         draw(
             columns.address,
             columns.kind,
-            address,
+            &address,
             FontId::monospace(12.),
             MUTED,
         );
@@ -367,38 +390,87 @@ impl Editor {
             FontId::proportional(12.),
             MUTED,
         );
-        let value_display = if let Some(ref fval) = frozen_val {
+        let (value_display, value_color) = if let Some(ref fval) = frozen_val {
             let shown = current.as_deref().unwrap_or(fval.as_str());
-            format!("[F] {shown}")
+            (format!("[F] {shown}"), AMBER)
+        } else if let Some(ref value) = current {
+            (value.clone(), ACCENT)
+        } else if let Some(status) = self.watches.status_text(index) {
+            (status.to_owned(), MUTED)
+        } else if toggleable {
+            if script_running {
+                ("…".to_owned(), AMBER)
+            } else if script_err.is_some() {
+                (tr("Error").to_owned(), Color32::LIGHT_RED)
+            } else if script_active {
+                (tr("Active").to_owned(), ACCENT)
+            } else {
+                ("—".to_owned(), MUTED)
+            }
         } else {
-            current
-                .as_deref()
-                .or_else(|| self.watches.status_text(index))
-                .unwrap_or("—")
-                .to_owned()
+            ("—".to_owned(), MUTED)
         };
         draw(
             columns.value,
             rect.right(),
             &value_display,
             FontId::monospace(12.),
-            if frozen {
-                AMBER
-            } else if current.is_some() {
-                ACCENT
-            } else {
-                MUTED
-            },
+            value_color,
         );
 
-        if response.clicked() || response.secondary_clicked() {
+        let mut toggle_clicked = false;
+        if toggleable {
+            let toggle_left = if group { x + 8. } else { x - 2. };
+            let toggle_rect =
+                egui::Rect::from_center_size(egui::pos2(toggle_left + 12., y), vec2(24., 20.));
+            let mut child_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(toggle_rect)
+                    .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+            );
+            child_ui.spacing_mut().button_padding = vec2(2., 1.);
+            let (glyph, glyph_color) = scripts::row_toggle_style(
+                script_active,
+                script_running,
+                script_err.is_some(),
+                can_toggle,
+            );
+            let btn = child_ui
+                .add_enabled(
+                    can_toggle,
+                    Button::new(
+                        RichText::new(glyph)
+                            .monospace()
+                            .size(11.5)
+                            .color(glyph_color),
+                    )
+                    .frame(false)
+                    .min_size(vec2(24., 20.)),
+                )
+                .on_hover_text(if script_active {
+                    tr("Deactivate script")
+                } else {
+                    tr("Activate script")
+                })
+                .on_disabled_hover_text(self.scripts.disabled_hint());
+            if btn.clicked() {
+                toggle_clicked = true;
+                let _ = self.scripts.toggle(ui.ctx(), &self.table, index);
+                self.selected = Some(index);
+                self.organization.reset_selection();
+                self.show_lua = false;
+            }
+        }
+
+        if !toggle_clicked && (response.clicked() || response.secondary_clicked()) {
             if group
                 && self.query.is_empty()
+                && !entry_opts.always_hide_children
                 && (response.double_clicked()
                     || response.clicked()
                         && response
                             .interact_pointer_pos()
-                            .is_some_and(|p| p.x < x + 12.))
+                            .is_some_and(|p| p.x < x + 8.))
             {
                 self.collapsed[index] = !self.collapsed[index];
             } else if !group && response.double_clicked() {
@@ -418,6 +490,8 @@ impl Editor {
             );
             self.show_lua = false;
         }
+        let desc_editable = self.table.entries[index].description.editable();
+        let hover_name = name.to_owned();
         response.context_menu(|ui| {
             if let Some(target) = self.watches.memory_target(&self.table, index, live) {
                 if ui.button(tr("Browse memory")).clicked() {
@@ -439,7 +513,7 @@ impl Editor {
                     ui.close();
                 }
             }
-            if entry.description.editable() && ui.button(tr("Rename")).clicked() {
+            if desc_editable && ui.button(tr("Rename")).clicked() {
                 self.rename = true;
                 ui.close();
             }
@@ -473,9 +547,9 @@ impl Editor {
             self.organization.actions(ui, &self.table, self.selected);
         });
         response.on_hover_ui(|ui| {
-            ui.strong(name);
+            ui.strong(&hover_name);
             if !address.is_empty() {
-                ui.monospace(address);
+                ui.monospace(&address);
             }
             if let Some(value) = current {
                 ui.label(value);
@@ -485,6 +559,9 @@ impl Editor {
                     AMBER,
                     localized_format!("Frozen: {fval}", "Bloccato: {fval}"),
                 );
+            }
+            if let Some(err) = script_err {
+                ui.colored_label(Color32::LIGHT_RED, err);
             }
         });
     }
@@ -531,6 +608,7 @@ impl Editor {
             self.organization.remember(before, removed);
             self.organization.reset_selection();
             self.watches.remap(&keys, &self.table);
+            self.scripts.remap(&self.table);
             self.collapsed.remove(i);
             self.selected = self
                 .table
@@ -588,6 +666,7 @@ impl Editor {
                 MUTED,
                 localized_format!("{} nested entries", "{} voci annidate", nested_count),
             );
+            self.scripts.entry_controls(ui, &self.table, i);
             return;
         }
         let target = self.watches.memory_target(&self.table, i, live);
@@ -643,6 +722,9 @@ impl Editor {
                 );
             }
             _ => {}
+        }
+        if self.table.entries[i].script.is_some() || scripts::is_toggleable(&self.table, i) {
+            self.scripts.entry_controls(ui, &self.table, i);
         }
         let entry = &self.table.entries[i];
         if let Some(script) = &entry.script {

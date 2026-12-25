@@ -62,6 +62,7 @@ struct Program<'a> {
 pub(super) struct Plan<'a> {
     root: Option<usize>,
     pub qualified: bool,
+    target_phase: Option<bool>,
     init: Vec<Block<'a>>,
     hotkeys: BTreeSet<usize>,
     pub(super) locals: BTreeMap<usize, LocalLayout>,
@@ -264,6 +265,7 @@ impl<'a> Plan<'a> {
             locals: BTreeMap::new(),
             root: root.map(|(i, _)| i),
             qualified,
+            target_phase: options.phase,
             hotkeys: BTreeSet::new(),
             init: table.lua_initializers().collect(),
             programs: BTreeMap::new(),
@@ -287,7 +289,8 @@ impl<'a> Plan<'a> {
             // child slots up front, before an initializer can reorder the list.
             let flags = entry.options();
             let mut children = vec![];
-            if flags.activate_children || flags.deactivate_children {
+            let single_phase_only = options.phase.is_some() && options.allowed.is_empty();
+            if !single_phase_only && (flags.activate_children || flags.deactivate_children) {
                 for (child, node) in table
                     .entries
                     .iter()
@@ -340,24 +343,45 @@ impl<'a> Plan<'a> {
                 table
                     .image_conditions(source, image.as_mut())
                     .or_else(|error| {
+                        let ConditionError::Rejected(finding) = &error else {
+                            return Err(error);
+                        };
+                        if !matches!(finding.code, "unsupported" | "missing_data_origin") {
+                            return Err(error);
+                        }
+                        // Explicit single-phase live CodePatch runs (Desktop ScriptRunner)
+                        // delegate mixed Lua+AA records to the live Auto Assembler engine.
+                        if options.phase.is_some()
+                            && let Some(live) = options.live
+                            && live.is_writable()
+                            && options.write_policy.unwrap_or_else(|| live.write_policy())
+                                == crate::scan::WritePolicy::CodePatch
+                        {
+                            assembly = Some(source);
+                            return Ok(Conditions::default());
+                        }
                         // When the static record planner cannot represent the program,
                         // simulate its complete AA stream, including Lua-generated origins.
                         // Preserve all admission checks for live and local-data records.
-                        let (Some(memory), ConditionError::Rejected(finding)) = (options.image, &error) else {
+                        let Some(memory) = options.image else {
                             return Err(error);
                         };
-                        if !options.simulate || !matches!(finding.code, "unsupported" | "missing_data_origin") {
+                        if !options.simulate {
                             return Err(error);
                         }
                         let eligible = if blocks.is_empty() {
-                            let validation = crate::compat::engine::validate_image_record(memory, source, &progress);
+                            let validation = crate::compat::engine::validate_image_record(
+                                memory, source, &progress,
+                            );
                             progress.check().map_err(ConditionError::Aborted)?;
                             validation.is_ok()
                         } else {
                             // A preceding Lua block may supply the missing origin.
                             // The VM checks its actual return value at execution.
-                            blocks.iter().any(|b| b.first_line < finding.line
-                                && (b.phase == Phase::Shared || b.phase == finding.phase))
+                            blocks.iter().any(|b| {
+                                b.first_line < finding.line
+                                    && (b.phase == Phase::Shared || b.phase == finding.phase)
+                            })
                         };
                         if eligible {
                             assembly = Some(source);
@@ -532,6 +556,7 @@ impl<'a> Plan<'a> {
         }
         host.set("programs", all)?;
         host.set("root", self.root)?;
+        host.set("targetPhase", self.target_phase)?;
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 
 [Guida italiana](GUIDA.md) · [English guide](GUIDE.md) · [Compatibility](COMPATIBILITY.md) · [Roadmap](ROADMAP.md) · [Pianificazione](pianificazione.md) · [Linux releases](RELEASE.md)
 
-Cheat Star is a native Rust editor for Cheat Engine XML tables on Linux. It scans values and monitors addresses in a same-user process in read-only mode by default, with explicit opt-in live writes and value freezing via the desktop **Enable writes** toggle or CLI `--allow-write` (with `--pid` or `--launch`), restricted by default to private non-executable `rw-p` mappings. The desktop editor keeps scripts inactive. The command line can compile Lua 5.3, inspect Auto Assembler declarations and run trusted Lua scripts offline with synthetic data.
+Cheat Star is a native Rust editor for Cheat Engine XML tables on Linux. It scans values and monitors addresses in a same-user process in read-only mode by default, with explicit opt-in live writes, value freezing, and `.CT` script execution (`[ENABLE]`/`[DISABLE]` and group options with rollback) via the desktop **Enable writes** / **Allow scripts** controls or CLI `--allow-write` (with `--pid` or `--launch`), restricted by default to private non-executable `rw-p` mappings. Opening a table always keeps scripts inactive until explicitly enabled. The command line can compile Lua 5.3, inspect Auto Assembler declarations, and run trusted Lua scripts offline with synthetic data or live against an authorized process (including Step 9 CE Lua API parity—14/17 corpus tables at 0 unresolved, 50 → 18 unresolved calls—and multi-slot `DR0–DR3` hardware watchpoints).
 
 ## Try it
 
@@ -20,13 +20,13 @@ cargo run --locked --no-default-features -- --check-table examples/tour.CT
 
 For a keyboard walkthrough and the JSON terminal protocol, see [Keyboard and terminal sessions](GUIDE.md#keyboard-and-terminal-sessions). Try `cargo run --locked -- --capabilities tests/fixtures/bytes.xml` for a per-entry assessment without running the table.
 
-Run `cargo build --locked --no-default-features --features gui` for the desktop without a game profile. The minimal build excludes both the desktop and the Dominions profile. Add `--features dom6` to a CLI-only build to include the optional profile. The [0.7.2 checks](RELEASE.md#checking-the-072-changes) cover recovery after process exit, the system file chooser, and read-only Windows fixtures.
+Run `cargo build --locked --no-default-features --features gui` for the desktop without a game profile. The minimal build excludes both the desktop and the Dominions profile. Add `--features dom6` to a CLI-only build to include the optional profile. The [0.8.0 checks](RELEASE.md#checking-the-080-changes) cover recovery after process exit, the system file chooser, read-only and live Windows/Wine fixtures, and offline packaging verification.
 
 ## Compatibility
 
 The editor keeps the source XML in memory. It escapes changes to field contents and reuses the original XML of each moved entry. Comments and extension nodes between entries keep their positions in the original container. New groups use the Cheat Engine `GroupHeader` format. The result is parsed again before writing. Unknown tags, hotkeys, embedded data and scripts outside the edited fields keep their original bytes. Fields containing nested markup or attributes are read-only.
 
-Lua and Auto Assembler previews display up to 8 KiB. The desktop app never executes scripts. Only an explicit `--run-lua` command or JSONL `run_lua` session request evaluates Lua (supporting `AOBScanUnique`, `AOBScanModuleUnique`, and `bit32` including `lrotate`/`rrotate` in live/extended sessions). Encrypted and binary tables are outside the current scope. Input limits are 64 MiB, one million XML nodes and 128 nested entry levels. DTDs are disabled.
+Lua and Auto Assembler previews display up to 8 KiB. Opening a table in the desktop app never executes scripts automatically; desktop `.CT` script activation (`[ENABLE]`/`[DISABLE]`, `moActivateChildrenAsWell`/`moDeactivateChildrenAsWell`/`moHideChildren`/`moAlwaysHideChildren` with rollback) requires an attached writable session plus explicit per-session opt-in. An explicit `--run-lua` command or JSONL `run_lua` session request evaluates Lua (with Step 9 CE Lua API parity, `AOBScanUnique`, `AOBScanModuleUnique`, `bit32`, and multi-slot `DR0–DR3` hardware watchpoints via `debug_setBreakpoint` / `Session::watch_access_multi`). Encrypted and binary tables are outside the current scope. Input limits are 64 MiB, one million XML nodes and 128 nested entry levels. DTDs are disabled.
 
 ## Development
 
@@ -53,9 +53,9 @@ Pass additional local table paths to `check` to test import, byte-identical unmo
 - `src/compare.rs` matches saved entries and produces the comparison report. `src/settings/library/comparison.rs` displays it in the library.
 - `src/settings.rs` handles local preferences and recent files. `src/settings/projects.rs` stores game projects and manages the project dialog. Its `home.rs` module provides the start screen. `src/settings/library.rs` handles imports and background analysis. `src/i18n.rs` provides Italian and English UI text.
 - `src/main.rs` selects the build mode. `src/cli.rs` dispatches commands in both modes.
-- `src/desktop.rs`, `src/desktop/` and `src/workspace.rs` contain the egui/eframe application, resizable panes and headless GUI tests.
+- `src/desktop.rs`, `src/desktop/` (including `src/desktop/scripts.rs` for opt-in `.CT` script execution) and `src/workspace.rs` contain the egui/eframe application, resizable panes and headless GUI tests.
 - `tests/tables.rs` exercises the document model and save behavior.
 
 ## Release status
 
-Cheat Star 0.7.2 is a development preview under the [MIT license](LICENSE). See [Linux releases](RELEASE.md) for the AppImage, desktop integration, offline table checks and build instructions. Dependencies, fonts and the AppImage runtime have their own licenses. The source archive includes a fictional demo table and synthetic test data. No permission to redistribute third-party tables is implied.
+Cheat Star 0.8.0 is a development preview under the [MIT license](LICENSE). See [Linux releases](RELEASE.md) for the AppImage, desktop integration, offline table checks and build instructions. Dependencies, fonts and the AppImage runtime have their own licenses. The source archive includes a fictional demo table and synthetic test data. No permission to redistribute third-party tables is implied.

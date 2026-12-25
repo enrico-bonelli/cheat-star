@@ -9,8 +9,45 @@ local env = {
   vtByte = 0, vtWord = 1, vtDword = 2, vtQword = 3, vtSingle = 4,
   vtDouble = 5, vtString = 6, vtUnicodeString = 7, vtByteArray = 8, vtBinary = 9,
   vtAutoAssembler = 11, vtPointer = 12, vtCustom = 13, vtCodePageString = 16,
+  bptExecute = 0, bptAccess = 1, bptWrite = 2,
+  bpmInt3 = 0, bpmDebugRegister = 1, bpmException = 2,
+  process = host.processName,
 }
 string.dump = nil
+local rawCollectGarbage = collectgarbage
+env.collectgarbage = function(opt, arg)
+  host.check()
+  if opt == nil or opt == 'collect' then
+    return rawCollectGarbage('collect')
+  elseif opt == 'count' then
+    return rawCollectGarbage('count')
+  elseif opt == 'isrunning' then
+    return rawCollectGarbage('isrunning')
+  elseif opt == 'step' then
+    local step = 0
+    if arg ~= nil then
+      if type(arg) ~= 'number' then
+        error('Expected integer step size in 0..65536', 2)
+      end
+      step = math.tointeger(arg)
+      if not step or step < 0 or step > 65536 then
+        error('Expected integer step size in 0..65536', 2)
+      end
+    end
+    return rawCollectGarbage('step', step)
+  else
+    error('Unsupported or restricted collectgarbage option: '..tostring(opt), 2)
+  end
+end
+env.load = function(chunk, chunkname, mode, customEnv)
+  if type(chunk) ~= 'string' then error('Expected string chunk in load()', 2) end
+  if chunkname ~= nil and type(chunkname) ~= 'string' then error('Expected string chunkname in load()', 2) end
+  if mode ~= nil and type(mode) ~= 'string' then error('Expected string mode in load()', 2) end
+  if customEnv ~= nil and type(customEnv) ~= 'table' then error('Expected table env in load()', 2) end
+  local fn, err = host.load(chunk, chunkname, mode, customEnv)
+  if fn then return fn end
+  return nil, err
+end
 if host.extendedStdlib then
   env.setmetatable = setmetatable
   env.getmetatable = getmetatable
@@ -126,6 +163,179 @@ env.xpcall = function(...) return checked(xpcall(...)) end
 local standard = {}
 for k in pairs(env) do standard[k] = true end
 env.getOpenedProcessID = function() return host.pid or 0 end
+env.getCEVersion = function() return 7.5 end
+env.getProcesslist = function(strings)
+  local procs = host.processList()
+  if strings ~= nil then
+    if type(strings) ~= 'table' or type(strings.add) ~= 'function' or type(strings.clear) ~= 'function' then
+      error('getProcesslist expects a StringList or nil', 2)
+    end
+    strings.clear()
+    for pid, name in pairs(procs) do
+      strings.add(string.format('%08X-%s', pid, name))
+    end
+    return
+  end
+  return procs
+end
+env.getProcessList = env.getProcesslist
+env.getProcessIDFromProcessName = function(name)
+  if type(name) ~= 'string' then error('Expected process name string', 2) end
+  return host.processIdByName(name)
+end
+env.openProcess = function(target)
+  if type(target) ~= 'number' and type(target) ~= 'string' then
+    error('openProcess expects a process ID integer or process name string', 2)
+  end
+  if type(target) == 'number' and not math.tointeger(target) then
+    error('openProcess expects an integer process ID', 2)
+  end
+  return host.openProcess(target)
+end
+do
+  local toInt = math.tointeger
+  local function intArg(v, name)
+    if type(v) ~= 'number' then error(name..' expects integer operand', 3) end
+    local n = toInt(v)
+    if not n then error(name..' expects integer operand', 3) end
+    return n
+  end
+  local function arity(expected, name, ...)
+    if select('#', ...) ~= expected then
+      error(name..' expects exactly '..expected..' argument'..(expected == 1 and '' or 's'), 3)
+    end
+  end
+  env.bAnd = function(...) arity(2, 'bAnd', ...); local a, b = ...; return intArg(a, 'bAnd') & intArg(b, 'bAnd') end
+  env.bOr = function(...) arity(2, 'bOr', ...); local a, b = ...; return intArg(a, 'bOr') | intArg(b, 'bOr') end
+  env.bXor = function(...) arity(2, 'bXor', ...); local a, b = ...; return intArg(a, 'bXor') ~ intArg(b, 'bXor') end
+  env.bShl = function(...) arity(2, 'bShl', ...); local a, b = ...; return intArg(a, 'bShl') << intArg(b, 'bShl') end
+  env.bShr = function(...) arity(2, 'bShr', ...); local a, b = ...; return intArg(a, 'bShr') >> intArg(b, 'bShr') end
+  env.bNot = function(...) arity(1, 'bNot', ...); local a = ...; return ~intArg(a, 'bNot') end
+
+  local spack, sunpack, schar, sbyte, tconcat = string.pack, string.unpack, string.char, string.byte, table.concat
+  local function normStart(startIndex)
+    if startIndex == nil then return 1 end
+    if type(startIndex) ~= 'number' then error('Expected integer table start index', 3) end
+    local n = toInt(startIndex)
+    if not n then error('Expected integer table start index', 3) end
+    if n < 1 then return 1 end
+    return n
+  end
+  local function readTableBytes(t, count, startIndex)
+    if type(t) ~= 'table' then error('Expected byte table', 3) end
+    local start = normStart(startIndex)
+    local out = {}
+    local ended = false
+    for i = 0, count - 1 do
+      if ended or start > math.maxinteger - i then
+        ended = true
+        out[i + 1] = 0
+      else
+        local v = t[start + i]
+        if v == nil then
+          ended = true
+          out[i + 1] = 0
+        else
+          local b = type(v) == 'number' and toInt(v) or nil
+          if not b or b < 0 or b > 255 then
+            error('Invalid byte value in byte table', 3)
+          end
+          out[i + 1] = b
+        end
+      end
+    end
+    return schar(table.unpack(out, 1, count))
+  end
+  local function readAllTableBytes(t, startIndex)
+    if type(t) ~= 'table' then error('Expected byte table', 3) end
+    local start = normStart(startIndex)
+    local len = #t
+    if start > len then return '' end
+    local count = len - start + 1
+    if count > 1024 * 1024 then error('Byte table exceeds 1 MiB limit', 3) end
+    local chunks = {}
+    local buf = {}
+    for i = 0, count - 1 do
+      local v = t[start + i]
+      if v == nil then break end
+      local b = type(v) == 'number' and toInt(v) or nil
+      if not b or b < 0 or b > 255 then
+        error('Invalid byte value in byte table', 3)
+      end
+      buf[#buf + 1] = b
+      if #buf == 1024 then
+        chunks[#chunks + 1] = schar(table.unpack(buf, 1, #buf))
+        buf = {}
+      end
+    end
+    if #buf > 0 then chunks[#chunks + 1] = schar(table.unpack(buf, 1, #buf)) end
+    return tconcat(chunks)
+  end
+  local function bytesToTable(raw)
+    local n = #raw
+    if n > 1024 * 1024 then error('Byte table exceeds 1 MiB limit', 3) end
+    local out = {}
+    for i = 1, n do out[i] = sbyte(raw, i) end
+    return out
+  end
+  env.byteTableToWord = function(t, signed, startIndex)
+    local raw = readTableBytes(t, 2, startIndex)
+    return (sunpack(signed and '<i2' or '<I2', raw))
+  end
+  env.byteTableToDword = function(t, signed, startIndex)
+    local raw = readTableBytes(t, 4, startIndex)
+    return (sunpack(signed and '<i4' or '<I4', raw))
+  end
+  env.byteTableToQword = function(t, startIndex)
+    local raw = readTableBytes(t, 8, startIndex)
+    return (sunpack('<i8', raw))
+  end
+  env.byteTableToFloat = function(t, startIndex)
+    local raw = readTableBytes(t, 4, startIndex)
+    return (sunpack('<f', raw))
+  end
+  env.byteTableToDouble = function(t, startIndex)
+    local raw = readTableBytes(t, 8, startIndex)
+    return (sunpack('<d', raw))
+  end
+  env.byteTableToString = function(t, startIndex)
+    return readAllTableBytes(t, startIndex)
+  end
+  env.byteTableToWideString = function(t, startIndex)
+    return host.utf16ToUtf8(readAllTableBytes(t, startIndex))
+  end
+  env.wordToByteTable = function(v)
+    local n = type(v) == 'number' and toInt(v) or nil
+    if not n then error('Expected integer for wordToByteTable', 2) end
+    return bytesToTable(spack('<I2', n & 0xFFFF))
+  end
+  env.dwordToByteTable = function(v)
+    local n = type(v) == 'number' and toInt(v) or nil
+    if not n then error('Expected integer for dwordToByteTable', 2) end
+    return bytesToTable(spack('<I4', n & 0xFFFFFFFF))
+  end
+  env.qwordToByteTable = function(v)
+    local n = type(v) == 'number' and toInt(v) or nil
+    if not n then error('Expected integer for qwordToByteTable', 2) end
+    return bytesToTable(spack('<i8', n))
+  end
+  env.floatToByteTable = function(v)
+    if type(v) ~= 'number' then error('Expected number for floatToByteTable', 2) end
+    return bytesToTable(spack('<f', v))
+  end
+  env.doubleToByteTable = function(v)
+    if type(v) ~= 'number' then error('Expected number for doubleToByteTable', 2) end
+    return bytesToTable(spack('<d', v))
+  end
+  env.stringToByteTable = function(s)
+    if type(s) ~= 'string' then error('Expected string for stringToByteTable', 2) end
+    return bytesToTable(s)
+  end
+  env.wideStringToByteTable = function(s)
+    if type(s) ~= 'string' then error('Expected string for wideStringToByteTable', 2) end
+    return bytesToTable(host.utf8ToUtf16(s))
+  end
+end
 env.showMessage = function(...)
   local n = select('#', ...)
   if n > 0 then host.print('[showMessage] '..tostring(select(n, ...))) end
@@ -215,6 +425,9 @@ if host.width then
   env.getInstructionSize = function(address)
     return host.instructionSize(resolve(address))
   end
+  env.getPreviousOpcode = function(address)
+    return host.previousOpcode(resolve(address))
+  end
   env.assemble = function(instruction, address)
     if type(instruction) ~= 'string' then error('Expected instruction string', 2) end
     local at = 0
@@ -277,6 +490,96 @@ if host.allocateMemory then
       if size > 0 then sz = size end
     end
     return host.deAlloc(at, sz)
+  end
+end
+
+if host.patchCode then
+  local integer = math.tointeger
+  env.patchCode = function(address, expectedHex, replacementHex, trampAddr, trampSize)
+    if type(expectedHex) ~= 'string' or type(replacementHex) ~= 'string' then
+      error('patchCode expects hex byte strings for expected and replacement bytes', 2)
+    end
+    local at = resolve(address)
+    local tAddr = nil
+    if trampAddr ~= nil and trampAddr ~= 0 then
+      tAddr = resolve(trampAddr)
+    end
+    local tSize = nil
+    if trampSize ~= nil then
+      if type(trampSize) ~= 'number' or not integer(trampSize) or trampSize < 0 then
+        error('patchCode expects non-negative integer trampoline size', 2)
+      end
+      tSize = integer(trampSize)
+    end
+    return host.patchCode(at, expectedHex, replacementHex, tAddr, tSize)
+  end
+end
+
+if host.compareExchangeInteger then
+  local integer = math.tointeger
+  env.compareExchangeInteger = function(address, expected, desired)
+    if type(expected) ~= 'number' or type(desired) ~= 'number' then
+      error('compareExchangeInteger expects integer expected and desired values', 2)
+    end
+    local exp = integer(expected)
+    local des = integer(desired)
+    if not exp or not des then
+      error('compareExchangeInteger expects integer expected and desired values', 2)
+    end
+    return host.compareExchangeInteger(resolve(address), exp, des)
+  end
+end
+
+if host.fullAccess then
+  local integer = math.tointeger
+  env.fullAccess = function(address, size)
+    local sz = integer(size)
+    if not sz or sz <= 0 then
+      error('fullAccess expects a positive integer size', 2)
+    end
+    return host.fullAccess(resolve(address), sz)
+  end
+end
+
+if host.pause then
+  env.pause = function() return host.pause() end
+  env.unpause = function() return host.unpause() end
+end
+
+if host.debugSetBreakpoint then
+  local integer = math.tointeger
+  env.debug_setBreakpoint = function(address, size, trigger, method)
+    if address == nil then error('debug_setBreakpoint needs at least an address', 2) end
+    local at = resolve(address)
+    local trig = trigger == nil and env.bptExecute or integer(trigger)
+    if not trig then error('Expected integer breakpoint trigger', 2) end
+    if method ~= nil then
+      local m = integer(method)
+      if not m or m ~= env.bpmDebugRegister then
+        error('Only bpmDebugRegister (1) hardware breakpoints are supported', 2)
+      end
+    end
+    local sz
+    if size == nil then
+      sz = trig == env.bptExecute and 1 or 4
+    else
+      sz = integer(size)
+      if not sz or (sz ~= 1 and sz ~= 2 and sz ~= 4 and sz ~= 8) then
+        error('Watchpoint size must be 1, 2, 4, or 8 bytes', 2)
+      end
+    end
+    return host.debugSetBreakpoint(at, sz, trig)
+  end
+  env.debug_getBreakpointList = function()
+    return host.debugGetBreakpointList()
+  end
+  env.debug_removeBreakpoint = function(address)
+    if address == nil then error('Expected breakpoint address', 2) end
+    return host.debugRemoveBreakpoint(resolve(address))
+  end
+  env.debug_getBreakpointHits = function(address)
+    local filter = address ~= nil and resolve(address) or nil
+    return host.debugGetBreakpointHits(filter)
   end
 end
 
@@ -400,7 +703,7 @@ local cycles = {}
 local scope = lifecycle(function()
   if host.allowMutation then host.allowMutation() end
   return current
-end)
+end, host.raise)
 scope.allowMutation = host.allowMutation or function() end
 -- Keep the two CE event globals in managed slots, so every assignment,
 -- including replacement by a different cycle, goes through scope.assign.
@@ -640,7 +943,7 @@ readValue, writeCustom = custom(host,env,proxy,method,scope,invoke)
 streams(host,env,method)
 local virtuals, timerOwner, finish = virtual(host, method, stringList, scope, invoke)
 local keys = hotkeys(virtuals, host, env, clock, method, scope, invoke)
-local dispatch, pump = timers(env, clock, method, scope, invoke, timerOwner, keys)
+local dispatch, pump = timers(env, clock, method, scope, invoke, timerOwner, keys, host)
 virtuals.processMessages = pump
 host.virtuals = {}
 for name, value in pairs(virtuals) do
@@ -851,6 +1154,30 @@ local function run()
     local ok, err = pcall(tab.run)
     host.check()
     if not ok or scope.failure then scope.raise('Table block at line '..tab.line, err) end
+  end
+  if host.targetPhase == true then
+    if host.root ~= nil then
+      local ok,cause = change(host.root, true, true)
+      if not ok then error(cause or 'Root activation vetoed by '..selector(host.root)..' OnActivate before', 0) end
+    end
+    dispatch()
+    scope.check()
+    finish()
+    return chunks
+  elseif host.targetPhase == false then
+    if host.root ~= nil then
+      local row = rows[host.root+1]
+      if row then
+        row.Active = true
+        cycles[host.root] = scope.new()
+      end
+      local ok,cause = change(host.root, false, true)
+      if not ok then error(cause or 'Root deactivation vetoed by '..selector(host.root)..' OnDeactivate before', 0) end
+    end
+    dispatch()
+    scope.check()
+    finish()
+    return chunks
   end
   if host.root ~= nil then
     local ok,cause = change(host.root, true, true)

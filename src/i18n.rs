@@ -59,6 +59,33 @@ pub fn tr(s: &str) -> &str {
         "Enable writes on the connected process first" => {
             "Abilita prima le scritture sul processo collegato"
         }
+        "Allow scripts" => "Consenti script",
+        "Allow executing Auto Assembler and Lua scripts on the connected process" => {
+            "Consenti l’esecuzione di script Auto Assembler e Lua sul processo collegato"
+        }
+        "Scripts enabled" => "Script abilitati",
+        "Read-only session" => "Sessione in sola lettura",
+        "Running script…" => "Esecuzione script…",
+        "Script execution in progress" => "Esecuzione di uno script in corso",
+        "Script worker stopped unexpectedly" => {
+            "Il worker degli script si è interrotto in modo imprevisto"
+        }
+        "Connect a process in Scanner first" => "Collega prima un processo nello scanner",
+        "Enable Allow scripts in the Inspector first" => {
+            "Abilita prima Consenti script nei Dettagli"
+        }
+        "Activate script" => "Attiva script",
+        "Deactivate script" => "Disattiva script",
+        "Activate" => "Attiva",
+        "Deactivate" => "Disattiva",
+        "Running…" => "In esecuzione…",
+        "Error" => "Errore",
+        "1 script active" => "1 script attivo",
+        "Script error" => "Errore script",
+        "Activates children" => "Attiva figli",
+        "Deactivates children" => "Disattiva figli",
+        "Hides children when inactive" => "Nasconde i figli se inattivo",
+        "Always hides children" => "Nasconde sempre i figli",
         "Enter a value first" => "Inserisci prima un valore",
         "Enter or watch a value first" => "Inserisci o monitora prima un valore",
         "Byte" => "Byte",

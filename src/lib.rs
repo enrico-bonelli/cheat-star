@@ -173,7 +173,7 @@ pub struct LuaTab {
     pub bytes: Range<usize>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Table {
     source: std::sync::Arc<String>,
     saved_len: usize,
