@@ -307,30 +307,86 @@ pub struct Progress {
     done: AtomicU64,
     total: AtomicU64,
     cancelled: std::sync::Arc<AtomicBool>,
-    deadline: Option<std::time::Instant>,
+    external_cancel: Option<std::sync::Arc<AtomicBool>>,
+    deadline: std::sync::Mutex<Option<std::time::Instant>>,
+    has_deadline: AtomicBool,
 }
 
 impl Progress {
     pub(crate) fn with_deadline(deadline: std::time::Instant) -> Self {
         Self {
-            deadline: Some(deadline),
+            deadline: std::sync::Mutex::new(Some(deadline)),
+            has_deadline: AtomicBool::new(true),
             ..Self::default()
         }
+    }
+    pub(crate) fn with_deadline_and_cancel(
+        deadline: std::time::Instant,
+        external_cancel: std::sync::Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            external_cancel: Some(external_cancel),
+            deadline: std::sync::Mutex::new(Some(deadline)),
+            has_deadline: AtomicBool::new(true),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub(crate) fn reset_deadline(&self, deadline: Option<std::time::Instant>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = deadline;
+        self.has_deadline.store(deadline.is_some(), SeqCst);
+        self.cancelled.store(false, SeqCst);
+    }
+    pub(crate) fn pause_deadline(&self) -> (std::time::Instant, Option<std::time::Instant>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let paused_at = std::time::Instant::now();
+        let saved = self
+            .deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.has_deadline.store(false, SeqCst);
+        (paused_at, saved)
+    }
+    pub(crate) fn resume_deadline(
+        &self,
+        paused_at: std::time::Instant,
+        saved: Option<std::time::Instant>,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let extended = saved
+            .and_then(|d| d.checked_add(paused_at.elapsed()))
+            .or(saved);
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = extended;
+        self.has_deadline.store(extended.is_some(), SeqCst);
     }
     pub fn fraction(&self) -> f32 {
         self.done.load(Relaxed) as f32 / self.total.load(Relaxed).max(1) as f32
     }
     pub fn cancel(&self) {
-        self.cancelled.store(true, Relaxed);
+        use std::sync::atomic::Ordering::SeqCst;
+        self.cancelled.store(true, SeqCst);
     }
     pub fn cancelled(&self) -> bool {
-        if self.cancelled.load(Relaxed) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self
+            .external_cancel
+            .as_ref()
+            .is_some_and(|c| c.load(SeqCst))
+        {
             return true;
         }
-        if let Some(deadline) = self.deadline
+        if self.cancelled.load(SeqCst) {
+            return true;
+        }
+        if self.has_deadline.load(SeqCst)
+            && let Some(deadline) = *self.deadline.lock().unwrap_or_else(|e| e.into_inner())
             && std::time::Instant::now() >= deadline
         {
-            self.cancelled.store(true, Relaxed);
+            self.cancelled.store(true, SeqCst);
             return true;
         }
         false

@@ -943,7 +943,7 @@ readValue, writeCustom = custom(host,env,proxy,method,scope,invoke)
 streams(host,env,method)
 local virtuals, timerOwner, finish = virtual(host, method, stringList, scope, invoke)
 local keys = hotkeys(virtuals, host, env, clock, method, scope, invoke)
-local dispatch, pump = timers(env, clock, method, scope, invoke, timerOwner, keys, host)
+local dispatch, pump, pumpLive, resetTimers = timers(env, clock, method, scope, invoke, timerOwner, keys, host)
 virtuals.processMessages = pump
 host.virtuals = {}
 for name, value in pairs(virtuals) do
@@ -1065,7 +1065,7 @@ local function perform(index, wanted, callerID, callerIndex, changed)
     row.Active = wanted
     if host.programs[index].hideInactive then row.Collapsed = not wanted end
     if index ~= host.root then host.dependency(callerID,row.ID,wanted,closing,callerIndex,index) end
-    if wanted then order[#order+1] = index end
+    if wanted and not host.persistentLive then order[#order+1] = index end
   end
   local function post()
     if env.onMemRecPostExecute then notify(hooks, 'onMemRecPostExecute', '', record, wanted, ok) end
@@ -1089,6 +1089,23 @@ local function perform(index, wanted, callerID, callerIndex, changed)
   return true
 end
 
+-- Only the outer transition commits new activation lifetimes. A post hook
+-- can still fail after Active became visible to nested script callbacks.
+local started, dirty
+if host.persistentLive then dirty = {} end
+local function rollbackStarts()
+  if not started then return end
+  for index, entry in pairs(started) do
+    if cycles[index] == entry.cycle then
+      local row = rows[index+1]
+      if row then row.Active, row.Collapsed = false, entry.collapsed end
+      cycles[index] = nil
+      pcall(scope.close, entry.cycle)
+    end
+  end
+  started = nil
+end
+
 change = function(index, wanted, internal, changed)
   local row = rows[index+1]
   if not row then error('Memory record was deleted', 2) end
@@ -1100,15 +1117,25 @@ change = function(index, wanted, internal, changed)
   if busy[index] then
     error('Cyclic activation of record #'..row.ID..'@'..index..' ('..join(path,' -> ')..' -> '..step..')', 0)
   end
+  if host.persistentLive and not host.programs[index] and host.prepareProgram then
+    host.prepareProgram(index)
+  end
   if not host.programs[index] or (not internal and (index == host.root or not host.programs[index].direct)) then
     error(selector(index)..' is not an allowed Lua dependency', 2)
   end
   if closing and wanted then error('Cannot activate a record during cleanup', 2) end
   if depth >= 16 or changes >= 256 then error('Record transition limit exceeded', 2) end
+  if dirty then
+    dirty[index] = true
+    if depth == 0 then started = {} end
+  end
   depth, changes, busy[index] = depth+1, changes+1, true
   path[depth] = step
   local caller, syntax, previous = env.memrec, env.syntaxcheck, current
-  if wanted then cycles[index] = scope.new() end
+  if wanted then
+    cycles[index] = scope.new()
+    if started then started[index] = {cycle=cycles[index], collapsed=row.Collapsed} end
+  end
   local cycle = cycles[index]
   local phase = wanted and 'Enable' or 'Disable'
   current = {index=index, cycle=cycle, label=phase}
@@ -1118,13 +1145,18 @@ change = function(index, wanted, internal, changed)
   local ok, result, veto = pcall(perform, index, wanted, callerID, previous and previous.index, changed)
   env.memrec, env.syntaxcheck, current = caller, syntax, previous
   host.leave()
-  -- Discard a vetoed start, but keep the running cycle after a vetoed stop.
-  if ok and not row.Active then
+  -- Discard a failed or vetoed start and close a finished stop,
+  -- while keeping the running cycle after a vetoed stop.
+  if not row.Active and cycle then
     cycles[index] = nil
-    scope.close(cycle)
+    pcall(scope.close, cycle)
   end
   path[depth], busy[index], depth = nil, nil, depth-1
   host.check()
+  if depth == 0 and started then
+    if not ok or not result or scope.failure then rollbackStarts() end
+    started = nil
+  end
   if not ok or scope.failure then
     local frame = (closing and 'Cleanup ' or '')..selector(index)..' '..phase
     scope.raise(frame, result, true)
@@ -1212,5 +1244,63 @@ for name, fn in pairs(aliases) do env[name] = fn end
 for _, suffix in ipairs({'', 'Module', 'Unique', 'ModuleUnique'}) do
   local fn = env['AOBScan'..suffix]
   if fn then env['aobScan'..suffix] = fn end
+end
+if host.persistentLive then
+  local function flushChanges()
+    for index in pairs(dirty) do
+      local row = rows[index+1]
+      host.recordState(index, row ~= nil and row.Active == true)
+      dirty[index] = nil
+    end
+  end
+  host.liveOps = {
+    init = function()
+      scope.failure, scope.failure_err = nil, nil
+      for _, index in ipairs(host.hotkeySlots or {}) do arm(index) end
+      for _, tab in ipairs(host.init or {}) do
+        chunks = chunks + 1
+        local ok, err = pcall(tab.run)
+        host.check()
+        if not ok or scope.failure then scope.raise('Table block at line '..tab.line, err) end
+      end
+      scope.check()
+      flushChanges()
+      return chunks
+    end,
+    execute = function(index, wanted)
+      scope.failure, scope.failure_err = nil, nil
+      changes, depth = 0, 0
+      local row = rows[index+1]
+      if not row then error('Memory record was deleted', 0) end
+      local ok, cause = change(index, wanted, true)
+      if not ok then
+        error(cause or (selector(index)..(wanted and ' activation' or ' deactivation')..' vetoed'), 0)
+      end
+      scope.check()
+      return true
+    end,
+    pumpTimers = function()
+      scope.failure, scope.failure_err = nil, nil
+      return pumpLive()
+    end,
+    clearFailure = function()
+      scope.failure, scope.failure_err = nil, nil
+      resetTimers()
+      for k in pairs(busy) do busy[k] = nil end
+      for k in pairs(path) do path[k] = nil end
+      depth, changes = 0, 0
+      current = nil
+      env.memrec, env.syntaxcheck = nil, false
+      -- A watchdog abort may have skipped the normal transition epilogue.
+      rollbackStarts()
+      for idx, cyc in pairs(cycles) do
+        if not rows[idx+1] or not rows[idx+1].Active then
+          cycles[idx] = nil
+          pcall(scope.close, cyc)
+        end
+      end
+      flushChanges()
+    end,
+  }
 end
 return env, run

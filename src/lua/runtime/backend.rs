@@ -170,6 +170,20 @@ impl<'a> Backend<'a> {
         }
     }
 
+    /// Resume the live target if Lua previously paused it, without detaching
+    /// active hardware watchpoints (used to recover after a script/timer error).
+    pub(super) fn resume_if_paused(&self) {
+        if let Self::Live {
+            session,
+            paused_by_lua,
+            ..
+        } = self
+            && paused_by_lua.replace(false)
+        {
+            let _ = session.unpause();
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn inject_partial_write(&self, address: u64, written: usize) {
         if let Self::Image {

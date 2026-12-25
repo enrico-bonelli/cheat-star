@@ -60,6 +60,7 @@ impl Editor {
                 self.watches.add(i, addr);
             }
         }
+        self.scripts.remap(&self.table);
         Ok(())
     }
 
@@ -94,7 +95,10 @@ impl Editor {
         ScrollArea::vertical()
             .id_salt(("inspector", self.selected, self.show_lua))
             .auto_shrink([false, false])
-            .show(ui, |ui| self.inspect(ui, live));
+            .show(ui, |ui| {
+                self.scripts.output_controls(ui);
+                self.inspect(ui, live);
+            });
 
         let ui = &mut panes.list;
         let rows = self.table_toolbar(ui, find);

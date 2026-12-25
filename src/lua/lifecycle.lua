@@ -41,20 +41,29 @@ function scope.own(owner, destroy)
   if owner then owner.cycle.resources[destroy] = true end
 end
 
+function scope.disown(owner, destroy)
+  if owner then owner.cycle.resources[destroy] = nil end
+end
+
 function scope.owner(target, key)
   local fields = assigned[target]
   local binding = fields and fields[key]
   return binding and binding.owner
 end
 
-function scope.assign(target, key, value, cleared)
-  local owner = scope.context()
+function scope.unbind(target, key)
   local fields = assigned[target]
   local old = fields and fields[key]
   if old then
     old.owner.cycle.bindings[old] = nil
     fields[key] = nil
   end
+  return fields
+end
+
+function scope.assign(target, key, value, cleared)
+  local owner = scope.context()
+  local fields = scope.unbind(target, key)
   if owner and value ~= nil then
     if not fields then
       fields = {}

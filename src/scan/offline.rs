@@ -423,7 +423,7 @@ impl Budget {
     pub(crate) fn cancellable(progress: &super::Progress) -> Self {
         Self {
             cancel: Some(progress.cancelled.clone()),
-            deadline: progress.deadline,
+            deadline: progress.deadline(),
             ..Default::default()
         }
     }

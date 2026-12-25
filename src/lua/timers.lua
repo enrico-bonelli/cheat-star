@@ -1,4 +1,4 @@
--- Timer objects and their callbacks are local to a single offline run.
+-- Timer objects and their callbacks are local to one VM.
 local env, clock, method, scope, invoke, timerOwner, keys, host = ...
 local live = {}
 local pack, unpack, integer = table.pack, table.unpack, math.tointeger
@@ -27,14 +27,14 @@ local function create(owner, enabled, ...)
   local creator = scope.context()
   local id = clock:allocate()
   local data = {Interval=delay, Enabled=enabled, OnTimer=callback, Owner=owned and owner or nil}
+  -- A clock slot can be reused before an old callback returns.
+  local item = {data=data, once=once}
   local function check()
-    if not live[id] then error('Timer has been destroyed', 3) end
+    if live[id] ~= item then error('Timer has been destroyed', 3) end
   end
   local function schedule()
+    if live[id] ~= item then return end
     clock:schedule(id, data.Enabled and data.OnTimer and data.Interval or nil)
-  end
-  local function cleared()
-    if live[id] then schedule() end
   end
   local function assign(_, key, value)
     scope.allowMutation()
@@ -46,7 +46,7 @@ local function create(owner, enabled, ...)
     elseif key == 'OnTimer' then
       if value ~= nil and type(value) ~= 'function' then error('Expected timer callback or nil', 2) end
       local changed = data.OnTimer ~= value
-      scope.assign(data, key, value, cleared)
+      scope.assign(data, key, value, schedule)
       if changed then schedule() end
       return
     else
@@ -70,16 +70,21 @@ local function create(owner, enabled, ...)
   end
   data.destroy = function()
     scope.allowMutation()
-    if live[id] then
+    if live[id] == item then
       clock:schedule(id, nil)
+      clock:release(id)
+      scope.disown(creator, data.destroy)
+      creator = nil
+      scope.unbind(data, 'OnTimer')
       live[id], data.OnTimer, data.Enabled = nil, nil, false
       if owned then owned[timer] = nil end
     end
   end
   if owned then owned[timer] = true end
   scope.own(creator, timer.destroy)
-  if callback then scope.assign(data, 'OnTimer', callback, cleared) end
-  live[id] = {timer=timer, data=data, once=once, schedule=schedule}
+  if callback then scope.assign(data, 'OnTimer', callback, schedule) end
+  item.timer, item.schedule = timer, schedule
+  live[id] = item
   schedule()
   return timer
 end
@@ -103,7 +108,7 @@ local function fire(id)
   local now = clock:now()
   local ok, err = pcall(invoke, scope.owner(item.data, 'OnTimer'), timer.OnTimer, timer, 'OnTimer')
   if item.once then timer.destroy()
-  elseif live[id] then item.schedule() end
+  elseif live[id] == item then item.schedule() end
   if not ok then
     scope.raise('Timer #'..(id+1)..' at '..now..' ms', err, true)
   end
@@ -142,4 +147,57 @@ local function dispatch()
   closed = true
 end
 
-return dispatch, pump
+-- Persistent live timer pump: catches callback errors, disables the failing
+-- timer, clears sticky scope.failure, and keeps the VM usable for future ticks.
+local function pumpLive()
+  local errors = {}
+  if closed or busy or keys.busy() then return errors end
+  busy = true
+  while true do
+    local id, code, down = clock:next_due(true)
+    if code then
+      local ok, err = pcall(keys.emit, code, down)
+      if not ok then
+        errors[#errors + 1] = tostring(err)
+        scope.failure, scope.failure_err = nil, nil
+      end
+    elseif id then
+      local item = live[id]
+      if item then
+        local timer = item.timer
+        local now = clock:now()
+        local ok, err = pcall(invoke, scope.owner(item.data, 'OnTimer'), timer.OnTimer, timer, 'OnTimer')
+        if not ok then
+          if item.once then
+            pcall(timer.destroy)
+          elseif live[id] == item then
+            item.data.Enabled = false
+            clock:schedule(id, nil)
+          end
+          scope.failure, scope.failure_err = nil, nil
+          errors[#errors + 1] = 'Timer #'..(id+1)..' at '..now..' ms: '..tostring(err)
+          if host and host.check then
+            local checkOk = pcall(host.check)
+            if not checkOk then break end
+          end
+        else
+          if item.once then
+            timer.destroy()
+          elseif live[id] == item then
+            item.schedule()
+          end
+        end
+      end
+    else
+      break
+    end
+  end
+  busy = false
+  return errors
+end
+
+local function resetLive()
+  busy = false
+end
+
+return dispatch, pump, pumpLive, resetLive

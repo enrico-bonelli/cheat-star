@@ -330,10 +330,9 @@ impl App {
             && self.library.is_none()
             && self.pending.is_none()
             && self.draft.is_none()
-            && self
-                .doc
-                .as_ref()
-                .is_none_or(|doc| doc.dialog.is_none() && doc.report.is_none());
+            && self.doc.as_ref().is_none_or(|doc| {
+                doc.dialog.is_none() && doc.report.is_none() && !doc.scripts.modal_open()
+            });
         if active && self.home.is_none() && self.scanner.busy() {
             self.scanner.shortcuts(&ctx);
         }
@@ -656,10 +655,9 @@ impl App {
             && self.library.is_none()
             && self.pending.is_none()
             && self.draft.is_none()
-            && self
-                .doc
-                .as_ref()
-                .is_none_or(|doc| doc.dialog.is_none() && doc.report.is_none())
+            && self.doc.as_ref().is_none_or(|doc| {
+                doc.dialog.is_none() && doc.report.is_none() && !doc.scripts.modal_open()
+            })
             && self.scanner.session.is_some()
             && let Some(insn_addr) = self.scanner.watchpoint.draw(&ctx)
         {
@@ -671,10 +669,9 @@ impl App {
             && self.library.is_none()
             && self.pending.is_none()
             && self.draft.is_none()
-            && self
-                .doc
-                .as_ref()
-                .is_none_or(|doc| doc.dialog.is_none() && doc.report.is_none())
+            && self.doc.as_ref().is_none_or(|doc| {
+                doc.dialog.is_none() && doc.report.is_none() && !doc.scripts.modal_open()
+            })
             && let Some(session) = self.scanner.session.as_ref()
             && let Some(record) = self.scanner.viewer.draw(&ctx, session)
         {
@@ -711,6 +708,7 @@ impl App {
             }
             doc.draw_dialog(&ctx);
             doc.draw_report(&ctx, &self.live);
+            doc.scripts.draw_dialogs(&ctx);
         }
         self.settings_ui(&ctx);
         self.project_ui(&ctx);

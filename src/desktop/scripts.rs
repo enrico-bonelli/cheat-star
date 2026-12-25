@@ -5,24 +5,35 @@
 //! explicit per-session user opt-in (`allow_scripts`), which resets automatically
 //! on disconnect, process switch, read-only downgrade, or table reload.
 use crate::desktop::i18n::tr;
-use crate::desktop::{ACCENT, AMBER, MUTED, TEXT};
+use crate::desktop::{ACCENT, AMBER, MUTED, TEXT, focus_text, primary};
 use anyhow::{Context as _, Result, ensure};
 use cheat_star::{
     Entry, EntryOptions, Table,
     compat::{Script, run_aa_script_session},
-    lua::{RecordSelector, Session as LuaSession},
+    lua::{
+        LivePulseReport, PersistentLiveLua, UiAnswer, UiBridge, UiPrompt, UiPromptReceiver,
+        UiRequest, ui_channel,
+    },
     scan::{Process, Session, WritePolicy},
 };
-use eframe::egui::{self, Button, Color32, Context, RichText, Ui};
+use eframe::egui::{
+    self, Align2, Button, Color32, Context, Key, RichText, ScrollArea, TextEdit, Ui,
+};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Weak, mpsc},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering::SeqCst},
+        mpsc,
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const LUA_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const TIMER_PULSE_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_LUA_LOG_LINES: usize = 20;
 
 /// Entries that present an interactive activation toggle in the table and inspector:
 /// script entries and groups with `moActivateChildrenAsWell` or `moHideChildren`.
@@ -37,8 +48,8 @@ pub(super) fn is_toggleable(table: &Table, index: usize) -> bool {
 #[derive(Clone, Debug)]
 struct Step {
     index: usize,
+    vm_index: usize,
     key: usize,
-    id: String,
     description: String,
     script: Option<String>,
 }
@@ -47,8 +58,8 @@ impl Step {
     fn from_entry(index: usize, entry: &Entry) -> Self {
         Self {
             index,
+            vm_index: index,
             key: entry.key(),
-            id: entry.id.clone(),
             description: if entry.description.value.is_empty() {
                 format!("#{}", entry.id)
             } else {
@@ -57,6 +68,17 @@ impl Step {
             script: entry.script.clone(),
         }
     }
+}
+
+type VmKeyMap = BTreeMap<usize, (usize, Option<String>)>;
+
+fn snapshot_vm_key_map(table: &Table) -> VmKeyMap {
+    table
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.key(), (i, e.script.clone())))
+        .collect()
 }
 
 struct ScriptJobOutcome {
@@ -69,6 +91,12 @@ struct ScriptJobOutcome {
     errors: Vec<(usize, String)>,
     /// Updated symbol table from AA/Lua execution.
     symbols: BTreeMap<String, u64>,
+    /// Newly started persistent Lua VM (if lazily initialized during this job).
+    started_vm: Option<Arc<PersistentLiveLua>>,
+    /// Key -> (vm_index, script) mapping captured when `started_vm` was created.
+    started_vm_map: Option<VmKeyMap>,
+    /// Lua `print` / `showMessage` output emitted during this job.
+    output: Vec<String>,
 }
 
 struct PendingScriptJob {
@@ -77,6 +105,106 @@ struct PendingScriptJob {
     /// Translates keys captured when the job started if the table is re-keyed mid-flight.
     key_remap: BTreeMap<usize, usize>,
     rx: mpsc::Receiver<ScriptJobOutcome>,
+}
+
+enum ActiveUiModal {
+    Clipboard {
+        buffer: String,
+        focused: bool,
+        request: Option<UiRequest>,
+    },
+    InputQuery {
+        caption: String,
+        prompt: String,
+        buffer: String,
+        focused: bool,
+        request: Option<UiRequest>,
+    },
+    MessageDialog {
+        title: String,
+        message: String,
+        kind: u32,
+        buttons: Vec<String>,
+        request: Option<UiRequest>,
+    },
+    SelectionList {
+        title: String,
+        caption: String,
+        items: Vec<String>,
+        selected: Option<usize>,
+        request: Option<UiRequest>,
+    },
+}
+
+impl ActiveUiModal {
+    fn from_request(req: UiRequest) -> Option<Self> {
+        match req.prompt.clone() {
+            UiPrompt::InputQuery {
+                caption,
+                prompt,
+                default_value,
+            } => Some(Self::InputQuery {
+                caption,
+                prompt,
+                buffer: default_value,
+                focused: false,
+                request: Some(req),
+            }),
+            UiPrompt::MessageDialog {
+                title,
+                message,
+                kind,
+                buttons,
+            } => Some(Self::MessageDialog {
+                title,
+                message,
+                kind,
+                buttons,
+                request: Some(req),
+            }),
+            UiPrompt::SelectionList {
+                title,
+                caption,
+                items,
+            } => {
+                let selected = (!items.is_empty()).then_some(0);
+                Some(Self::SelectionList {
+                    title,
+                    caption,
+                    items,
+                    selected,
+                    request: Some(req),
+                })
+            }
+            UiPrompt::ReadClipboard => Some(Self::Clipboard {
+                buffer: String::new(),
+                focused: false,
+                request: Some(req),
+            }),
+            UiPrompt::WriteClipboard(_) => None,
+        }
+    }
+
+    fn answer(mut self, answer: UiAnswer) {
+        if let Some(req) = self.take_request() {
+            req.answer(answer);
+        }
+    }
+
+    fn cancel(mut self) {
+        if let Some(req) = self.take_request() {
+            req.cancel();
+        }
+    }
+
+    fn take_request(&mut self) -> Option<UiRequest> {
+        match self {
+            Self::Clipboard { request, .. }
+            | Self::InputQuery { request, .. }
+            | Self::MessageDialog { request, .. }
+            | Self::SelectionList { request, .. } => request.take(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -89,13 +217,64 @@ pub(super) struct ScriptRunner {
     errors: BTreeMap<usize, String>,
     symbols: BTreeMap<String, u64>,
     pending: Option<PendingScriptJob>,
+    live_vm: Option<Arc<PersistentLiveLua>>,
+    vm_key_to_index: VmKeyMap,
+    session_cancel: Arc<AtomicBool>,
+    ui_rx: Option<UiPromptReceiver>,
+    active_modal: Option<ActiveUiModal>,
+    lua_log: VecDeque<String>,
+    timer_error: Option<String>,
+    last_timer_pulse: Option<Instant>,
+    pending_pulse: Option<mpsc::Receiver<Result<LivePulseReport>>>,
+}
+
+impl Drop for ScriptRunner {
+    fn drop(&mut self) {
+        self.shutdown_vm();
+    }
 }
 
 impl ScriptRunner {
+    /// Cancel any open Lua modal, abort any in-flight first-toggle startup or
+    /// script transaction, close the UI bridge, and shut down the persistent
+    /// Lua VM cleanly so paused processes and watchpoints are always restored
+    /// and no background worker hangs.
+    fn shutdown_vm(&mut self) {
+        self.session_cancel.store(true, SeqCst);
+        self.session_cancel = Arc::new(AtomicBool::new(false));
+        if let Some(modal) = self.active_modal.take() {
+            modal.cancel();
+        }
+        if let Some(rx) = self.ui_rx.take() {
+            rx.cancel_all();
+        }
+        self.pending = None;
+        self.pending_pulse = None;
+        self.last_timer_pulse = None;
+        self.timer_error = None;
+        self.vm_key_to_index.clear();
+        if let Some(vm) = self.live_vm.take() {
+            vm.shutdown();
+        }
+    }
+
+    fn push_lua_line(&mut self, line: String) {
+        if self.lua_log.len() >= MAX_LUA_LOG_LINES {
+            self.lua_log.pop_front();
+        }
+        self.lua_log.push_back(line);
+    }
+
+    fn push_lua_output(&mut self, lines: Vec<String>) {
+        for line in lines {
+            self.push_lua_line(line);
+        }
+    }
+
     /// Synchronize with the scanner's live session.
     /// Any session change (disconnect, process switch, read-only downgrade, or
-    /// re-attach) resets `allow_scripts` to `false` and clears active/error state
-    /// without blocking the UI thread.
+    /// re-attach) resets `allow_scripts` to `false`, shuts down any persistent
+    /// Lua VM, closes active Lua modals, and clears active/error state.
     pub(super) fn bind(&mut self, session: Option<&Arc<Session>>) {
         let next = session.map(Arc::downgrade).unwrap_or_default();
         let dangling_reset = session.is_none()
@@ -105,8 +284,12 @@ impl ScriptRunner {
                 || !self.active.is_empty()
                 || !self.errors.is_empty()
                 || !self.symbols.is_empty()
-                || self.pending.is_some());
+                || self.pending.is_some()
+                || self.live_vm.is_some()
+                || self.active_modal.is_some()
+                || self.ui_rx.is_some());
         if !self.session.ptr_eq(&next) || dangling_reset {
+            self.shutdown_vm();
             self.session = next;
             self.process = session.map(|s| s.process().clone());
             self.writable = session.is_some_and(|s| s.is_writable());
@@ -114,8 +297,7 @@ impl ScriptRunner {
             self.active.clear();
             self.errors.clear();
             self.symbols.clear();
-            // Dropping the receiver detaches any in-flight worker cleanly without blocking UI.
-            self.pending = None;
+            self.lua_log.clear();
         }
     }
 
@@ -131,17 +313,38 @@ impl ScriptRunner {
         self.allow_scripts && self.writable()
     }
 
-    #[cfg(test)]
     pub(super) fn set_allow_scripts(&mut self, allow: bool) {
-        self.allow_scripts = allow && self.writable();
+        let next = allow && self.writable();
+        if self.allow_scripts && !next {
+            self.shutdown_vm();
+            self.errors.clear();
+            self.symbols.clear();
+            self.lua_log.clear();
+            for key in std::mem::take(&mut self.active) {
+                self.errors.insert(
+                    key,
+                    tr("Session ended without running [DISABLE]. Script effects may remain.")
+                        .into(),
+                );
+            }
+        }
+        self.allow_scripts = next;
     }
 
     pub(super) fn can_execute(&self) -> bool {
-        self.allow_scripts() && self.pending.is_none()
+        self.allow_scripts() && self.pending.is_none() && self.active_modal.is_none()
     }
 
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(super) fn modal_open(&self) -> bool {
+        self.active_modal.is_some()
+    }
+
+    pub(super) fn active_timers(&self) -> usize {
+        self.live_vm.as_ref().map_or(0, |vm| vm.active_timers())
     }
 
     pub(super) fn is_active(&self, key: usize) -> bool {
@@ -157,6 +360,11 @@ impl ScriptRunner {
     #[cfg(test)]
     pub(super) fn active_count(&self) -> usize {
         self.active.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn lua_log(&self) -> &VecDeque<String> {
+        &self.lua_log
     }
 
     pub(super) fn error(&self, key: usize) -> Option<&str> {
@@ -180,13 +388,31 @@ impl ScriptRunner {
     }
 
     /// Drop keys removed by table edits/reorders/undo while preserving stable keys.
+    /// If no scripts are active and no job is running, resets an idle VM whose
+    /// cached entry table no longer matches the current table.
     pub(super) fn remap(&mut self, table: &Table) {
         let present: BTreeSet<usize> = table.entries.iter().map(Entry::key).collect();
         self.active.retain(|k| present.contains(k));
         self.errors.retain(|k, _| present.contains(k));
+        self.vm_key_to_index.retain(|k, _| present.contains(k));
+        if self.live_vm.is_some()
+            && self.active.is_empty()
+            && self.pending.is_none()
+            && self.active_timers() == 0
+        {
+            let matches = self.vm_key_to_index.len() == table.entries.len()
+                && table.entries.iter().enumerate().all(|(i, e)| {
+                    self.vm_key_to_index
+                        .get(&e.key())
+                        .is_some_and(|(vm_i, script)| *vm_i == i && *script == e.script)
+                });
+            if !matches {
+                self.shutdown_vm();
+            }
+        }
     }
 
-    /// Re-key active/error/in-flight state when a table is re-parsed in place
+    /// Re-key active/error/in-flight/VM state when a table is re-parsed in place
     /// (e.g. `save_copy`), mirroring `Watches::rekey`.
     pub(super) fn rekey(&mut self, old_keys: &[usize], table: &Table) {
         let key_map: BTreeMap<usize, usize> = old_keys
@@ -202,6 +428,10 @@ impl ScriptRunner {
         self.errors = std::mem::take(&mut self.errors)
             .into_iter()
             .filter_map(|(k, msg)| key_map.get(&k).copied().map(|nk| (nk, msg)))
+            .collect();
+        self.vm_key_to_index = std::mem::take(&mut self.vm_key_to_index)
+            .into_iter()
+            .filter_map(|(k, entry)| key_map.get(&k).copied().map(|nk| (nk, entry)))
             .collect();
         if let Some(pending) = &mut self.pending {
             if let Some(&nk) = key_map.get(&pending.root_key) {
@@ -247,7 +477,7 @@ impl ScriptRunner {
         }
         let root_key = entry.key();
         let enable = !self.active.contains(&root_key);
-        let steps = if enable {
+        let mut steps = if enable {
             plan_activate_steps(table, &self.active, index)
         } else {
             plan_deactivate_steps(table, &self.active, index)
@@ -256,16 +486,72 @@ impl ScriptRunner {
             return Ok(());
         }
 
+        let table_has_lua = table.lua.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let steps_have_lua = steps
+            .iter()
+            .any(|s| s.script.as_deref().is_some_and(Script::has_lua));
+
+        // Resolve each step's key against the cached persistent VM table so
+        // entry reorders never execute the wrong script and newly added/edited
+        // entries cleanly reload or report a clear error.
+        if self.live_vm.is_some() && (steps_have_lua || table_has_lua) {
+            let mut mismatch = false;
+            for step in &mut steps {
+                let uses_vm = step
+                    .script
+                    .as_deref()
+                    .is_some_and(|s| table_has_lua || Script::has_lua(s));
+                if !uses_vm {
+                    continue;
+                }
+                match self.vm_key_to_index.get(&step.key) {
+                    Some((vm_idx, cached_script)) if *cached_script == step.script => {
+                        step.vm_index = *vm_idx;
+                    }
+                    _ => {
+                        mismatch = true;
+                        break;
+                    }
+                }
+            }
+            if mismatch {
+                if self.active.is_empty() {
+                    self.shutdown_vm();
+                    for step in &mut steps {
+                        step.vm_index = step.index;
+                    }
+                } else {
+                    self.errors.insert(
+                        root_key,
+                        tr("Table structure changed while scripts are active; deactivate active scripts to reload Lua").into(),
+                    );
+                    return Err("Table structure changed while scripts are active");
+                }
+            }
+        }
+
         let in_flight: BTreeSet<usize> = steps.iter().map(|s| s.key).collect();
-        let key_remap: BTreeMap<usize, usize> = steps.iter().map(|s| (s.key, s.key)).collect();
+        let mut key_remap: BTreeMap<usize, usize> =
+            table.entries.iter().map(|e| (e.key(), e.key())).collect();
         for &key in &in_flight {
+            key_remap.entry(key).or_insert(key);
             self.errors.remove(&key);
         }
 
-        let needs_table_snapshot = steps
-            .iter()
-            .any(|s| s.script.as_deref().is_some_and(Script::has_lua));
-        let table_snapshot = needs_table_snapshot.then(|| table.clone());
+        let needs_vm = self.live_vm.is_none() && (steps_have_lua || table_has_lua);
+        let table_snapshot = needs_vm.then(|| table.clone());
+        let vm_map_snapshot = needs_vm.then(|| snapshot_vm_key_map(table));
+        let existing_vm = self.live_vm.clone();
+        let job_cancel = Arc::clone(&self.session_cancel);
+        let ui_bridge: Option<Arc<dyn UiBridge>> = if needs_vm {
+            let wake_ctx = ctx.clone();
+            let (bridge, rx) = ui_channel(Some(Box::new(move || wake_ctx.request_repaint())));
+            self.ui_rx = Some(rx);
+            Some(Arc::new(bridge.with_clipboard_confirmation()))
+        } else {
+            None
+        };
+
         let symbols = self.symbols.clone();
         let (tx, rx) = mpsc::channel();
         let worker_ctx = ctx.clone();
@@ -273,15 +559,46 @@ impl ScriptRunner {
         let spawned = thread::Builder::new()
             .name("script-runner".into())
             .spawn(move || {
-                let outcome = execute_transaction(
+                let mut vm = existing_vm;
+                let mut started_vm: Option<Arc<PersistentLiveLua>> = None;
+                let mut table_for_start = table_snapshot;
+                let mut bridge_for_start = ui_bridge;
+                let mut lua_output = Vec::new();
+                let mut outcome = execute_transaction(
                     root_key,
                     enable,
                     &steps,
                     symbols,
                     |step, phase_enable, syms| {
-                        run_live_step(&session, table_snapshot.as_ref(), step, phase_enable, syms)
+                        if job_cancel.load(SeqCst) {
+                            anyhow::bail!("Script execution cancelled");
+                        }
+                        run_live_step(
+                            &session,
+                            &mut vm,
+                            &mut started_vm,
+                            &mut table_for_start,
+                            &mut bridge_for_start,
+                            &job_cancel,
+                            table_has_lua,
+                            step,
+                            phase_enable,
+                            syms,
+                            &mut lua_output,
+                        )
                     },
                 );
+                if job_cancel.load(SeqCst) {
+                    if let Some(new_vm) = started_vm.take() {
+                        new_vm.shutdown();
+                    }
+                    return;
+                }
+                if started_vm.is_some() {
+                    outcome.started_vm_map = vm_map_snapshot;
+                }
+                outcome.started_vm = started_vm;
+                outcome.output = lua_output;
                 let _ = tx.send(outcome);
                 worker_ctx.request_repaint();
             });
@@ -298,6 +615,9 @@ impl ScriptRunner {
                 Ok(())
             }
             Err(err) => {
+                if needs_vm {
+                    self.ui_rx = None;
+                }
                 self.errors
                     .insert(root_key, format!("Could not start script worker: {err}"));
                 Err("Could not start script worker")
@@ -305,32 +625,405 @@ impl ScriptRunner {
         }
     }
 
-    /// Poll any in-flight background script job. Returns `true` when a job
-    /// completes so callers can refresh watches/visible memory.
+    fn poll_ui_prompts(&mut self, ctx: &Context) {
+        while self.active_modal.is_none() {
+            let Some(rx) = &self.ui_rx else {
+                break;
+            };
+            match rx.try_recv() {
+                Ok(req) => match req.prompt {
+                    UiPrompt::WriteClipboard(ref text) => {
+                        ctx.copy_text(text.clone());
+                        req.answer(UiAnswer::Ack);
+                    }
+                    _ => {
+                        self.active_modal = ActiveUiModal::from_request(req);
+                        ctx.request_repaint();
+                        break;
+                    }
+                },
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ui_rx = None;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Poll any in-flight background script job and pump real-time Lua timers
+    /// without blocking the GUI thread. Returns `true` when state changed so
+    /// callers can refresh watches and visible memory.
     pub(super) fn poll(&mut self, ctx: &Context, table: &Table, collapsed: &mut [bool]) -> bool {
-        let Some(job) = &self.pending else {
-            return false;
+        let mut changed = false;
+        let had_work = self.pending.is_some() || self.pending_pulse.is_some();
+        self.poll_ui_prompts(ctx);
+
+        // A pending pulse predates any queued toggle. Apply reports in VM order.
+        if let Some(pulse_rx) = &self.pending_pulse {
+            match pulse_rx.try_recv() {
+                Ok(Ok(report)) => {
+                    self.pending_pulse = None;
+                    if let Some(syms) = report.symbols {
+                        self.symbols = syms;
+                    }
+                    self.push_lua_output(report.output);
+                    if !report.errors.is_empty() {
+                        self.timer_error = Some(report.errors.join("; "));
+                        for err in &report.errors {
+                            self.push_lua_line(format!("[timer error] {err}"));
+                        }
+                    }
+                    if report.fired > 0 {
+                        changed = true;
+                    }
+                    ctx.request_repaint();
+                }
+                Ok(Err(err)) => {
+                    self.pending_pulse = None;
+                    self.timer_error = Some(format!("{err:#}"));
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(POLL_INTERVAL);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending_pulse = None;
+                }
+            }
+        }
+
+        if self.pending_pulse.is_none()
+            && let Some(job) = &self.pending
+        {
+            match job.rx.try_recv() {
+                Ok(mut outcome) => {
+                    let job = self.pending.take().unwrap();
+                    if let Some(vm) = outcome.started_vm.take() {
+                        self.live_vm = Some(vm);
+                        if let Some(raw_map) = outcome.started_vm_map.take() {
+                            self.vm_key_to_index = raw_map
+                                .into_iter()
+                                .map(|(k, v)| (job.key_remap.get(&k).copied().unwrap_or(k), v))
+                                .collect();
+                        }
+                    }
+                    let out_lines = std::mem::take(&mut outcome.output);
+                    self.push_lua_output(out_lines);
+                    self.apply_outcome(outcome, &job.key_remap, table, collapsed);
+                    ctx.request_repaint();
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(POLL_INTERVAL);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let job = self.pending.take().unwrap();
+                    self.errors.insert(
+                        job.root_key,
+                        tr("Script worker stopped unexpectedly").into(),
+                    );
+                    ctx.request_repaint();
+                    changed = true;
+                }
+            }
+        }
+
+        // A request can change other records, or even turn itself off.
+        // Reconcile only after the whole desktop transaction has finished.
+        if had_work
+            && self.pending.is_none()
+            && self.pending_pulse.is_none()
+            && let Some(vm) = &self.live_vm
+        {
+            let updates = vm.take_entry_changes();
+            if !updates.is_empty() {
+                for (idx, entry) in table.entries.iter().enumerate() {
+                    let key = entry.key();
+                    let Some((slot, _)) = self.vm_key_to_index.get(&key) else {
+                        continue;
+                    };
+                    let Some(&active) = updates.get(slot) else {
+                        continue;
+                    };
+                    if !is_toggleable(table, idx) || self.active.contains(&key) == active {
+                        continue;
+                    }
+                    if active {
+                        self.active.insert(key);
+                    } else {
+                        self.active.remove(&key);
+                    }
+                    apply_fold_options(table, collapsed, idx, active);
+                    changed = true;
+                }
+            }
+        }
+
+        // Only pulse when real-time timers are actually armed — zero idle wakeups!
+        if self.allow_scripts()
+            && self.pending.is_none()
+            && self.pending_pulse.is_none()
+            && self.active_modal.is_none()
+            && let Some(vm) = &self.live_vm
+            && vm.has_active_timers()
+        {
+            let now = Instant::now();
+            match self.last_timer_pulse {
+                None => {
+                    self.trigger_timer_pulse(ctx, now);
+                }
+                Some(last) => {
+                    let elapsed = now.saturating_duration_since(last);
+                    if elapsed >= TIMER_PULSE_INTERVAL {
+                        self.trigger_timer_pulse(ctx, now);
+                    } else {
+                        ctx.request_repaint_after(TIMER_PULSE_INTERVAL - elapsed);
+                    }
+                }
+            }
+        }
+
+        changed
+    }
+
+    fn trigger_timer_pulse(&mut self, ctx: &Context, now: Instant) {
+        let Some(vm) = &self.live_vm else {
+            return;
         };
-        match job.rx.try_recv() {
-            Ok(outcome) => {
-                let job = self.pending.take().unwrap();
-                self.apply_outcome(outcome, &job.key_remap, table, collapsed);
-                ctx.request_repaint();
-                true
+        let wake_ctx = ctx.clone();
+        if let Ok(rx) = vm.try_pulse_timers(Some(Box::new(move || wake_ctx.request_repaint()))) {
+            self.pending_pulse = Some(rx);
+            self.last_timer_pulse = Some(now);
+            ctx.request_repaint_after(TIMER_PULSE_INTERVAL);
+        }
+    }
+
+    /// Render any active interactive Lua modal (`inputQuery`, `messageDialog`,
+    /// `showSelectionList`) centered within the viewport (fits `760×480`).
+    pub(super) fn draw_dialogs(&mut self, ctx: &Context) {
+        self.poll_ui_prompts(ctx);
+        let Some(modal) = &mut self.active_modal else {
+            return;
+        };
+
+        let mut finish: Option<Option<UiAnswer>> = None;
+        let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+
+        match modal {
+            ActiveUiModal::Clipboard {
+                buffer, focused, ..
+            } => {
+                egui::Window::new(tr("Share text with Lua"))
+                    .id(egui::Id::new("lua-clipboard-modal"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .max_width(420.0)
+                    .show(ctx, |ui| {
+                        ui.label(tr(
+                            "Paste only the text you want to share with this script.",
+                        ));
+                        let text_id = ui.make_persistent_id("lua-clipboard-text");
+                        if !*focused {
+                            // Do not share undo history across prompts or sessions.
+                            TextEdit::store_state(ctx, text_id, Default::default());
+                        }
+                        let resp = ScrollArea::vertical()
+                            .max_height(140.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    TextEdit::multiline(buffer)
+                                        .id(text_id)
+                                        .desired_width(360.0)
+                                        .desired_rows(4),
+                                )
+                            })
+                            .inner;
+                        if !*focused {
+                            resp.request_focus();
+                            *focused = true;
+                        }
+                        let too_long = buffer.len() > 1024 * 1024;
+                        if too_long {
+                            ui.colored_label(AMBER, tr("Text exceeds 1 MiB"));
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button(tr("Paste")).clicked() {
+                                resp.request_focus();
+                                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                            }
+                            if ui
+                                .add_enabled(!too_long, Button::new(tr("Share")))
+                                .clicked()
+                            {
+                                finish = Some(Some(UiAnswer::Clipboard(std::mem::take(buffer))));
+                            }
+                            if ui.button(tr("Cancel")).clicked() || escape {
+                                finish = Some(Some(UiAnswer::Clipboard(String::new())));
+                            }
+                        });
+                    });
             }
-            Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(POLL_INTERVAL);
-                false
+            ActiveUiModal::InputQuery {
+                caption,
+                prompt,
+                buffer,
+                focused,
+                ..
+            } => {
+                let title = truncate_modal_title(caption, tr("Script input"));
+                egui::Window::new(title)
+                    .id(egui::Id::new("lua-input-query-modal"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .max_width(420.0)
+                    .max_height(340.0)
+                    .show(ctx, |ui| {
+                        if !prompt.is_empty() {
+                            ScrollArea::vertical()
+                                .id_salt("lua-input-prompt-scroll")
+                                .max_height(140.0)
+                                .show(ui, |ui| {
+                                    ui.label(prompt.as_str());
+                                });
+                            ui.add_space(4.0);
+                        }
+                        let resp = ui.add(TextEdit::singleline(buffer).desired_width(360.0));
+                        if !*focused {
+                            focus_text(&resp, buffer);
+                            *focused = true;
+                        }
+                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if primary(ui, tr("OK")).clicked() || enter {
+                                finish = Some(Some(UiAnswer::Input(Some(buffer.clone()))));
+                            }
+                            if ui.button(tr("Cancel")).clicked() || escape {
+                                finish = Some(Some(UiAnswer::Input(None)));
+                            }
+                        });
+                    });
             }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                let job = self.pending.take().unwrap();
-                self.errors.insert(
-                    job.root_key,
-                    tr("Script worker stopped unexpectedly").into(),
-                );
-                ctx.request_repaint();
-                true
+            ActiveUiModal::MessageDialog {
+                title,
+                message,
+                kind,
+                buttons,
+                ..
+            } => {
+                let fallback = match *kind {
+                    0 => tr("Warning"),
+                    1 => tr("Error"),
+                    3 => tr("Confirm"),
+                    _ => tr("Script message"),
+                };
+                let heading = truncate_modal_title(title, fallback);
+                egui::Window::new(heading)
+                    .id(egui::Id::new("lua-message-dialog-modal"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .max_width(420.0)
+                    .max_height(340.0)
+                    .show(ctx, |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("lua-msg-scroll")
+                            .max_height(190.0)
+                            .show(ui, |ui| {
+                                ui.label(message.as_str());
+                            });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, btn_name) in buttons.iter().enumerate() {
+                                let label = message_button_label(btn_name);
+                                let clicked = if i == 0 {
+                                    primary(ui, label).clicked()
+                                } else {
+                                    ui.button(label).clicked()
+                                };
+                                if clicked {
+                                    finish = Some(Some(UiAnswer::Message(Some(btn_name.clone()))));
+                                }
+                            }
+                        });
+                        if escape && finish.is_none() {
+                            finish = Some(Some(UiAnswer::Message(None)));
+                        }
+                    });
             }
+            ActiveUiModal::SelectionList {
+                title,
+                caption,
+                items,
+                selected,
+                ..
+            } => {
+                let heading = truncate_modal_title(title, tr("Select item"));
+                egui::Window::new(heading)
+                    .id(egui::Id::new("lua-selection-list-modal"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .max_width(420.0)
+                    .max_height(360.0)
+                    .show(ctx, |ui| {
+                        if !caption.is_empty() {
+                            ScrollArea::vertical()
+                                .id_salt("lua-sel-caption-scroll")
+                                .max_height(70.0)
+                                .show(ui, |ui| {
+                                    ui.label(caption.as_str());
+                                });
+                            ui.add_space(4.0);
+                        }
+                        ScrollArea::vertical()
+                            .id_salt("lua-selection-scroll")
+                            .max_height(170.0)
+                            .show(ui, |ui| {
+                                if items.is_empty() {
+                                    ui.colored_label(MUTED, tr("No items to select."));
+                                }
+                                for (idx, item) in items.iter().enumerate() {
+                                    let is_sel = *selected == Some(idx);
+                                    let resp = ui.selectable_label(is_sel, item.as_str());
+                                    if resp.clicked() {
+                                        *selected = Some(idx);
+                                    }
+                                    if resp.double_clicked() {
+                                        *selected = Some(idx);
+                                        finish = Some(Some(UiAnswer::Selection(Some(idx))));
+                                    }
+                                }
+                            });
+                        let enter = selected.is_some() && ui.input(|i| i.key_pressed(Key::Enter));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let ok_btn = ui.add_enabled(
+                                selected.is_some(),
+                                Button::new(RichText::new(tr("OK")).strong()),
+                            );
+                            if ok_btn.clicked() || enter {
+                                finish = Some(Some(UiAnswer::Selection(*selected)));
+                            }
+                            if ui.button(tr("Cancel")).clicked() || escape {
+                                finish = Some(Some(UiAnswer::Selection(None)));
+                            }
+                        });
+                    });
+            }
+        }
+
+        if let Some(choice) = finish
+            && let Some(modal) = self.active_modal.take()
+        {
+            match choice {
+                Some(ans) => modal.answer(ans),
+                None => modal.cancel(),
+            }
+            ctx.request_repaint();
         }
     }
 
@@ -385,9 +1078,11 @@ impl ScriptRunner {
         let writable = self.writable();
         ui.horizontal_wrapped(|ui| {
             let mut allow = self.allow_scripts && writable;
+            let checkbox_enabled =
+                writable && (self.pending.is_none() || self.active_modal.is_some());
             let resp = ui
                 .add_enabled(
-                    writable && self.pending.is_none(),
+                    checkbox_enabled,
                     egui::Checkbox::new(&mut allow, tr("Allow scripts")),
                 )
                 .on_hover_text(tr(
@@ -399,7 +1094,7 @@ impl ScriptRunner {
                     tr("Script execution in progress")
                 });
             if writable && resp.changed() {
-                self.allow_scripts = allow;
+                self.set_allow_scripts(allow);
             }
             if !writable {
                 ui.colored_label(MUTED, tr("Read-only session"));
@@ -408,8 +1103,63 @@ impl ScriptRunner {
                 ui.colored_label(AMBER, tr("Running script…"));
             } else if self.allow_scripts {
                 ui.colored_label(AMBER, tr("Scripts enabled"));
+                let timers = self.active_timers();
+                if timers > 0 {
+                    let badge = if timers == 1 {
+                        tr("1 timer").to_owned()
+                    } else {
+                        localized_format!("{timers} timers", "{timers} timer")
+                    };
+                    ui.colored_label(ACCENT, badge);
+                }
             }
         });
+    }
+
+    /// Inspector live Lua output log and timer error banner.
+    pub(super) fn output_controls(&mut self, ui: &mut Ui) {
+        let mut shown = false;
+        if let Some(err) = self.timer_error.clone() {
+            shown = true;
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    Color32::LIGHT_RED,
+                    RichText::new(format!("{}: {err}", tr("Timer error"))).strong(),
+                );
+                if ui.small_button(tr("Dismiss")).clicked() {
+                    self.timer_error = None;
+                }
+            });
+        }
+        if !self.lua_log.is_empty() {
+            shown = true;
+            ui.horizontal(|ui| {
+                ui.strong(tr("Lua output"));
+                let timers = self.active_timers();
+                if timers > 0 {
+                    let badge = if timers == 1 {
+                        tr("1 timer").to_owned()
+                    } else {
+                        localized_format!("{timers} timers", "{timers} timer")
+                    };
+                    ui.colored_label(ACCENT, badge);
+                }
+                if ui.small_button(tr("Clear")).clicked() {
+                    self.lua_log.clear();
+                }
+            });
+            ScrollArea::vertical()
+                .id_salt("lua-output-log")
+                .max_height(84.0)
+                .show(ui, |ui| {
+                    for line in &self.lua_log {
+                        ui.monospace(line);
+                    }
+                });
+        }
+        if shown {
+            ui.separator();
+        }
     }
 
     /// Per-entry activation button, group flag summary, and full error banner in Inspector.
@@ -481,6 +1231,51 @@ impl ScriptRunner {
             };
             ui.colored_label(ACCENT, text);
         }
+        let timers = self.active_timers();
+        if timers > 0 {
+            let badge = if timers == 1 {
+                tr("1 timer").to_owned()
+            } else {
+                localized_format!("{timers} timers", "{timers} timer")
+            };
+            ui.colored_label(AMBER, badge);
+        }
+    }
+}
+
+fn truncate_modal_title(raw: &str, fallback: &str) -> String {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first_line.is_empty() {
+        return fallback.to_owned();
+    }
+    let mut chars = first_line.chars();
+    let prefix: String = chars.by_ref().take(80).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn message_button_label(name: &str) -> &'static str {
+    match name {
+        "ok" => tr("OK"),
+        "cancel" => tr("Cancel"),
+        "yes" => tr("Yes"),
+        "no" => tr("No"),
+        "abort" => tr("Abort"),
+        "retry" => tr("Retry"),
+        "ignore" => tr("Ignore"),
+        "all" => tr("All"),
+        "notoall" => tr("No to all"),
+        "yestoall" => tr("Yes to all"),
+        "help" => tr("Help"),
+        "close" => tr("Close"),
+        _ => tr("OK"),
     }
 }
 
@@ -652,6 +1447,9 @@ where
                         cleared_keys,
                         errors,
                         symbols,
+                        started_vm: None,
+                        started_vm_map: None,
+                        output: Vec::new(),
                     };
                 }
             }
@@ -662,6 +1460,9 @@ where
             cleared_keys: Vec::new(),
             errors: Vec::new(),
             symbols,
+            started_vm: None,
+            started_vm_map: None,
+            output: Vec::new(),
         }
     } else {
         let mut deactivated: Vec<usize> = Vec::with_capacity(steps.len());
@@ -685,6 +1486,9 @@ where
                         cleared_keys: Vec::new(),
                         errors,
                         symbols,
+                        started_vm: None,
+                        started_vm_map: None,
+                        output: Vec::new(),
                     };
                 }
             }
@@ -695,49 +1499,75 @@ where
             cleared_keys: Vec::new(),
             errors: Vec::new(),
             symbols,
+            started_vm: None,
+            started_vm_map: None,
+            output: Vec::new(),
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_live_step(
     session: &Arc<Session>,
-    table_snapshot: Option<&Table>,
+    vm: &mut Option<Arc<PersistentLiveLua>>,
+    started_vm: &mut Option<Arc<PersistentLiveLua>>,
+    table_snapshot: &mut Option<Table>,
+    ui_bridge: &mut Option<Arc<dyn UiBridge>>,
+    cancel_flag: &Arc<AtomicBool>,
+    table_has_lua: bool,
     step: &Step,
     enable: bool,
     symbols: &mut BTreeMap<String, u64>,
+    lua_output: &mut Vec<String>,
 ) -> Result<()> {
     let Some(script) = step.script.as_deref() else {
         return Ok(());
     };
+    ensure!(!cancel_flag.load(SeqCst), "Script execution cancelled");
     ensure!(
         session.is_writable(),
         cheat_star::scan::AccessError::ReadOnly
     );
-    if !Script::has_lua(script) {
+    if !Script::has_lua(script) && !table_has_lua {
+        let before_keys: BTreeSet<String> =
+            symbols.keys().map(|k| k.to_ascii_lowercase()).collect();
         run_aa_script_session(session, script, enable, WritePolicy::CodePatch, symbols)?;
+        if let Some(live_vm) = vm.as_ref() {
+            let after_keys: BTreeSet<String> =
+                symbols.keys().map(|k| k.to_ascii_lowercase()).collect();
+            let removed: Vec<String> = before_keys.difference(&after_keys).cloned().collect();
+            live_vm.sync_symbol_changes(symbols, &removed)?;
+        }
         Ok(())
     } else {
-        let table = table_snapshot.context("Missing table snapshot for Lua script")?;
-        let id = step.id.trim().parse::<u32>().with_context(|| {
-            format!(
-                "Entry '{}' requires a numeric ID for Lua execution",
-                step.description
-            )
-        })?;
-        let selector = RecordSelector {
-            id,
-            entry: Some(step.index),
-        };
-        let run = table.run_lua_selected(LuaSession {
-            id: Some(selector),
-            live: Some(session.as_ref()),
-            timeout: Some(LUA_TIMEOUT),
-            phase: Some(enable),
-            write_policy: Some(WritePolicy::CodePatch),
-            symbols: Some(symbols),
-            ..Default::default()
-        })?;
-        *symbols = run.symbols;
+        if vm.is_none() {
+            let table = table_snapshot
+                .take()
+                .context("Missing table snapshot for persistent Lua VM")?;
+            let live = PersistentLiveLua::start_cancellable(
+                table,
+                Arc::clone(session),
+                WritePolicy::CodePatch,
+                LUA_TIMEOUT,
+                ui_bridge.take(),
+                Some(Arc::clone(cancel_flag)),
+            )?;
+            lua_output.extend(live.init_output().iter().cloned());
+            for (k, &v) in live.init_symbols() {
+                symbols.entry(k.clone()).or_insert(v);
+            }
+            let arc = Arc::new(live);
+            *started_vm = Some(Arc::clone(&arc));
+            *vm = Some(arc);
+        }
+        ensure!(!cancel_flag.load(SeqCst), "Script execution cancelled");
+        let live_vm = vm.as_ref().expect("persistent Lua VM initialized");
+        let report = live_vm.execute_entry(step.vm_index, enable, symbols)?;
+        lua_output.extend(report.output);
+        *symbols = report.symbols;
+        if let Some(err) = report.error {
+            anyhow::bail!("{err}");
+        }
         Ok(())
     }
 }
@@ -787,6 +1617,91 @@ nop
                 .into(),
         )
         .unwrap()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn lua_state_follows_nested_toggles_timers_and_consent_changes() {
+        use cheat_star::scan::Launched;
+        use std::process::Command;
+
+        let child = Launched::spawn(Command::new("sleep").arg("15")).unwrap();
+        let session = Arc::new(child.attach_writable().unwrap());
+        let ctx = Context::default();
+        let table = Table::parse(r#"<CheatTable>
+<LuaScript><![CDATA[
+function onMemRecPostExecute(r,on,ok)
+    if r.ID == 3 and on and not failed then failed=true; error('post failed') end
+end
+]]></LuaScript>
+<CheatEntries>
+<CheatEntry><ID>1</ID><Description>"A"</Description><VariableType>Auto Assembler Script</VariableType>
+<AssemblerScript><![CDATA[{$lua}
+[ENABLE]
+print('start')
+getAddressList().getMemoryRecordByID(2).Active = true
+createTimer(15, function() getAddressList().getMemoryRecordByID(1).Active = false end)
+[DISABLE]
+print('stop')
+]]></AssemblerScript></CheatEntry>
+<CheatEntry><ID>2</ID><Description>"B"</Description><VariableType>Auto Assembler Script</VariableType>
+<AssemblerScript><![CDATA[{$lua}
+[ENABLE]
+assert(not initialized)
+initialized = true
+print('B on')
+[DISABLE]
+print('B off')
+]]></AssemblerScript></CheatEntry>
+<CheatEntry><ID>3</ID><Description>"C"</Description><VariableType>Auto Assembler Script</VariableType>
+<AssemblerScript><![CDATA[{$lua}
+[ENABLE]
+print('C on')
+[DISABLE]
+]]></AssemblerScript></CheatEntry></CheatEntries></CheatTable>"#.into()).unwrap();
+        let a = table.entries[0].key();
+        let b = table.entries[1].key();
+        let c = table.entries[2].key();
+        let mut runner = ScriptRunner::default();
+        runner.bind(Some(&session));
+        runner.set_allow_scripts(true);
+        let wait = |runner: &mut ScriptRunner| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while runner.busy() || runner.pending_pulse.is_some() || runner.active_timers() > 0 {
+                assert!(Instant::now() < deadline, "script or timer did not finish");
+                runner.poll(&ctx, &table, &mut [false; 3]);
+                thread::sleep(Duration::from_millis(3));
+            }
+        };
+        runner.toggle(&ctx, &table, 0).unwrap();
+        wait(&mut runner);
+        assert!(!runner.is_active(a));
+        assert!(runner.is_active(b));
+        assert_eq!(runner.lua_log, ["start", "B on", "stop"]);
+        runner.toggle(&ctx, &table, 0).unwrap();
+        wait(&mut runner);
+        assert_eq!(runner.lua_log, ["start", "B on", "stop", "start", "stop"]);
+
+        runner.symbols.insert("old".into(), 1);
+        runner.set_allow_scripts(false);
+        assert!(runner.active.is_empty() && runner.symbols.is_empty() && runner.lua_log.is_empty());
+        assert!(runner.error(b).unwrap().contains("[DISABLE]"));
+        runner.set_allow_scripts(true);
+        runner.toggle(&ctx, &table, 1).unwrap();
+        wait(&mut runner);
+        assert!(runner.is_active(b));
+        assert_eq!(runner.error(b), None);
+        assert_eq!(runner.lua_log, ["B on"]);
+
+        runner.toggle(&ctx, &table, 2).unwrap();
+        wait(&mut runner);
+        assert!(runner.error(c).unwrap().contains("post failed"));
+        assert!(!runner.is_active(c));
+        runner.toggle(&ctx, &table, 2).unwrap();
+        wait(&mut runner);
+        assert!(runner.is_active(c));
+        assert_eq!(runner.error(c), None);
+        assert_eq!(runner.lua_log, ["B on", "C on", "C on"]);
     }
 
     #[test]
@@ -1608,5 +2523,709 @@ assert(1000, DE AD BE EF)
         frame(&ctx, &mut app, vec![]);
         assert!(!app.doc.as_ref().unwrap().scripts.allow_scripts());
         assert_eq!(app.doc.as_ref().unwrap().scripts.active_count(), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn script_runner_persists_lua_globals_and_timers_across_toggles() {
+        use cheat_star::scan::Launched;
+        use std::{
+            io::{BufRead, BufReader, Write},
+            process::{Command, Stdio},
+            sync::atomic::{AtomicI32, Ordering::SeqCst},
+        };
+
+        if std::env::var_os("CHEAT_STAR_GUI_PERSIST_FIXTURE").is_some() {
+            let counter = AtomicI32::new(10);
+            let addr = counter.as_ptr() as usize;
+            println!("\nready {addr:x}");
+            let mut out = std::io::stdout().lock();
+            for line in std::io::stdin().lock().lines() {
+                let line = line.unwrap();
+                match line.trim() {
+                    "READ" => {
+                        writeln!(out, "{}", counter.load(SeqCst)).unwrap();
+                        out.flush().unwrap();
+                    }
+                    "QUIT" => {
+                        writeln!(out, "OK").unwrap();
+                        out.flush().unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            std::hint::black_box(&counter);
+            return;
+        }
+
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "desktop::scripts::tests::script_runner_persists_lua_globals_and_timers_across_toggles",
+            "--nocapture",
+        ])
+        .env("CHEAT_STAR_GUI_PERSIST_FIXTURE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+
+        let mut launched = Launched::spawn(&mut cmd).unwrap();
+        let mut lines = BufReader::new(launched.child_mut().stdout.take().unwrap()).lines();
+        let data_addr = lines
+            .by_ref()
+            .map(Result::unwrap)
+            .find_map(|s| u64::from_str_radix(s.strip_prefix("ready ")?, 16).ok())
+            .unwrap();
+        let mut stdin = launched.child_mut().stdin.take().unwrap();
+        let mut send = |req: &str| {
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+            lines.next().unwrap().unwrap()
+        };
+        assert_eq!(send("READ"), "10");
+
+        let session = Arc::new(
+            launched
+                .attach_writable_with_policy(WritePolicy::CodePatch)
+                .unwrap(),
+        );
+        let xml = format!(
+            r#"<CheatTable CheatEngineTableVersion="45">
+  <LuaScript><![CDATA[
+INIT_COUNT = (INIT_COUNT or 0) + 1
+]]></LuaScript>
+  <CheatEntries>
+    <CheatEntry>
+      <ID>1</ID>
+      <Description>"Script A"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript><![CDATA[{{$lua}}
+[ENABLE]
+assert(INIT_COUNT == 1)
+S = {{ n = 1 }}
+function bump(x) S.n = S.n + x; return S.n end
+t = createTimer()
+t.Interval = 25
+t.OnTimer = function()
+  writeInteger(0x{data_addr:X}, readInteger(0x{data_addr:X}) + 1)
+end
+print('A enabled')
+[DISABLE]
+assert(type(S) == 'table' and S.n == 42)
+if t then t.destroy(); t = nil end
+print('A disabled')
+]]></AssemblerScript>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>2</ID>
+      <Description>"Script B"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript><![CDATA[{{$lua}}
+[ENABLE]
+assert(type(S) == 'table')
+local v = bump(41)
+assert(v == 42)
+print('B=' .. tostring(v))
+[DISABLE]
+]]></AssemblerScript>
+    </CheatEntry>
+  </CheatEntries>
+</CheatTable>"#
+        );
+
+        let ctx = Context::default();
+        style(&ctx);
+        let mut app = App::default();
+        app.scanner.hidden = true;
+        app.scanner.session = Some(session);
+        app.doc = Some(Editor::new(Table::parse(xml).unwrap(), None));
+
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, "Allow scripts");
+        frame(&ctx, &mut app, vec![]);
+
+        // Enable Script A.
+        {
+            let doc = app.doc.as_mut().unwrap();
+            doc.scripts.toggle(&ctx, &doc.table, 0).unwrap();
+        }
+        for _ in 0..400 {
+            frame(&ctx, &mut app, vec![]);
+            if !app.doc.as_ref().unwrap().scripts.busy() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let doc = app.doc.as_ref().unwrap();
+            let key_a = doc.table.entries[0].key();
+            assert!(
+                doc.scripts.is_active(key_a),
+                "Script A failed: {:?}",
+                doc.scripts.error(key_a)
+            );
+            assert_eq!(doc.scripts.active_timers(), 1);
+        }
+
+        // Pump GUI frames for ~180ms so ScriptRunner's real-time timer pulse fires >= 2 ticks!
+        let timer_start = Instant::now();
+        while timer_start.elapsed() < Duration::from_millis(180) {
+            frame(&ctx, &mut app, vec![]);
+            thread::sleep(Duration::from_millis(15));
+        }
+        let ticked: i32 = send("READ").parse().unwrap();
+        assert!(
+            ticked >= 12,
+            "expected live timer to increment >= 2 times, got {ticked}"
+        );
+
+        // Enable Script B on the SAME persistent VM!
+        {
+            let doc = app.doc.as_mut().unwrap();
+            doc.scripts.toggle(&ctx, &doc.table, 1).unwrap();
+        }
+        for _ in 0..400 {
+            frame(&ctx, &mut app, vec![]);
+            if !app.doc.as_ref().unwrap().scripts.busy() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let doc = app.doc.as_ref().unwrap();
+            let key_b = doc.table.entries[1].key();
+            assert!(
+                doc.scripts.is_active(key_b),
+                "Script B failed: {:?}",
+                doc.scripts.error(key_b)
+            );
+        }
+
+        // Disable Script A: sees S.n == 42 and destroys the timer!
+        {
+            let doc = app.doc.as_mut().unwrap();
+            doc.scripts.toggle(&ctx, &doc.table, 0).unwrap();
+        }
+        for _ in 0..400 {
+            frame(&ctx, &mut app, vec![]);
+            if !app.doc.as_ref().unwrap().scripts.busy() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let out = frame(&ctx, &mut app, vec![]);
+        let doc = app.doc.as_ref().unwrap();
+        let key_a = doc.table.entries[0].key();
+        assert!(
+            !doc.scripts.is_active(key_a),
+            "Script A disable failed: {:?}",
+            doc.scripts.error(key_a)
+        );
+        assert_eq!(doc.scripts.active_timers(), 0);
+        assert_eq!(
+            doc.scripts.lua_log().iter().cloned().collect::<Vec<_>>(),
+            vec!["A enabled", "B=42", "A disabled"]
+        );
+        assert!(label(&out, "Lua output").is_some());
+
+        assert_eq!(send("QUIT"), "OK");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn headless_gui_lua_modals_render_at_760x480_and_cancel_on_disconnect() {
+        use cheat_star::scan::Launched;
+        use std::process::{Command, Stdio};
+
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null());
+        let launched = Launched::spawn(&mut cmd).unwrap();
+        let session = Arc::new(
+            launched
+                .attach_writable_with_policy(WritePolicy::CodePatch)
+                .unwrap(),
+        );
+
+        let xml = r#"<CheatTable CheatEngineTableVersion="45">
+  <CheatEntries>
+    <CheatEntry>
+      <ID>1</ID>
+      <Description>"Interactive Flow"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript><![CDATA[{$lua}
+[ENABLE]
+local val = inputQuery('Set Value', 'Enter new value:', '123')
+local sl = createStringList()
+sl.add('Alpha')
+sl.add('Beta')
+local idx, name = showSelectionList('Choose Mode', 'Pick one:', sl)
+writeToClipboard(tostring(val) .. ':' .. tostring(name))
+print(tostring(val), tostring(idx), tostring(name), readFromClipboard())
+print(readFromClipboard())
+assert(readFromClipboard() == '')
+[DISABLE]
+]]></AssemblerScript>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>2</ID>
+      <Description>"Disconnect Modal"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript><![CDATA[{$lua}
+[ENABLE]
+inputQuery('Pending Dialog', 'Waiting for disconnect', '')
+[DISABLE]
+]]></AssemblerScript>
+    </CheatEntry>
+  </CheatEntries>
+</CheatTable>"#;
+
+        let ctx = Context::default();
+        style(&ctx);
+        let mut app = App::default();
+        app.scanner.hidden = true;
+        app.scanner.session = Some(session);
+        app.doc = Some(Editor::new(Table::parse(xml.into()).unwrap(), None));
+
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, "Allow scripts");
+        frame(&ctx, &mut app, vec![]);
+
+        // 1. Trigger Interactive Flow -> InputQuery modal opens at 760x480!
+        {
+            let doc = app.doc.as_mut().unwrap();
+            doc.scripts.toggle(&ctx, &doc.table, 0).unwrap();
+        }
+        for _ in 0..400 {
+            frame(&ctx, &mut app, vec![]);
+            if app.doc.as_ref().unwrap().scripts.modal_open() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(app.doc.as_ref().unwrap().scripts.modal_open());
+        assert!(label(&out, "Set Value").is_some());
+        assert!(label(&out, "Enter new value:").is_some());
+        assert!(label(&out, "OK").is_some());
+        assert!(label(&out, "Cancel").is_some());
+        click(&ctx, &mut app, "OK");
+
+        // 2. SelectionList modal opens next at 760x480!
+        for _ in 0..400 {
+            let out = frame(&ctx, &mut app, vec![]);
+            if label(&out, "Choose Mode").is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "Choose Mode").is_some());
+        assert!(label(&out, "Pick one:").is_some());
+        assert!(label(&out, "Alpha").is_some());
+        assert!(label(&out, "Beta").is_some());
+        click(&ctx, &mut app, "Beta");
+        click(&ctx, &mut app, "OK");
+
+        // A new read starts empty, including after a different external paste.
+        for (text, button) in [
+            ("external", "Share"),
+            ("updated", "Share"),
+            ("private", "Cancel"),
+        ] {
+            for _ in 0..400 {
+                let out = frame(&ctx, &mut app, vec![]);
+                if label(&out, "Share text with Lua").is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            frame(&ctx, &mut app, vec![]);
+            assert!(matches!(&app.doc.as_ref().unwrap().scripts.active_modal,
+                Some(ActiveUiModal::Clipboard {buffer,..}) if buffer.is_empty()));
+            frame(&ctx, &mut app, vec![egui::Event::Paste(text.into())]);
+            click(&ctx, &mut app, button);
+        }
+
+        // Wait for script completion.
+        for _ in 0..400 {
+            frame(&ctx, &mut app, vec![]);
+            if !app.doc.as_ref().unwrap().scripts.busy() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let doc = app.doc.as_ref().unwrap();
+        let key0 = doc.table.entries[0].key();
+        assert!(
+            doc.scripts.is_active(key0),
+            "interactive script failed: {:?}",
+            doc.scripts.error(key0)
+        );
+        assert_eq!(
+            doc.scripts.lua_log().iter().cloned().collect::<Vec<_>>(),
+            vec!["123\t1\tBeta\texternal", "updated"]
+        );
+
+        // 3. Trigger Disconnect Modal -> disconnect while modal is open -> closes & cancels cleanly!
+        {
+            let doc = app.doc.as_mut().unwrap();
+            doc.scripts.toggle(&ctx, &doc.table, 1).unwrap();
+        }
+        for _ in 0..400 {
+            frame(&ctx, &mut app, vec![]);
+            if app.doc.as_ref().unwrap().scripts.modal_open() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.doc.as_ref().unwrap().scripts.modal_open());
+
+        let t0 = Instant::now();
+        app.scanner.session = None;
+        frame(&ctx, &mut app, vec![]);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "disconnect hung while Lua modal was open"
+        );
+        let doc = app.doc.as_ref().unwrap();
+        assert!(!doc.scripts.modal_open());
+        assert!(!doc.scripts.busy());
+        assert!(!doc.scripts.allow_scripts());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn script_runner_table_reorder_and_append_never_runs_wrong_entry() {
+        use cheat_star::scan::Launched;
+        use std::process::{Command, Stdio};
+
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null());
+        let launched = Launched::spawn(&mut cmd).unwrap();
+        let session = Arc::new(
+            launched
+                .attach_writable_with_policy(WritePolicy::CodePatch)
+                .unwrap(),
+        );
+
+        let xml = r#"<CheatTable CheatEngineTableVersion="45">
+  <CheatEntries>
+    <CheatEntry>
+      <ID>1</ID>
+      <Description>"Entry A"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript><![CDATA[{$lua}
+[ENABLE]
+S = { tag = 'A' }
+print('ran A enable')
+[DISABLE]
+assert(S.tag == 'A')
+print('ran A disable')
+]]></AssemblerScript>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>2</ID>
+      <Description>"Entry B"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript><![CDATA[{$lua}
+[ENABLE]
+assert(S.tag == 'A')
+print('ran B enable')
+[DISABLE]
+print('ran B disable')
+]]></AssemblerScript>
+    </CheatEntry>
+  </CheatEntries>
+</CheatTable>"#;
+
+        let ctx = Context::default();
+        style(&ctx);
+        let mut app = App::default();
+        app.scanner.hidden = true;
+        app.scanner.session = Some(session);
+        app.doc = Some(Editor::new(Table::parse(xml.into()).unwrap(), None));
+
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, "Allow scripts");
+        frame(&ctx, &mut app, vec![]);
+
+        let wait_idle = |ctx: &Context, app: &mut App| {
+            for _ in 0..400 {
+                frame(ctx, app, vec![]);
+                if !app.doc.as_ref().unwrap().scripts.busy() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // 1. Enable Entry A (currently at index 0).
+        {
+            let doc = app.doc.as_mut().unwrap();
+            doc.scripts.toggle(&ctx, &doc.table, 0).unwrap();
+        }
+        wait_idle(&ctx, &mut app);
+        let key_a = app.doc.as_ref().unwrap().table.entries[0].key();
+        let key_b = app.doc.as_ref().unwrap().table.entries[1].key();
+        assert!(app.doc.as_ref().unwrap().scripts.is_active(key_a));
+
+        // 2. Reorder table: move Entry B above Entry A (now index 0 = B, index 1 = A)!
+        {
+            let doc = app.doc.as_mut().unwrap();
+            doc.table.entries.swap(0, 1);
+            doc.table.entries[0].end = 1;
+            doc.table.entries[1].end = 2;
+            doc.scripts.remap(&doc.table);
+            assert_eq!(doc.table.entries[0].key(), key_b);
+            assert_eq!(doc.table.entries[1].key(), key_a);
+            doc.scripts.toggle(&ctx, &doc.table, 0).unwrap();
+        }
+        wait_idle(&ctx, &mut app);
+        assert!(app.doc.as_ref().unwrap().scripts.is_active(key_b));
+
+        // 3. Disable Entry A at its new index 1 -> must run Entry A's disable, NOT Entry B!
+        {
+            let doc = app.doc.as_mut().unwrap();
+            doc.scripts.toggle(&ctx, &doc.table, 1).unwrap();
+        }
+        wait_idle(&ctx, &mut app);
+        assert!(!app.doc.as_ref().unwrap().scripts.is_active(key_a));
+        assert_eq!(
+            app.doc
+                .as_ref()
+                .unwrap()
+                .scripts
+                .lua_log()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["ran A enable", "ran B enable", "ran A disable"]
+        );
+
+        // 4. Duplicate an entry while B is active -> toggling the newly added entry must
+        //    report a clear error instead of executing the wrong script.
+        let new_idx = {
+            let doc = app.doc.as_mut().unwrap();
+            let dup = doc.table.duplicate(&[0]).unwrap()[0];
+            doc.collapsed.resize(doc.table.entries.len(), false);
+            doc.scripts.remap(&doc.table);
+            dup
+        };
+        {
+            let doc = app.doc.as_mut().unwrap();
+            assert!(doc.scripts.toggle(&ctx, &doc.table, new_idx).is_err());
+            assert!(
+                doc.scripts
+                    .error(doc.table.entries[new_idx].key())
+                    .is_some()
+            );
+        }
+
+        // 5. Deactivate Entry B (so active is empty) -> toggling new entry reloads VM cleanly!
+        {
+            let doc = app.doc.as_mut().unwrap();
+            doc.scripts.toggle(&ctx, &doc.table, 0).unwrap();
+        }
+        wait_idle(&ctx, &mut app);
+        assert_eq!(app.doc.as_ref().unwrap().scripts.active_count(), 0);
+        {
+            let doc = app.doc.as_mut().unwrap();
+            // Running duplicated Entry B without S fails with Lua error (assert(S.tag == 'A')),
+            // proving the VM cleanly reloaded with the new table and ran the new entry!
+            doc.scripts.toggle(&ctx, &doc.table, new_idx).unwrap();
+        }
+        wait_idle(&ctx, &mut app);
+        let new_key = app.doc.as_ref().unwrap().table.entries[new_idx].key();
+        assert!(
+            app.doc
+                .as_ref()
+                .unwrap()
+                .scripts
+                .error(new_key)
+                .is_some_and(|e| !e.contains("Table structure changed"))
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn script_runner_disconnect_cancels_first_toggle_sleep_promptly() {
+        use cheat_star::scan::Launched;
+        use std::process::{Command, Stdio};
+
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null());
+        let launched = Launched::spawn(&mut cmd).unwrap();
+        let session = Arc::new(
+            launched
+                .attach_writable_with_policy(WritePolicy::CodePatch)
+                .unwrap(),
+        );
+
+        let xml = r#"<CheatTable CheatEngineTableVersion="45">
+  <LuaScript><![CDATA[sleep(3000)]]></LuaScript>
+  <CheatEntries>
+    <CheatEntry>
+      <ID>1</ID>
+      <Description>"Slow Init Script"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript><![CDATA[{$lua}
+[ENABLE]
+print('should never run')
+[DISABLE]
+]]></AssemblerScript>
+    </CheatEntry>
+  </CheatEntries>
+</CheatTable>"#;
+
+        let ctx = Context::default();
+        style(&ctx);
+        let mut app = App::default();
+        app.scanner.hidden = true;
+        app.scanner.session = Some(session);
+        app.doc = Some(Editor::new(Table::parse(xml.into()).unwrap(), None));
+
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, "Allow scripts");
+        frame(&ctx, &mut app, vec![]);
+
+        // First toggle spawns PersistentLiveLua::start() which enters sleep(3000).
+        {
+            let doc = app.doc.as_mut().unwrap();
+            doc.scripts.toggle(&ctx, &doc.table, 0).unwrap();
+            assert!(doc.scripts.busy());
+        }
+        thread::sleep(Duration::from_millis(35));
+
+        // Disconnect while start() is still running sleep(3000) -> cancels promptly without hanging!
+        let t0 = Instant::now();
+        app.scanner.session = None;
+        frame(&ctx, &mut app, vec![]);
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "disconnect blocked during first-toggle sleep: {:?}",
+            t0.elapsed()
+        );
+        let doc = app.doc.as_ref().unwrap();
+        assert!(!doc.scripts.busy());
+        assert!(!doc.scripts.allow_scripts());
+        assert!(doc.scripts.lua_log().is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn headless_gui_message_dialog_and_long_prompts_keep_buttons_clickable_at_760x480() {
+        use cheat_star::scan::Launched;
+        use std::process::{Command, Stdio};
+
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null());
+        let launched = Launched::spawn(&mut cmd).unwrap();
+        let session = Arc::new(
+            launched
+                .attach_writable_with_policy(WritePolicy::CodePatch)
+                .unwrap(),
+        );
+
+        let xml = r#"<CheatTable CheatEngineTableVersion="45">
+  <CheatEntries>
+    <CheatEntry>
+      <ID>1</ID>
+      <Description>"Long Modals"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript><![CDATA[{$lua}
+[ENABLE]
+local longTitle = string.rep('VeryLongModalTitle_', 8)
+local longPrompt = string.rep('Line of detailed prompt text explaining the option.\n', 25)
+local v = inputQuery(longTitle, longPrompt, 'okval')
+assert(v == 'okval')
+local sl = createStringList()
+for i = 1, 25 do sl.add('Option ' .. tostring(i)) end
+local longCaption = string.rep('Caption line for selection list.\n', 18)
+local idx, name = showSelectionList(longTitle, longCaption, sl)
+assert(idx == 0 and name == 'Option 1')
+local ans = messageDialog('Confirm Long', string.rep('Detailed confirmation line.\n', 20), mtConfirmation, mbYes, mbNo)
+assert(ans == mrYes)
+print('all-modals-ok')
+[DISABLE]
+]]></AssemblerScript>
+    </CheatEntry>
+  </CheatEntries>
+</CheatTable>"#;
+
+        let ctx = Context::default();
+        style(&ctx);
+        let mut app = App::default();
+        app.scanner.hidden = true;
+        app.scanner.session = Some(session);
+        app.doc = Some(Editor::new(Table::parse(xml.into()).unwrap(), None));
+
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, "Allow scripts");
+        frame(&ctx, &mut app, vec![]);
+
+        {
+            let doc = app.doc.as_mut().unwrap();
+            doc.scripts.toggle(&ctx, &doc.table, 0).unwrap();
+        }
+
+        // 1. Long InputQuery: OK & Cancel must remain unclipped and clickable at 760x480!
+        for _ in 0..400 {
+            let out = frame(&ctx, &mut app, vec![]);
+            if app.doc.as_ref().unwrap().scripts.modal_open() && label(&out, "OK").is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "OK").is_some());
+        assert!(label(&out, "Cancel").is_some());
+        click(&ctx, &mut app, "OK");
+
+        // 2. Long SelectionList: Option 1, OK & Cancel must remain unclipped and clickable!
+        for _ in 0..400 {
+            let out = frame(&ctx, &mut app, vec![]);
+            if label(&out, "Option 1").is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "Option 1").is_some());
+        assert!(label(&out, "OK").is_some());
+        assert!(label(&out, "Cancel").is_some());
+        click(&ctx, &mut app, "OK");
+
+        // 3. Long MessageDialog: Yes & No must remain unclipped and clickable!
+        for _ in 0..400 {
+            let out = frame(&ctx, &mut app, vec![]);
+            if label(&out, "Yes").is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "Confirm Long").is_some());
+        assert!(label(&out, "Yes").is_some());
+        assert!(label(&out, "No").is_some());
+        click(&ctx, &mut app, "Yes");
+
+        for _ in 0..400 {
+            frame(&ctx, &mut app, vec![]);
+            if !app.doc.as_ref().unwrap().scripts.busy() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let doc = app.doc.as_ref().unwrap();
+        let key0 = doc.table.entries[0].key();
+        assert!(
+            doc.scripts.is_active(key0),
+            "long modals failed: {:?}",
+            doc.scripts.error(key0)
+        );
+        assert_eq!(
+            doc.scripts.lua_log().iter().cloned().collect::<Vec<_>>(),
+            vec!["all-modals-ok"]
+        );
     }
 }

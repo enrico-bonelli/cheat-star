@@ -14,12 +14,22 @@ local api = {
 local clipboard = host.clipboard or ''
 function api.readFromClipboard()
   stats.used = true
+  if host.uiPrompt then
+    local text = host.uiPrompt('read_clipboard')
+    if type(text) == 'string' then
+      clipboard = text
+      return text
+    end
+  end
   return clipboard
 end
 function api.writeToClipboard(text)
   if type(text) ~= 'string' or #text > 1024*1024 then error('Expected clipboard text up to 1 MiB', 2) end
   stats.used, stats.clipboard_writes = true, stats.clipboard_writes+1
   clipboard = text
+  if host.uiPrompt then
+    host.uiPrompt('write_clipboard', text)
+  end
 end
 
 -- A script catching a replay error must not consume the next reply.
@@ -43,8 +53,44 @@ local function finish()
   if failure then error(failure, 2) end
   if replies and stats.dialogs ~= #replies then error('Unused dialog responses', 2) end
 end
-function api.inputQuery() return reply('input') end
-function api.showSelectionList(_, _, list)
+function api.inputQuery(caption, prompt, defaultValue)
+  if host.uiPrompt then
+    stats.used, stats.dialogs = true, stats.dialogs+1
+    return host.uiPrompt(
+      'input',
+      caption ~= nil and tostring(caption) or '',
+      prompt ~= nil and tostring(prompt) or '',
+      defaultValue ~= nil and tostring(defaultValue) or ''
+    )
+  end
+  return reply('input')
+end
+function api.showSelectionList(title, caption, list)
+  if host.uiPrompt then
+    stats.used, stats.dialogs = true, stats.dialogs+1
+    local items = {}
+    if type(list) == 'table' then
+      if type(list.Count) == 'number' then
+        for i = 0, list.Count - 1 do
+          items[#items + 1] = tostring(list[i] or '')
+        end
+      else
+        for i = 1, #list do
+          items[#items + 1] = tostring(list[i] or '')
+        end
+      end
+    end
+    local idx = host.uiPrompt(
+      'selection',
+      title ~= nil and tostring(title) or '',
+      caption ~= nil and tostring(caption) or '',
+      items
+    )
+    if type(idx) ~= 'number' then return -1, '' end
+    local i = math.tointeger(idx)
+    if not i or i < 0 or i >= #items then return -1, '' end
+    return i, items[i + 1]
+  end
   local index = reply('selection')
   if index == nil then return -1, '' end
   if type(list)~='table' or type(list.Count)~='number' or index>=list.Count then
@@ -56,19 +102,53 @@ local buttons = {
   yes={0,6}, no={1,7}, ok={2,1}, cancel={3,2}, abort={4,3},
   retry={5,4}, ignore={6,5}, all={7,8}, notoall={8,9}, yestoall={9,10},
 }
+local buttonNames = {
+  [0]='yes', [1]='no', [2]='ok', [3]='cancel', [4]='abort',
+  [5]='retry', [6]='ignore', [7]='all', [8]='notoall', [9]='yestoall',
+  [10]='help', [11]='close',
+}
 function api.messageDialog(...)
-  local _, second = ...
-  local start = type(second)=='string' and 4 or 3
-  local offered = {}
-  for i=start,select('#',...) do offered[select(i,...)] = true end
-  if not next(offered) then offered[api.mbOK] = true end
-  local answer = reply('message')
+  local first, second, third = ...
+  local hasTitle = type(second)=='string'
+  local start = hasTitle and 4 or 3
+  local offered, offeredNames = {}, {}
+  for i=start,select('#',...) do
+    local code = select(i,...)
+    if code ~= nil and not offered[code] then
+      offered[code] = true
+      local name = buttonNames[code]
+      if name then offeredNames[#offeredNames+1] = name end
+    end
+  end
+  if not next(offered) then
+    offered[api.mbOK] = true
+    offeredNames[1] = 'ok'
+  end
+  local answer
+  if host.uiPrompt then
+    stats.used, stats.dialogs = true, stats.dialogs+1
+    local title = hasTitle and tostring(first) or ''
+    local message = hasTitle and tostring(second) or (first ~= nil and tostring(first) or '')
+    local kind = hasTitle and (math.tointeger(third) or api.mtInformation) or (math.tointeger(second) or api.mtInformation)
+    answer = host.uiPrompt('message', title, message, kind, offeredNames)
+    if type(answer) == 'string' then answer = answer:lower() end
+    if answer == 'close' then return api.mrCancel end
+    if answer == 'help' then return api.mrNone end
+  else
+    answer = reply('message')
+  end
   if not answer then
     if offered[api.mbNo] and not offered[api.mbCancel] then return api.mrNo end
     return api.mrCancel
   end
   local pair = buttons[answer]
-  if not pair or not offered[pair[1]] then reject('message button not offered') end
+  if not pair or not offered[pair[1]] then
+    if host.uiPrompt then
+      if offered[api.mbNo] and not offered[api.mbCancel] then return api.mrNo end
+      return api.mrCancel
+    end
+    reject('message button not offered')
+  end
   return pair[2]
 end
 

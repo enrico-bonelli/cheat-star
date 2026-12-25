@@ -82,6 +82,37 @@ pub fn tr(s: &str) -> &str {
         "Error" => "Errore",
         "1 script active" => "1 script attivo",
         "Script error" => "Errore script",
+        "Script input" => "Input script",
+        "Session ended without running [DISABLE]. Script effects may remain." => {
+            "Sessione chiusa senza eseguire [DISABLE]. Gli effetti dello script potrebbero persistere."
+        }
+        "Share text with Lua" => "Condividi testo con Lua",
+        "Paste only the text you want to share with this script." => {
+            "Incolla solo il testo che vuoi condividere con questo script."
+        }
+        "Text exceeds 1 MiB" => "Il testo supera 1 MiB",
+        "Paste" => "Incolla",
+        "Share" => "Condividi",
+        "Script message" => "Messaggio script",
+        "Warning" => "Avviso",
+        "Confirm" => "Conferma",
+        "Select item" => "Seleziona elemento",
+        "OK" => "OK",
+        "Yes" => "Sì",
+        "No" => "No",
+        "Abort" => "Interrompi",
+        "Retry" => "Riprova",
+        "Ignore" => "Ignora",
+        "No to all" => "No a tutti",
+        "Yes to all" => "Sì a tutti",
+        "Help" => "Aiuto",
+        "Lua output" => "Output Lua",
+        "Timer error" => "Errore timer",
+        "1 timer" => "1 timer",
+        "No items to select." => "Nessun elemento da selezionare.",
+        "Table structure changed while scripts are active; deactivate active scripts to reload Lua" => {
+            "La struttura della tabella è cambiata con script attivi; disattiva gli script attivi per ricaricare Lua"
+        }
         "Activates children" => "Attiva figli",
         "Deactivates children" => "Disattiva figli",
         "Hides children when inactive" => "Nasconde i figli se inattivo",

@@ -140,9 +140,10 @@ mod audit;
 pub use audit::{ApiReport, Availability, CallSite, GlobalCalls, LocalApiReport, RecordReference};
 mod runtime;
 pub use runtime::{
-    AaBlocker, Capability, DependencyChange, HotkeyCheck, HotkeyOwner, KeyboardReport, MixedCheck,
-    MixedRecord, Preflight, RecordSelector, Responses, Run, Session, TimerReport, VirtualReport,
-    WriteReport,
+    AaBlocker, Capability, DependencyChange, FnUiBridge, HotkeyCheck, HotkeyOwner, KeyboardReport,
+    LivePulseReport, LiveStepReport, MixedCheck, MixedRecord, PersistentLiveLua, Preflight,
+    RecordSelector, Responses, Run, Session, TimerReport, UiAnswer, UiBridge, UiChannelBridge,
+    UiPrompt, UiPromptReceiver, UiRequest, VirtualReport, WriteReport, ui_channel,
 };
 
 #[cfg(test)]
