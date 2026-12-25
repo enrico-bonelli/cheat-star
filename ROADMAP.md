@@ -2,7 +2,7 @@
 
 **Versione di riferimento — 0.8.0, 25 dicembre 2026** (consolidamento di Fase 2 Step 1–5, Fase 3 Step 6–9, watchpoint hardware multi-slot `DR0–DR3`, esecuzione opt-in degli script `.CT` in GUI e pacchettizzazione AppImage/sorgenti verificata offline). Cheat Star è una preview MIT per Linux x86_64. Questa pagina riassume il percorso verso la 1.0 e conserva le misure di ogni versione. La [pianificazione operativa](pianificazione.md) contiene le attività, le dipendenze, le prove di accettazione e le decisioni aperte.
 
-**Obiettivo aperto — parità con Cheat Engine.** La [verifica della 0.7.2](#verifica-della-072) documenta la stabilizzazione iniziale; la [verifica della 0.8.0](#verifica-di-fase-2-fase-3-e-rilascio-080) registra le capacità live opt-in, la parità API Lua Step 9, i watchpoint multi-slot `DR0–DR3`, l’esecuzione desktop opt-in degli script `.CT` e la verifica end-to-end dei pacchetti `0.8.0`; il rapporto [ESITO-TEST-LIVE_WINE32-PROTON32-001.md](ESITO-TEST-LIVE_WINE32-PROTON32-001.md) documenta la diagnosi live su Wine32/Proton32 e il confronto x64. La [matrice](COMPATIBILITY.md) distingue prove automatiche e limiti.
+**Obiettivo aperto — parità con Cheat Engine.** La [verifica della 0.7.2](#verifica-della-072) documenta la stabilizzazione iniziale; la [verifica della 0.8.0](#verifica-di-fase-2-fase-3-e-rilascio-080) registra le capacità live opt-in, la parità API Lua Step 9, i watchpoint multi-slot `DR0–DR3`, l’esecuzione desktop opt-in degli script `.CT` e la verifica end-to-end dei pacchetti `0.8.0`; il rapporto [ESITO-TEST-LIVE_WINE32-PROTON32-001.md](ESITO-TEST-LIVE_WINE32-PROTON32-001.md) documenta la diagnosi live su Wine32/Proton32 e il confronto x64. La [matrice](COMPATIBILITY-IT.md) distingue prove automatiche e limiti.
 
 ## Stato del progetto
 
@@ -200,7 +200,7 @@ Le due chiamate a `CK3_NameLists` usano un nome assegnato altrove nella stessa t
 
 ## Verifica della 0.7.0
 
-Motore `c2673fb`, 24 dicembre 2026. La [matrice di compatibilità](COMPATIBILITY.md) e le [istruzioni per le sessioni](GUIDA.md#scorciatoie-e-sessioni) accompagnano il codice.
+Motore `c2673fb`, 24 dicembre 2026. La [matrice di compatibilità](COMPATIBILITY-IT.md) e le [istruzioni per le sessioni](GUIDA.md#scorciatoie-e-sessioni) accompagnano il codice.
 
 - `bash packaging/check.sh` ha superato 439 test con GUI e 386 senza, con ampia sovrapposizione. La suite Linux in release senza GUI ha superato 14 casi. Dei 10 test esclusi nella prima configurazione e 7 nella seconda, le due misure e la prova grafica (solo GUI) sono state eseguite a parte. Restano esclusi i test live del profilo di gioco, 7 con GUI e 5 senza.
 - `bash packaging/desktop-check.sh` ha superato 4 combinazioni su 4 di lingua e backend con eventi da tastiera simulati, KWin virtuale e figlio reale. Restano da verificare manualmente selettore del desktop e tastiera fisica.
@@ -244,7 +244,7 @@ cargo test --locked --release --no-default-features --test linux_child child_tim
 
 ## Verifica della 0.7.1
 
-Motore `3111506`, 24 dicembre 2026. La [matrice](COMPATIBILITY.md) riporta i casi, gli esiti e le prove escluse. Le [istruzioni di verifica](RELEASE.md#checking-the-080-changes) includono le dipendenze per i controlli grafici e Windows.
+Motore `3111506`, 24 dicembre 2026. La [matrice](COMPATIBILITY-IT.md) riporta i casi, gli esiti e le prove escluse. Le [istruzioni di verifica](RELEASE.md#checking-the-080-changes) includono le dipendenze per i controlli grafici e Windows.
 
 - `bash packaging/check.sh` ha superato formattazione e Clippy, 452 test con GUI, 396 senza GUI e 15 nella suite Linux in release. Le configurazioni si sovrappongono. Le esclusioni ordinarie sono 12 con GUI e 4 senza. Le due misure, i due test Windows e il flusso grafico sono stati eseguiti separatamente. I sette casi che richiedono una partita aperta restano non provati.
 - Ripetuti i confronti su 17 tabelle e 1.754 voci, con impronta e conteggi della 0.7.0 invariati. [Copie fisiche e modifica](examples/check.rs) su 17/17 file. Individuati 27 gruppi con indirizzo da distinguere dalle letture singole. Il rapporto per voce indica 316 gruppi in totale.
@@ -259,7 +259,7 @@ La revisione del 24 dicembre riapre le tappe 0.2.x–0.7.x rispetto alla parità
 - Le [regressioni](tests/stabilization.rs) coprono frazioni, interi con segno in esadecimale, UTF-8 e UTF-16, converter personalizzati, gruppi con veto, simboli su immagine, audit e conservazione di `ShowAsHex`.
 - Il controllo della copia passa dal serializzatore XML, dal disco e dalla riapertura. Sullo stesso campione di 17 tabelle, 24 voci prima classificate come dipendenti da un’immagine risultano bloccate. L’audit conta 5.797 chiamate, di cui 59 irrisolte. Compilati 755 blocchi, preparate 14 voci miste su 83. Nessuno script del campione è stato eseguito.
 - Il figlio Linux verifica `+X`, protezioni e una scansione `Unknown` con 5 GiB virtuali usando `pagemap`. Wine e Proton x64 verificano ricerca, puntatore e uscita. Su x86 le intestazioni compilate sono verificate, mentre il processo ha negato l’accesso.
-- Desktop, CLI e profilo opzionale hanno build distinte. I test X11 usano la consegna di eventi sul display privato. Per le differenze fra ambienti vedere la [matrice](COMPATIBILITY.md).
+- Desktop, CLI e profilo opzionale hanno build distinte. I test X11 usano la consegna di eventi sul display privato. Per le differenze fra ambienti vedere la [matrice](COMPATIBILITY-IT.md).
 - Il protocollo cooperativo è confinato ai test. L’interfaccia pubblica non espone i campi del figlio. La simulazione di Lua resta separata dal processo.
 
 ### Verifica delle correzioni successive a `46d8563`
