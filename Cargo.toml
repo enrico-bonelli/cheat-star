@@ -3,7 +3,7 @@ members = [".", "crates/cheat-star-ptrace"]
 
 [package]
 name = "cheat-star"
-version = "0.8.1"
+version = "0.8.3"
 default-run = "cheat-star"
 edition = "2024"
 license = "MIT"

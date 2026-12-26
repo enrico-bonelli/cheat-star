@@ -121,24 +121,23 @@ impl Editor {
         if keys.is_empty() {
             return;
         }
-        let initial = keys
-            .first()
-            .and_then(|&k| {
-                self.watches.frozen_value(k).or_else(|| {
-                    self.table
-                        .entries
-                        .iter()
-                        .position(|e| e.key() == k)
-                        .and_then(|i| self.watches.editable(i).map(str::to_owned))
-                })
-            })
-            .unwrap_or_default();
+        let first = self.table.entries.iter().position(|e| e.key() == keys[0]);
+        let current = self.watches.frozen_value(keys[0]).map_or_else(
+            || Some(self.watches.read_now(&self.table.watch(first?).ok()?)),
+            |value| Some(Ok(value)),
+        );
+        // A pointer can be invalid until a game is loaded. Say so right away.
+        let (value, error) = match current {
+            Some(Ok(value)) => (value, None),
+            Some(Err(err)) if keys.len() == 1 => (String::new(), Some(i18n::engine(&err))),
+            _ => Default::default(),
+        };
         self.batch_edit = Some(BatchEdit {
             keys,
-            value: initial,
+            value,
             freeze: false,
             focus: true,
-            error: None,
+            error,
         });
     }
 
@@ -190,14 +189,51 @@ impl Editor {
         let count = dialog.keys.len();
         let mut apply = false;
         let mut cancel = false;
+        let single = (count == 1)
+            .then(|| {
+                let mut entries = self.table.entries.iter();
+                entries.position(|e| e.key() == dialog.keys[0])
+            })
+            .flatten();
+        let dropdown = single.and_then(|index| self.table.dropdown(index));
         let modal = egui::Modal::new("batch-edit-values".into()).show(ctx, |ui| {
             ui.set_width(360.);
-            ui.heading(localized_format!(
-                "Change {count} values",
-                "Modifica {count} valori"
-            ));
+            if let Some(index) = single {
+                ui.heading(tr("Change value"));
+                let name = &self.table.entries[index].description.value;
+                ui.add(egui::Label::new(RichText::new(name).color(MUTED)).truncate());
+            } else {
+                ui.heading(localized_format!(
+                    "Change {count} values",
+                    "Modifica {count} valori"
+                ));
+            }
+            if let Some(list) = &dropdown {
+                let label = |item: &cheat_star::DropDownItem| {
+                    if list.description_only {
+                        item.label.clone()
+                    } else {
+                        format!("{}: {}", item.value, item.label)
+                    }
+                };
+                let picked = list
+                    .match_item(&dialog.value)
+                    .map_or_else(|| tr("Select option").to_owned(), label);
+                egui::ComboBox::from_id_salt("value-preset")
+                    .width(ui.available_width())
+                    .selected_text(picked)
+                    .show_ui(ui, |ui| {
+                        for item in list.items.iter().filter(|item| item.value != "*") {
+                            let current = item.value == dialog.value;
+                            if ui.selectable_label(current, label(item)).clicked() {
+                                dialog.value.clone_from(&item.value);
+                            }
+                        }
+                    });
+            }
             ui.label(tr("New value"));
-            let input = ui.add(
+            let input = ui.add_enabled(
+                !dropdown.as_ref().is_some_and(|list| list.read_only),
                 TextEdit::singleline(&mut dialog.value)
                     .desired_width(f32::INFINITY)
                     .hint_text(tr("New value")),
@@ -206,7 +242,12 @@ impl Editor {
                 focus_text(&input, &dialog.value);
             }
             let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            ui.checkbox(&mut dialog.freeze, tr("Freeze all at this value"));
+            let freeze = if single.is_some() {
+                tr("Freeze value")
+            } else {
+                tr("Freeze all at this value")
+            };
+            ui.checkbox(&mut dialog.freeze, freeze);
             if let Some(err) = &dialog.error {
                 ui.colored_label(Color32::LIGHT_RED, err);
             }
@@ -256,10 +297,14 @@ impl Editor {
                 return;
             }
             let detail = first_err.unwrap_or_default();
-            dialog.error = Some(localized_format!(
-                "{ok_count} updated, {failed} failed · {detail}",
-                "{ok_count} aggiornati, {failed} non riusciti · {detail}"
-            ));
+            dialog.error = Some(if count == 1 {
+                detail
+            } else {
+                localized_format!(
+                    "{ok_count} updated, {failed} failed · {detail}",
+                    "{ok_count} aggiornati, {failed} non riusciti · {detail}"
+                )
+            });
         }
         if !cancel && !modal.should_close() {
             self.batch_edit = Some(dialog);
@@ -365,6 +410,8 @@ impl Editor {
             area = area.vertical_scroll_offset(pos as f32 * (28. + ui.spacing().item_spacing.y));
         }
         area.show_rows(ui, 28., rows.len(), |ui, range| {
+            self.watches
+                .show(ui.ctx(), &self.table, &rows[range.clone()]);
             for &index in &rows[range] {
                 self.row(ui, index, &rows);
             }
@@ -530,6 +577,7 @@ impl Editor {
             .watches
             .value(index)
             .map(|s| s.replace(['\r', '\n'], " "));
+        let failure = self.watches.failure(index);
         let dropdown = self.table.dropdown(index);
         let displayed_current = current.as_ref().map(|raw| {
             dropdown
@@ -765,12 +813,9 @@ impl Editor {
                 self.collapsed[index] = !self.collapsed[index];
             } else if !group && row_double {
                 if click_pos.is_some_and(|p| p.x >= columns.value)
-                    && self.watches.connected()
                     && self.table.watch(index).is_ok()
                 {
-                    if !self.watches.request_edit(entry_key) {
-                        self.request_value_edit = Some(entry_key);
-                    }
+                    self.request_value_edit = Some(entry_key);
                     self.rename = false;
                 } else {
                     self.rename = true;
@@ -939,6 +984,9 @@ impl Editor {
             }
             if let Some(value) = current {
                 ui.label(value);
+            }
+            if let Some(err) = failure {
+                ui.colored_label(MUTED, err);
             }
             if let Some(fval) = frozen_val {
                 ui.colored_label(

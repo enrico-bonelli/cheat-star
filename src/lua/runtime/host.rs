@@ -904,6 +904,7 @@ pub(super) fn install_common_host<'scope, 'b: 'scope>(
                     writable: ctx.writable,
                     simulate: ctx.simulate,
                     syntaxcheck: true,
+                    depth: ctx.aa_depth,
                     owners: ctx.aa_owners,
                     disable_info: None,
                     owner: CaveOwner::script(&script),
@@ -953,6 +954,7 @@ pub(super) fn install_common_host<'scope, 'b: 'scope>(
                     writable: ctx.writable,
                     simulate: ctx.simulate,
                     syntaxcheck: false,
+                    depth: ctx.aa_depth,
                     owners: ctx.aa_owners,
                     locals: LuaAaBackend::load_locals(disable_info.as_ref())?,
                     allocs: LuaAaBackend::load_allocs(disable_info.as_ref())?,
@@ -1018,6 +1020,22 @@ pub(super) fn install_common_host<'scope, 'b: 'scope>(
                 run_aa_closure(lua, script, enable, info, CaveOwner::Record(key))
             },
         )?;
+        api.bind("getSpeed", move |_, ()| {
+            check_fatal(ctx.fatal, ctx.progress)?;
+            memory.speed().map_err(Error::external)
+        })?;
+        api.bind("setSpeed", move |_, speed: f64| {
+            ctx.allow_mutation()?;
+            if !ctx.writable {
+                return Err(Error::external(
+                    anyhow::Error::new(crate::scan::AccessError::ReadOnly).context("read_only"),
+                ));
+            }
+            check_fatal(ctx.fatal, ctx.progress)?;
+            memory.set_speed(speed).map_err(Error::external)?;
+            ctx.names.borrow_mut().invalidate();
+            Ok(())
+        })?;
         api.bind(
             "allocateMemory",
             move |_, (size, near): (usize, Option<u64>)| {

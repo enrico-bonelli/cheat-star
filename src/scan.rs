@@ -136,6 +136,9 @@ impl Process {
             read_maps: Default::default(),
             remote_allocations: Default::default(),
             named_allocations: Default::default(),
+            threads: Default::default(),
+            borrowing: Default::default(),
+            speed: Default::default(),
         })
     }
 }
@@ -172,7 +175,7 @@ pub use watchpoint::{
 };
 mod pagemap;
 mod query;
-pub use offline::Request;
+pub use offline::{GROUP, Request};
 pub(crate) use query::LiveBudget;
 pub use query::{Match, Matches};
 mod source;
@@ -183,8 +186,11 @@ mod baseline;
 pub mod memory;
 pub(crate) mod offline;
 mod resolve;
+mod speed;
+mod threads;
 pub use resolve::{MemoryImage, Reading, Watch};
 pub(crate) use resolve::{Offline, OfflineTarget, StaticExpr};
+pub use speed::MAX_SPEED;
 mod value;
 use baseline::Page;
 pub(crate) use value::DisplayMode;
@@ -413,6 +419,7 @@ pub(super) fn writable_ranges(maps: &str, policy: WritePolicy) -> Vec<Range<u64>
     readable(maps)
         .filter(|r| match policy {
             WritePolicy::PrivateData => r.permissions == "rw-p",
+            WritePolicy::PrivateWritable => matches!(r.permissions.as_str(), "rw-p" | "rwxp"),
             WritePolicy::CodePatch => matches!(r.permissions.as_str(), "rw-p" | "r-xp" | "rwxp"),
             WritePolicy::AllWritable => r.flags & 2 != 0,
         })
@@ -533,6 +540,11 @@ pub struct Session {
     read_maps: std::sync::Mutex<Option<(std::time::Instant, Vec<Range<u64>>)>>,
     remote_allocations: std::sync::Mutex<remote::RemoteAllocBudget>,
     named_allocations: std::sync::Mutex<remote::NamedAllocations>,
+    threads: std::sync::Mutex<Vec<threads::StartedThread>>,
+    /// Held while a game thread is borrowed.
+    borrowing: std::sync::Mutex<()>,
+    /// Block with the replaced clocks, and the current speed.
+    speed: std::sync::Mutex<Option<(u64, f64)>>,
 }
 impl Session {
     pub fn process(&self) -> &Process {

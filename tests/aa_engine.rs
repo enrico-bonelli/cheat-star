@@ -737,3 +737,67 @@ fn simulate_records_as_a_single_assembly_stream() {
         }
     }
 }
+
+#[test]
+fn luacall_runs_table_lua_but_checks_only_compile_it() {
+    let table = Table::parse(
+        r#"<CheatTable><LuaScript><![CDATA[
+calls = 0
+function add(n) calls = calls + n end
+local script = "[ENABLE]\nLuaCall(function twice(n); local text=('x'):rep(n); add(#text * 2); end; twice(3))\n"
+  .. "[DISABLE]\nluacall(add(-1))"
+assert(autoAssembleCheck(script, true))
+assert(calls == 0)
+local ok, info = autoAssemble(script)
+assert(ok, tostring(info))
+assert(calls == 6)
+assert(autoAssemble(script, info))
+assert(calls == 5)
+local good, err = autoAssembleCheck("luacall(add()", true)
+assert(not good and tostring(err):find('luacall'), tostring(err))
+assert(not autoAssembleCheck("createthread(1000)", true))
+-- Unlike a {$lua} block, a luacall is there for its effects.
+assert(autoAssemble("luacall(writeInteger(0x1020, 7))\n1024:\ndd #8"))
+assert(readInteger(0x1020) == 7 and readInteger(0x1024) == 8)
+function again() local ok, err = autoAssemble("luacall(again())") assert(ok, err) end
+local deep, reason = pcall(again)
+assert(not deep and tostring(reason):find('nesting'), tostring(reason))
+print('ok')
+]]></LuaScript></CheatTable>"#
+            .into(),
+    )
+    .unwrap();
+    let img = sample_image();
+    let run = table.run_lua_simulated(None, &img, &[], 0).unwrap();
+    assert_eq!(run.output, ["ok"]);
+}
+
+#[test]
+fn luacall_has_no_effect_in_a_read_only_session() {
+    let mut game = std::process::Command::new("sleep")
+        .arg("20")
+        .spawn()
+        .unwrap();
+    // Let it become `sleep` first.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let process = cheat_star::scan::Process::by_pid(game.id()).unwrap();
+    let session = process.attach().unwrap();
+    let table = Table::parse(
+        r#"<CheatTable><LuaScript><![CDATA[
+calls = 0
+local ok, err = autoAssemble("luacall(calls = calls + 1)")
+print(ok, calls, err)
+]]></LuaScript></CheatTable>"#
+            .into(),
+    )
+    .unwrap();
+    let run = table.run_lua_with_options(cheat_star::lua::Session {
+        live: Some(&session),
+        ..Default::default()
+    });
+    game.kill().unwrap();
+    game.wait().unwrap();
+    let output = run.unwrap().output;
+    assert!(output[0].starts_with("false\t0\t"), "{output:?}");
+    assert!(output[0].contains("read-only"), "{output:?}");
+}

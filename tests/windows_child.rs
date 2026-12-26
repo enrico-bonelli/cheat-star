@@ -19,7 +19,8 @@ fn maps_contains_addr(pid: u32, addr: u64) -> bool {
     let Ok(text) = fs::read_to_string(format!("/proc/{pid}/maps")) else {
         return false;
     };
-    text.lines().any(|line| {
+    // Reserved address space (`---p`) holds no memory yet.
+    text.lines().filter(|l| !l.contains(" ---p ")).any(|line| {
         line.split_whitespace()
             .next()
             .and_then(|span| span.split_once('-'))
@@ -318,8 +319,8 @@ print('wine-rw-ok')
         .attach_writable_with_policy(WritePolicy::CodePatch)
         .unwrap();
 
-    if width == 8 {
-        // Wine x64 & Proton x64: live Auto Assembler [ENABLE]/[DISABLE] code cave!
+    {
+        // Live Auto Assembler [ENABLE]/[DISABLE] code cave!
         let bonus_insns = writable_code.disassemble(compute_bonus, 8).unwrap();
         let mut covered = Vec::new();
         let mut hook_len = 0usize;
@@ -342,15 +343,21 @@ print('wine-rw-ok')
             .collect::<Vec<_>>()
             .join(" ");
         let nops = "  nop\n".repeat(hook_len - 5);
+        // Old 32-bit tables never pass a nearby address to `alloc`.
+        let (near, bonus) = if width == 8 {
+            (format!(", {compute_bonus:X}"), "lea eax, [rcx+#1000]")
+        } else {
+            (String::new(), "mov eax, [esp+4]\n  add eax, #1000")
+        };
         let aa_script = format!(
             r#"[ENABLE]
-alloc(newmem, 2048, {compute_bonus:X})
+alloc(newmem, 2048{near})
 label(cave_hits)
 assert({compute_bonus:X}, {orig_hex})
 
 newmem:
   inc dword ptr [cave_hits]
-  lea eax, [rcx+#1000]
+  {bonus}
   ret
 cave_hits:
   dd 0
@@ -384,8 +391,13 @@ dealloc(newmem)
             "allocated code cave {cave_addr:#x} not present in /proc/{target_pid}/maps"
         );
         assert!(
-            cave_addr.abs_diff(compute_bonus) <= (i32::MAX as u64),
-            "code cave {cave_addr:#x} outside ±2 GiB of compute_bonus {compute_bonus:#x}"
+            if width == 8 {
+                cave_addr.abs_diff(compute_bonus) <= (i32::MAX as u64)
+            } else {
+                // Windows itself chose it, from the start of the address space.
+                cave_addr < 0x8000_0000
+            },
+            "code cave {cave_addr:#x} not reachable from compute_bonus {compute_bonus:#x}"
         );
 
         for _ in 0..3 {
@@ -408,17 +420,191 @@ dealloc(newmem)
         )
         .unwrap();
         assert!(disabled.deallocated.iter().any(|n| n == "newmem"));
+        // Windows keeps the memory of 32-bit games. It is then empty.
+        let freed = |at: u64| {
+            !maps_contains_addr(target_pid, at)
+                || width == 4 && writable_code.read_bytes(at, 64).unwrap() == [0; 64]
+        };
         assert!(
-            !maps_contains_addr(target_pid, cave_addr),
+            freed(cave_addr),
             "code cave {cave_addr:#x} still mapped after [DISABLE]"
         );
         child.stdin.as_mut().unwrap().write_all(b"b").unwrap();
         assert_eq!(read(), 42);
         eprintln!(
-            "Verified live Auto Assembler code cave on x64 PE {exe_basename} (cave={cave_addr:#x})"
+            "Verified live Auto Assembler code cave on PE {exe_basename} (cave={cave_addr:#x})"
         );
 
-        // Live Lua allocateMemory / writeInteger / readInteger / deAlloc on Wine/Proton x64.
+        // The new thread must be one that Windows knows: it calls the API.
+        let mut ask = |command: &[u8]| {
+            child.stdin.as_mut().unwrap().write_all(command).unwrap();
+            read()
+        };
+        let api = ask(b"t");
+        let main_thread = ask(b"T");
+        let (enter, leave) = match width {
+            8 => ("sub rsp,28", "add rsp,28"),
+            _ => ("nop", "nop"),
+        };
+        let thread_script = format!(
+            "[ENABLE]
+            alloc(threadmem,1000,{compute_bonus:X})
+            label(worker) label(wait) label(tid) label(stop)
+            threadmem:
+            worker:
+            {enter}
+            call {api:X}
+            mov [tid],eax
+            wait:
+            pause
+            cmp dword ptr [stop],0
+            je wait
+            {leave}
+            ret
+            tid:
+            dd 0
+            stop:
+            dd 0
+            registersymbol(stop)
+            createthread(worker)
+            [DISABLE]
+            stop:
+            dd 1
+            unregistersymbol(stop)
+            dealloc(threadmem)"
+        )
+        .replace(") label", ")\nlabel");
+        for _ in 0..3 {
+            let mut run = |enable| {
+                cheat_star::compat::run_aa_script_session(
+                    &writable_code,
+                    &thread_script,
+                    enable,
+                    WritePolicy::CodePatch,
+                    &mut syms,
+                )
+                .unwrap()
+            };
+            let started = run(true);
+            let tid = || {
+                let bytes = writable_code.read_bytes(started.symbols["tid"], 4);
+                u64::from(u32::from_le_bytes(bytes.unwrap().try_into().unwrap()))
+            };
+            for _ in 0..200 {
+                if tid() != 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(tid() != 0 && tid() != main_thread, "thread {:X}", tid());
+            // Stops the thread, waits for it, then frees its code.
+            assert_eq!(run(false).deallocated, ["threadmem"]);
+            assert!(freed(started.symbols["worker"]));
+            assert_eq!(ask(b"b"), 42);
+        }
+        // While no thread enters a wait function, the thread cannot be created.
+        // Nothing may remain of the attempt, and no thread may appear later.
+        let tasks = || {
+            let tasks = std::fs::read_dir(format!("/proc/{target_pid}/task"));
+            tasks.unwrap().count()
+        };
+        let (caves, threads) = (writable_code.remote_allocations().len(), tasks());
+        assert_eq!(ask(b"w"), 1);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let refused = cheat_star::compat::run_aa_script_session(
+            &writable_code,
+            &thread_script,
+            true,
+            WritePolicy::CodePatch,
+            &mut syms,
+        );
+        assert_eq!(ask(b"w"), 0);
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.contains("did not run"), "{refused}");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // The attempt also frees what the thread before it left.
+        assert!(writable_code.remote_allocations().len() <= caves);
+        assert!(
+            !writable_code
+                .remote_allocations()
+                .iter()
+                .any(|a| a.size == 0x1000)
+        );
+        assert_eq!(tasks(), threads);
+        assert_eq!(ask(b"b"), 42);
+        eprintln!("Verified createThread on PE {exe_basename}");
+
+        // All clocks in milliseconds: counter, both tick counts, timeGetTime.
+        let mut clocks = || {
+            child.stdin.as_mut().unwrap().write_all(b"p").unwrap();
+            [
+                read() as f64 / 10_000.,
+                read() as f64,
+                read() as f64,
+                read() as f64,
+            ]
+        };
+        let mut last = clocks();
+        let mut expected = 1.;
+        for (speed, writer) in [(3., 0), (0.5, 0), (0., 0), (10., 1), (1., 1)] {
+            let again;
+            let session = match writer {
+                0 => &writable_code,
+                // A new session finds the clocks changed by the first one.
+                _ => {
+                    again = processes[0]
+                        .attach_writable_with_policy(WritePolicy::CodePatch)
+                        .unwrap();
+                    &again
+                }
+            };
+            let before = session.speed().unwrap();
+            assert_eq!(before, expected, "speed before the change");
+            session
+                .set_speed_with_policy(speed, WritePolicy::CodePatch)
+                .unwrap();
+            assert_eq!(session.speed().unwrap(), speed);
+            expected = speed;
+            let settled = {
+                clocks();
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                clocks()
+            };
+            for (before, after) in last.iter().zip(settled) {
+                let passed = after - before;
+                assert!(
+                    (0. ..2_000.).contains(&passed),
+                    "{speed}: jumped {passed} ms"
+                );
+            }
+            let start = std::time::Instant::now();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            last = clocks();
+            let real = start.elapsed().as_secs_f64() * 1000.;
+            for (i, (now, then)) in last.iter().zip(settled).enumerate() {
+                let ratio = (now - then) / real;
+                assert!(
+                    (ratio - speed).abs() < 0.12 * speed.max(1.),
+                    "clock {i} runs at {ratio}, not {speed}"
+                );
+            }
+        }
+        // Two threads that do nothing but read the clock.
+        child.stdin.as_mut().unwrap().write_all(b"c").unwrap();
+        read();
+        let start = std::time::Instant::now();
+        for speed in [2., 0.5, 4., 1.].repeat(5) {
+            writable_code
+                .set_speed_with_policy(speed, WritePolicy::CodePatch)
+                .unwrap();
+        }
+        let took = start.elapsed();
+        child.stdin.as_mut().unwrap().write_all(b"c").unwrap();
+        assert_eq!(read(), 0);
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        eprintln!("Verified speedhack on PE {exe_basename}");
+
+        // Live Lua allocateMemory / writeInteger / readInteger / deAlloc on Wine/Proton.
         let lua_alloc = Table::parse(format!(
             r#"<CheatTable><LuaScript><![CDATA[
 local mem = allocateMemory(4096, 0x{compute_bonus:X})
@@ -426,6 +612,10 @@ assert(type(mem) == 'number' and mem > 0, tostring(mem))
 assert(writeInteger(mem, 0x13572468))
 assert(readInteger(mem) == 0x13572468)
 assert(deAlloc(mem) == true)
+speedhack_setSpeed(2)
+assert(speedhack_getSpeed() == 2)
+assert(not pcall(speedhack_setSpeed, -1) and not pcall(speedhack_setSpeed, 'x'))
+speedhack_setSpeed(1)
 print(string.format('lua-alloc=%X', mem))
 ]]></LuaScript></CheatTable>"#
         ))
@@ -441,25 +631,55 @@ print(string.format('lua-alloc=%X', mem))
             .strip_prefix("lua-alloc=")
             .expect("unexpected lua-alloc output");
         let mem_addr = u64::from_str_radix(mem_hex, 16).unwrap();
-        assert!(!maps_contains_addr(target_pid, mem_addr));
+        assert!(freed(mem_addr));
+
+        if width == 4 {
+            let mut run = |enable| {
+                cheat_star::compat::run_aa_script_session(
+                    &writable_code,
+                    &aa_script,
+                    enable,
+                    WritePolicy::CodePatch,
+                    &mut syms,
+                )
+                .unwrap()
+            };
+            // Freed memory is used again instead of taking more.
+            let first = run(true).allocations["newmem"].0;
+            run(false);
+            assert_eq!(run(true).allocations["newmem"].0, first);
+            run(false);
+            // A paused game cannot allocate, but scripts still work.
+            writable_code.pause().unwrap();
+            let start = std::time::Instant::now();
+            let spare = writable_code.allocate_memory_with_policy(
+                1 << 20,
+                None,
+                cheat_star::scan::RemoteProt::ReadWriteExec,
+                WritePolicy::CodePatch,
+            );
+            let spare = spare.unwrap();
+            assert!(spare >= 0x8000_0000 && start.elapsed().as_millis() < 900);
+            writable_code
+                .free_memory_with_policy(spare, None, WritePolicy::CodePatch)
+                .unwrap();
+            writable_code.unpause().unwrap();
+            // The game now takes all the memory it can get, but not the cave.
+            run(true);
+            let mut ask = |command: &[u8]| {
+                child.stdin.as_mut().unwrap().write_all(command).unwrap();
+                read()
+            };
+            let taken = ask(b"m") << 16;
+            assert_eq!(ask(b"b"), 1041);
+            assert!(ask(b"f") > 0);
+            run(false);
+            assert_eq!(ask(b"b"), 42);
+            eprintln!("Verified a cave next to {} MiB of game memory", taken >> 20);
+        }
         child.stdin.as_mut().unwrap().write_all(b"b").unwrap();
         assert_eq!(read(), 42);
-        eprintln!("Verified live Lua allocateMemory/deAlloc on x64 PE {exe_basename}");
-    } else {
-        // Wine32 / Proton32 WoW64: remote_mmap cleanly returns Unsupported and leaves child healthy.
-        let err = writable_code
-            .allocate_memory(4096, Some(compute_bonus))
-            .unwrap_err();
-        assert!(
-            matches!(
-                err.downcast_ref::<AccessError>(),
-                Some(AccessError::Unsupported(_))
-            ),
-            "expected AccessError::Unsupported on 32-bit WoW64, got: {err:#}"
-        );
-        child.stdin.as_mut().unwrap().write_all(b"b").unwrap();
-        assert_eq!(read(), 42);
-        eprintln!("Verified clean Unsupported on 32-bit WoW64 PE {exe_basename}: {err}");
+        eprintln!("Verified live Lua allocateMemory/deAlloc on PE {exe_basename}");
     }
 
     child.stdin.take().unwrap().write_all(b"q").unwrap();

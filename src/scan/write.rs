@@ -13,6 +13,10 @@ pub enum WritePolicy {
     /// and shared (`rw-s`) mappings.
     #[default]
     PrivateData,
+    /// Policy of the desktop: private mappings that the game itself can write
+    /// (`rw-p`, `rwxp`). Wine makes nearly all memory of old games executable,
+    /// because they do not declare support for NX, so their data is `rwxp`.
+    PrivateWritable,
     /// Opt-in policy for Auto Assembler code patching & rollback: allows
     /// private mappings (`rw-p`, `r-xp`, `rwxp`) while still excluding shared
     /// mappings (`rw-s`, `r-xs`, `rwxs`) and `/dev/` paths.
@@ -343,6 +347,10 @@ mod tests {
         assert_eq!(
             super::super::writable_ranges(maps, WritePolicy::PrivateData),
             vec![0x1000..0x2000]
+        );
+        assert_eq!(
+            super::super::writable_ranges(maps, WritePolicy::PrivateWritable),
+            vec![0x1000..0x2000, 0x4000..0x5000]
         );
         assert_eq!(
             super::super::writable_ranges(maps, WritePolicy::CodePatch),

@@ -4064,7 +4064,54 @@ fn use_short_form(insn: &mut Instruction, bitness: u32) -> Result<()> {
     Ok(())
 }
 
+/// Branches past ±2 GiB, encoded as Cheat Engine does: the target follows an
+/// indirect branch, and execution that returns or falls through skips it.
+fn far_branch(insn: &Instruction, ip: u64) -> Result<Option<Vec<u8>>> {
+    if insn.op_count() != 1 || insn.op0_kind() != OpKind::NearBranch64 {
+        return Ok(None);
+    }
+    let target = insn.near_branch64();
+    let mut test = *insn;
+    test.set_near_branch64(ip);
+    let mut short = encode_block(&test, ip, 64)?;
+    // The near form of a conditional jump is the longest: 6 bytes.
+    let conditional = matches!(short[..], [0x70..=0x7F, _]);
+    let next = ip.wrapping_add(if conditional { 6 } else { 5 });
+    if i32::try_from(target.wrapping_sub(next) as i64).is_ok() {
+        return Ok(None);
+    }
+    let mut jump = vec![0xFF, 0x25, 0, 0, 0, 0];
+    jump.extend(target.to_le_bytes());
+    let over = jump.len() as u8;
+    match short[0] {
+        0xEB | 0xE9 => return Ok(Some(jump)),
+        0xE8 => {
+            let mut call = vec![0xFF, 0x15, 2, 0, 0, 0, 0xEB, 8];
+            call.extend(target.to_le_bytes());
+            return Ok(Some(call));
+        }
+        // Skip the jump when the opposite condition holds.
+        opcode if conditional => short = vec![opcode ^ 1, over],
+        // `loop` and `jrcxz` have no opposite, so they step over a short jump.
+        _ => {
+            *short.last_mut().expect("encoded branch") = 2;
+            short.extend([0xEB, over]);
+        }
+    }
+    short.extend(jump);
+    Ok(Some(short))
+}
+
 fn encode_single_insn(insn: &Instruction, ip: u64, bitness: u32) -> Result<Vec<u8>> {
+    if bitness == 64
+        && let Some(code) = far_branch(insn, ip)?
+    {
+        return Ok(code);
+    }
+    encode_block(insn, ip, bitness)
+}
+
+fn encode_block(insn: &Instruction, ip: u64, bitness: u32) -> Result<Vec<u8>> {
     let block = InstructionBlock::new(std::slice::from_ref(insn), ip);
     let encoded =
         BlockEncoder::encode(bitness, block, BlockEncoderOptions::NONE).map_err(iced_err)?;
@@ -4414,6 +4461,24 @@ mod tests {
             let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02X}")).collect();
             assert_eq!(hex.join(" "), expected, "{text} ({bits}-bit)");
         }
+    }
+
+    #[test]
+    fn code_after_a_far_branch_is_still_reached() {
+        let hex = |op: &str| {
+            let line = format!("{op} 7FF712345678");
+            let bytes = assemble_line(0x1_4000_0001, &line, 64, &BTreeMap::new()).unwrap();
+            let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02X}")).collect();
+            hex.join(" ")
+        };
+        let target = "78 56 34 12 F7 7F 00 00";
+        assert_eq!(hex("jmp"), format!("FF 25 00 00 00 00 {target}"));
+        assert_eq!(hex("call"), format!("FF 15 02 00 00 00 EB 08 {target}"));
+        assert_eq!(hex("je"), format!("75 0E FF 25 00 00 00 00 {target}"));
+        assert_eq!(
+            hex("jrcxz"),
+            format!("E3 02 EB 0E FF 25 00 00 00 00 {target}")
+        );
     }
 
     #[test]

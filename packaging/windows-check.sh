@@ -9,15 +9,19 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetStdHandle\nReadFile\nWriteFile\nExitProcess\n' >"$work/kernel.def"
+printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetStdHandle\nReadFile\nWriteFile\nExitProcess\nSleep\nGetCurrentThreadId\nCreateThread\nQueryPerformanceCounter\nGetTickCount\nGetTickCount64\nVirtualAlloc\nVirtualFree\n' >"$work/kernel.def"
 llvm-dlltool -m i386:x86-64 -d "$work/kernel.def" -l "$work/kernel.lib"
+printf 'LIBRARY WINMM.dll\nEXPORTS\ntimeGetTime\n' >"$work/winmm.def"
+llvm-dlltool -m i386:x86-64 -d "$work/winmm.def" -l "$work/winmm.lib"
 clang --target=x86_64-windows-msvc -ffreestanding -O1 -c tests/fixtures/score.c -o "$work/score.obj"
 export SCORE_EXE="$work/cs-score.exe"
-lld-link /entry:start /subsystem:console /nodefaultlib /out:"$SCORE_EXE" "$work/score.obj" "$work/kernel.lib"
-printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetStdHandle@4\nReadFile@20\nWriteFile@20\nExitProcess@4\n' >"$work/kernel32.def"
+lld-link /entry:start /subsystem:console /nodefaultlib /out:"$SCORE_EXE" "$work/score.obj" "$work/kernel.lib" "$work/winmm.lib"
+printf 'LIBRARY KERNEL32.dll\nEXPORTS\nGetStdHandle@4\nReadFile@20\nWriteFile@20\nExitProcess@4\nSleep@4\nGetCurrentThreadId@0\nCreateThread@24\nQueryPerformanceCounter@4\nGetTickCount@0\nGetTickCount64@0\nVirtualAlloc@16\nVirtualFree@12\n' >"$work/kernel32.def"
 llvm-dlltool -m i386 -k -d "$work/kernel32.def" -l "$work/kernel32.lib"
+printf 'LIBRARY WINMM.dll\nEXPORTS\ntimeGetTime@0\n' >"$work/winmm32.def"
+llvm-dlltool -m i386 -k -d "$work/winmm32.def" -l "$work/winmm32.lib"
 clang --target=i686-windows-msvc -ffreestanding -O1 -c tests/fixtures/score.c -o "$work/score32.obj"
-lld-link /entry:start /subsystem:console /nodefaultlib /out:"$work/cs-score32.exe" "$work/score32.obj" "$work/kernel32.lib"
+lld-link /largeaddressaware /entry:start /subsystem:console /nodefaultlib /out:"$work/cs-score32.exe" "$work/score32.obj" "$work/kernel32.lib" "$work/winmm32.lib"
 export WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml='
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$HOME/.local/share/Steam}"
 export PROTON="${PROTON:-$STEAM_COMPAT_CLIENT_INSTALL_PATH/steamapps/common/Proton - Experimental/proton}"

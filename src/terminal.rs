@@ -141,6 +141,11 @@ enum Command {
         #[serde(default)]
         allow_code_patch: Option<bool>,
     },
+    /// Read the speed of the game's clocks, or change it.
+    Speed {
+        speed: Option<f64>,
+        allow_code_patch: Option<bool>,
+    },
     Dealloc {
         address: u64,
         #[serde(default)]
@@ -578,6 +583,30 @@ impl State {
                     "address": address,
                     "size": size,
                 }));
+            }
+            Speed {
+                speed,
+                allow_code_patch,
+            } => {
+                let session = match self.target.as_ref().context("Disconnected")? {
+                    Target::Linux { session, .. } => session.clone(),
+                    Target::Image(_) => {
+                        return Err(AccessError::Unsupported(
+                            "Speedhack requires a live Linux session".into(),
+                        )
+                        .into());
+                    }
+                };
+                if let Some(speed) = speed {
+                    ensure!(session.is_writable(), AccessError::ReadOnly);
+                    let policy = if allow_code_patch == Some(true) {
+                        WritePolicy::CodePatch
+                    } else {
+                        session.write_policy()
+                    };
+                    session.set_speed_with_policy(speed, policy)?;
+                }
+                return Ok(json!({"context": context, "speed": session.speed()?}));
             }
             Dealloc {
                 address,

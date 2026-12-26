@@ -28,6 +28,47 @@ pub(crate) struct RemoteAllocBudget {
     pub(crate) active: BTreeMap<u64, usize>,
     pub(crate) reserved_count: usize,
     pub(crate) reserved_bytes: usize,
+    /// Memory that Windows allocated for a 32-bit game, by address: its size,
+    /// and whether it waits for the next allocation. It stays with the game.
+    regions: BTreeMap<u64, (usize, bool)>,
+}
+
+#[cfg(target_os = "linux")]
+impl RemoteAllocBudget {
+    /// The smallest unused region with room for `size` bytes.
+    pub(super) fn take_region(&mut self, size: usize) -> Option<u64> {
+        let fitting = self.regions.iter_mut();
+        let (&address, slot) = fitting
+            .filter(|(_, (capacity, unused))| *unused && *capacity >= size)
+            .min_by_key(|(_, (capacity, _))| *capacity)?;
+        slot.1 = false;
+        Some(address)
+    }
+
+    pub(super) fn add_region(&mut self, address: u64, capacity: usize) {
+        self.regions.insert(address, (capacity, false));
+    }
+
+    /// Whether `address` is a region worth keeping. Forgets it if too much
+    /// memory already waits: Windows then never uses the address again.
+    pub(super) fn keeps_region(&mut self, address: u64) -> bool {
+        let Some(&(capacity, _)) = self.regions.get(&address) else {
+            return false;
+        };
+        let waiting = self.regions.values().filter(|(_, unused)| *unused);
+        let waiting: usize = waiting.map(|(capacity, _)| capacity).sum();
+        if waiting + capacity > MAX_TOTAL_REMOTE_BYTES {
+            self.regions.remove(&address);
+            return false;
+        }
+        true
+    }
+
+    fn release_region(&mut self, address: u64) {
+        if let Some(slot) = self.regions.get_mut(&address) {
+            slot.1 = true;
+        }
+    }
 }
 
 /// Who may free a named cave. Scripts reuse names such as `newmem`, so a name
@@ -56,6 +97,8 @@ impl CaveOwner {
 pub(crate) struct NamedAllocations {
     active: BTreeMap<(CaveOwner, String), RemoteAllocation>,
     freed: BTreeSet<(CaveOwner, String)>,
+    /// Bytes replaced by each script that is still enabled, by address.
+    hooks: BTreeMap<(CaveOwner, u64), Vec<u8>>,
 }
 
 impl NamedAllocations {
@@ -207,7 +250,7 @@ pub(super) fn map_ptrace_error(err: cheat_star_ptrace::PtraceError) -> anyhow::E
 }
 
 impl Session {
-    fn require_code_patch(&self, policy: WritePolicy) -> Result<()> {
+    pub(super) fn require_code_patch(&self, policy: WritePolicy) -> Result<()> {
         ensure!(self.mode == AccessMode::ReadWrite, AccessError::ReadOnly);
         ensure!(
             policy == WritePolicy::CodePatch,
@@ -216,7 +259,13 @@ impl Session {
         Ok(())
     }
 
-    fn invalidate_watch_maps(&self) {
+    pub(super) fn lock_budget(&self) -> std::sync::MutexGuard<'_, RemoteAllocBudget> {
+        self.remote_allocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(super) fn invalidate_watch_maps(&self) {
         if let Ok(mut guard) = self.watch_maps.lock() {
             *guard = None;
         }
@@ -263,9 +312,22 @@ impl Session {
         self.process.check()?;
 
         #[cfg(target_os = "linux")]
-        let address =
-            cheat_star_ptrace::remote_mmap(self.process.pid, size, near, prot.to_ptrace())
+        let address = if matches!(self.pointer_width(), Ok(4)) {
+            let address = self.allocate_32(size, policy)?;
+            if prot != RemoteProt::ReadWriteExec {
+                cheat_star_ptrace::remote_mprotect(
+                    self.process.pid,
+                    address,
+                    size,
+                    prot.to_ptrace(),
+                )
                 .map_err(map_ptrace_error)?;
+            }
+            address
+        } else {
+            cheat_star_ptrace::remote_mmap(self.process.pid, size, near, prot.to_ptrace())
+                .map_err(map_ptrace_error)?
+        };
         #[cfg(not(target_os = "linux"))]
         let address: u64 = {
             let _ = (near, prot);
@@ -321,10 +383,15 @@ impl Session {
                 })?,
         };
         self.process.check()?;
+        self.wait_for_threads(address, address.saturating_add(resolved_size as u64))?;
 
         #[cfg(target_os = "linux")]
-        cheat_star_ptrace::remote_munmap(self.process.pid, address, resolved_size)
-            .map_err(map_ptrace_error)?;
+        let recycled = self.recycle_region(address, resolved_size, policy)?;
+        #[cfg(target_os = "linux")]
+        if !recycled {
+            cheat_star_ptrace::remote_munmap(self.process.pid, address, resolved_size)
+                .map_err(map_ptrace_error)?;
+        }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = resolved_size;
@@ -335,11 +402,12 @@ impl Session {
         }
 
         self.invalidate_watch_maps();
-        self.remote_allocations
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .active
-            .remove(&address);
+        {
+            let mut budget = self.lock_budget();
+            budget.active.remove(&address);
+            #[cfg(target_os = "linux")]
+            budget.release_region(address);
+        }
         let mut named = self.lock_named();
         let pruned: Vec<_> = named
             .active
@@ -548,13 +616,11 @@ impl Session {
     /// Follow table records whose keys changed, as when a copy is saved.
     #[cfg(feature = "gui")]
     pub fn rekey_caves(&self, keys: &BTreeMap<usize, usize>) {
-        let rename = |(owner, name): (CaveOwner, String)| match owner {
-            CaveOwner::Record(old) => (
-                CaveOwner::Record(keys.get(&old).copied().unwrap_or(old)),
-                name,
-            ),
-            _ => (owner, name),
+        let owner = |owner| match owner {
+            CaveOwner::Record(old) => CaveOwner::Record(keys.get(&old).copied().unwrap_or(old)),
+            _ => owner,
         };
+        let rename = |(old, name): (CaveOwner, String)| (owner(old), name);
         let mut named = self.lock_named();
         named.active = std::mem::take(&mut named.active)
             .into_iter()
@@ -564,6 +630,31 @@ impl Session {
             .into_iter()
             .map(rename)
             .collect();
+        named.hooks = std::mem::take(&mut named.hooks)
+            .into_iter()
+            .map(|((old, address), bytes)| ((owner(old), address), bytes))
+            .collect();
+    }
+
+    pub(crate) fn record_hooks(&self, owner: CaveOwner, patches: &[crate::compat::AaPatch]) {
+        let mut named = self.lock_named();
+        for patch in patches {
+            // Enabling twice must not mistake our own jump for the original.
+            let key = (owner, patch.address);
+            let original = || patch.original.clone();
+            named.hooks.entry(key).or_insert_with(original);
+        }
+    }
+
+    pub(crate) fn forget_hooks(&self, owner: CaveOwner, patches: &[crate::compat::AaPatch]) {
+        let mut named = self.lock_named();
+        for patch in patches {
+            named.hooks.remove(&(owner, patch.address));
+        }
+    }
+
+    pub(crate) fn hook_original(&self, owner: CaveOwner, address: u64) -> Option<Vec<u8>> {
+        self.lock_named().hooks.get(&(owner, address)).cloned()
     }
 
     /// The `globalalloc` cave called `name`.

@@ -1,13 +1,16 @@
 //! Bounded searches within a sparse MemoryImage. No process access.
 mod binary;
 mod floating;
+mod group;
 use super::{Filter, Kind, MemoryImage, Progress};
 use anyhow::{Context, Result, bail, ensure};
 use binary::Fields;
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 const MAX_HITS: usize = 16_384;
 const MAX_PATTERN: usize = 4096;
+/// Scan type of a group scan, as in CE.
+pub const GROUP: u8 = 14;
 
 fn flag(byte: u8) -> Result<u8> {
     match byte.to_ascii_uppercase() {
@@ -133,6 +136,7 @@ enum Test {
     Compare(u64, bool),
     Any,
     Changed(bool),
+    Group(Arc<group::Group>),
 }
 
 impl Request {
@@ -146,14 +150,21 @@ impl Request {
             5 => Some(Kind::F64),
             6 if !self.wide => Some(Kind::Utf8),
             6 | 7 => Some(Kind::Utf16),
-            8 => None,
+            8 | GROUP => None,
             _ => bail!("Unsupported offline scan type"),
         };
         if let Some(old) = previous {
             ensure!(
-                kind == old.kind && old.fields.is_none(),
+                kind == old.kind
+                    && old.fields.is_none()
+                    && old.group.is_some() == (self.vartype == GROUP),
                 "Scan type changed"
             );
+        }
+        if self.vartype == GROUP {
+            ensure!(self.option == 1, "Expected exact group scan");
+            let group = group::Group::parse(&self.low)?;
+            return Ok((None, group.block, Test::Group(Arc::new(group))));
         }
         if let Some(k @ (Kind::F32 | Kind::F64)) = kind {
             return Ok((
@@ -233,6 +244,20 @@ pub(super) struct ByteMatcher {
 }
 
 impl ByteMatcher {
+    fn group(&self) -> Option<&Arc<group::Group>> {
+        match &self.test {
+            Test::Group(group) => Some(group),
+            _ => None,
+        }
+    }
+
+    pub(super) fn format(&self, data: &[u8]) -> String {
+        match self.group() {
+            Some(group) => group.format(data),
+            None => format_bytes(self.kind, data),
+        }
+    }
+
     pub(super) fn accepts(&self, data: &[u8], old: &[u8]) -> bool {
         self.evaluate(data, old).0
     }
@@ -280,6 +305,11 @@ impl ByteMatcher {
                 if *greater { value > *n } else { value < *n }
             }
             Test::Any => true,
+            Test::Group(group) => {
+                let (found, cost) = group.evaluate(data);
+                inspected = cost;
+                found
+            }
             Test::Changed(changed) => (data != old) == *changed,
         };
         (found, 1 + inspected)
@@ -369,13 +399,17 @@ impl QueryPlan {
             "Reversed scan range"
         );
         let (required, excluded) = permissions(&request.flags)?;
-        let (stride, suffix) = alignment(request.mode, &request.param)?;
+        let (mut stride, mut suffix) = alignment(request.mode, &request.param)?;
         let matcher = if request.vartype == 9 {
             CompiledQuery::Bits(binary::BitMatcher::compile(request, previous)?)
         } else {
             let (kind, width, test) = request.predicate(previous)?;
             if let Some(old) = previous {
                 ensure!(width == old.width, "Scan width changed");
+            }
+            if let Test::Group(group) = &test {
+                // The command brings its own alignment.
+                (stride, suffix) = (group.stride, 0);
             }
             CompiledQuery::Bytes(ByteMatcher { kind, width, test })
         };
@@ -456,6 +490,7 @@ pub(crate) struct Results {
     pub(super) width: usize,
     samples: Vec<u8>,
     fields: Option<binary::Fields>,
+    pub(super) group: Option<Arc<group::Group>>,
 }
 impl Results {
     pub(super) fn for_plan(plan: &QueryPlan) -> Self {
@@ -471,12 +506,24 @@ impl Results {
                 }),
             ),
         };
+        let group = match &plan.matcher {
+            CompiledQuery::Bytes(m) => m.group().cloned(),
+            CompiledQuery::Bits(_) => None,
+        };
         Self {
             addresses: Vec::new(),
             samples: Vec::new(),
             kind,
             width,
             fields,
+            group,
+        }
+    }
+
+    fn format(&self, data: &[u8]) -> String {
+        match &self.group {
+            Some(group) => group.format(data),
+            None => format_bytes(self.kind, data),
         }
     }
 
@@ -526,7 +573,7 @@ impl Results {
             return f.value(image, at, index);
         }
         let data = image.bytes(at, self.width).context("Missing scan value")?;
-        Ok(format_bytes(self.kind, data))
+        Ok(self.format(data))
     }
 
     pub(crate) fn value_with(
@@ -542,7 +589,7 @@ impl Results {
             return f.value_with(at, index, read);
         }
         let data = read(at, self.width)?;
-        Ok(format_bytes(self.kind, &data))
+        Ok(self.format(&data))
     }
 }
 

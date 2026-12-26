@@ -4,6 +4,7 @@ mod flow;
 mod keyboard;
 mod pointers;
 mod range;
+mod speed;
 mod visible;
 use super::{ACCENT, AMBER, INK, MUTED, watch};
 use crate::desktop::i18n::tr;
@@ -11,6 +12,7 @@ use anyhow::{Context, Result};
 use cheat_star::Record;
 use cheat_star::scan::{
     AccessMode, Filter, Kind, Process, Progress, ScanOptions, Session, Snapshot, WatchAccess,
+    WritePolicy,
 };
 use eframe::egui::{self, Button, Color32, RichText, ScrollArea, TextEdit, Ui, vec2};
 use std::collections::{BTreeSet, VecDeque};
@@ -188,6 +190,7 @@ pub(super) struct Scanner {
     focus_process: bool,
     range: Option<range::RangeSearch>,
     pointers: pointers::PointerScanner,
+    speed: speed::Speed,
     last_check: Option<Instant>,
     checking: super::sampling::Pending<()>,
     estimating: super::sampling::Pending<u64>,
@@ -488,10 +491,12 @@ impl Scanner {
         let Some((process, mode)) = self.switching.clone() else {
             return;
         };
-        let Some(result) = self
-            .attaching
-            .poll(ctx, || move || process.attach_mode(mode))
-        else {
+        let Some(result) = self.attaching.poll(ctx, || {
+            move || {
+                let session = process.attach_mode(mode)?;
+                Ok(session.with_write_policy(WritePolicy::PrivateWritable))
+            }
+        }) else {
             ctx.request_repaint_after(Duration::from_millis(50));
             return;
         };
@@ -755,7 +760,7 @@ impl Scanner {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(!self.busy(), Button::new(tr("Range scan")))
-                        .on_hover_text("AOB · UTF · Float · Bits · Ctrl+R")
+                        .on_hover_text("AOB · UTF · Float · Bits · Group · Ctrl+R")
                         .clicked()
                     {
                         self.range = Some(Default::default());
@@ -766,6 +771,13 @@ impl Scanner {
                             .clicked()
                     {
                         self.pointers.open();
+                    }
+                    if let Some(session) = &self.session {
+                        self.speed.draw(
+                            ui,
+                            session,
+                            self.job.is_none() && self.switching.is_none(),
+                        );
                     }
                 });
                 if let Some(err) = &self.error {

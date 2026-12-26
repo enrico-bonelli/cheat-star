@@ -33,6 +33,8 @@ Cheat Star lets you inspect, edit, and run Cheat Engine XML tables (`.CT`) nativ
 - **Hardware Watchpoints (`DR0–DR3` — "Find what writes / accesses"):** Up to 4 simultaneous hardware watchpoints across all threads (`PTRACE_SEIZE` + `PTRACE_O_TRACECLONE` + `PTRACE_O_TRACEEXEC` + `PTRACE_LISTEN`), per-hit `CS` 32/64-bit trap-RIP decoding, register inspector, and 1-click jump to Disassembly.
 
 ### Auto Assembler, Code Caves & Persistent Lua 5.3
+- **Group scan and speedhack:** Finds several neighbouring values with Cheat Engine's group syntax. Changes the game speed under Wine and Proton, 32-bit and 64-bit.
+- **Windows of Lua tables:** Forms that a table creates with `createForm` open as real windows.
 - **Multi-pass Auto Assembler engine:** Supports `define`, `aobscan`/`aobscanmodule`, `assert`, `readmem`, `reassemble`, `label`, `registersymbol`/`unregistersymbol`, embedded `{$lua}`→AA splicing, and `alloc`/`globalalloc`/`dealloc` code caves (±2 GiB near-allocation via `MAP_FIXED_NOREPLACE`) with side-effect-free dry runs (`autoAssembleCheck`), RIP-guarded patching, and automatic rollback on failure.
 - **Persistent live Lua 5.3 VM:** Desktop `.CT` script toggles (`[ENABLE]`/`[DISABLE]`, `moActivateChildrenAsWell`, `moDeactivateChildrenAsWell`, `moHideChildren`, `moAlwaysHideChildren` with reverse-order rollback) run on a persistent sandboxed Lua 5.3 VM (`64 MiB` cap, configurable timeout, built-in native API profiler) preserving globals, `<LuaScript>` state, real-time `createTimer` callbacks, interactive `inputQuery`/`messageDialog`/`showSelectionList` modals, and clipboard bridging across toggles.
 - **Broad CE Lua API compatibility:** Includes `*ByteTable*` conversions, global bitwise helpers (`bAnd`–`bNot`), `patchCode`, `compareExchangeInteger`, `fullAccess`, `allocateMemory`/`deAlloc`, `pause`/`unpause`, `getPreviousOpcode`, `registerCustomTypeAutoAssembler` (static `iced-x86` validation + safe emulation without native host code execution), and `debug_setBreakpoint` (`DR0–DR3`).
@@ -46,12 +48,12 @@ Cheat Star lets you inspect, edit, and run Cheat Engine XML tables (`.CT`) nativ
 | **Native Linux x86_64** | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **Wine x64** (`wine-11.x`) | ✅ | ✅ | ✅ | ✅ *(1)* | ✅ |
 | **Proton x64** (`Experimental`) | ✅ | ✅ | ✅ | ✅ *(1)* | ✅ |
-| **Wine32 WoW64** (`x86`) | ✅ *(2)* | ✅ *(2)* | ✅ | ⚠️ `Unsupported` *(3)* | ✅ *(4)* |
-| **Proton32 WoW64** (`x86`) | ✅ *(2)* | ✅ *(2)* | ✅ | ⚠️ `Unsupported` *(3)* | ✅ *(4)* |
+| **Wine32 WoW64** (`x86`) | ✅ *(2)* | ✅ *(2)* | ✅ | ✅ *(3)* | ✅ *(4)* |
+| **Proton32 WoW64** (`x86`) | ✅ *(2)* | ✅ *(2)* | ✅ | ✅ *(3)* | ✅ *(4)* |
 
 1. Uses 64-bit thread selection (`CS == 0x33`), Linux 6.4+ Syscall User Dispatch save/restore (`PTRACE_GET_SUD`/`PTRACE_SET_SUD`), and `MAP_FIXED_NOREPLACE` over free `/proc/<pid>/maps` gaps.
 2. Under `kernel.yama.ptrace_scope = 1`, launching via `--launch` enables Linux `PR_SET_CHILD_SUBREAPER` (safe `rustix`, zero `unsafe`) so WoW64 re-parented descendants remain under Cheat Star's process subtree.
-3. Wine32 pre-reserves `< 2 GiB` with `PROT_NONE`, and Proton32 uses the 32-bit `i386-unix` loader (`CS == 0x23`); remote `mmap` cleanly returns `AccessError::Unsupported` without touching Wine reservations, while RIP-guarded `patchCode` / `guarded_code_patch` remains available.
+3. In 32-bit games every `jmp` reaches every address, but some games may use all 4 GiB (`LARGEADDRESSAWARE`, and every game under Proton). Some Wine versions reserve that space and give the game an address there without checking that it is still free, which would overwrite the cave. A game thread therefore allocates the cave itself with `NtAllocateVirtualMemory`. `dealloc` empties the cave and keeps it for the next `alloc`; the memory returns to the system when the game ends. If the game is paused or does not answer within a second, the cave comes from unused space above 2 GiB instead, without Wine knowing. Proton32 threads (`CS == 0x23`) are served through `int 0x80`.
 4. Per-hit `CS` register inspection (`0x23` vs `0x33`) selects 32-bit or 64-bit `iced-x86` decoding automatically.
 
 ---
@@ -62,15 +64,15 @@ Cheat Star lets you inspect, edit, and run Cheat Engine XML tables (`.CT`) nativ
 Download the latest `Cheat_Star-*-x86_64.AppImage` (linked against Debian 12 `GLIBC_2.36` ceiling) and run:
 
 ```sh
-chmod +x Cheat_Star-0.8.1-x86_64.AppImage
-./Cheat_Star-0.8.1-x86_64.AppImage
+chmod +x Cheat_Star-0.8.3-x86_64.AppImage
+./Cheat_Star-0.8.3-x86_64.AppImage
 ```
 
 Optional desktop menu integration:
 
 ```sh
-./Cheat_Star-0.8.1-x86_64.AppImage --install-desktop
-./Cheat_Star-0.8.1-x86_64.AppImage --uninstall-desktop
+./Cheat_Star-0.8.3-x86_64.AppImage --install-desktop
+./Cheat_Star-0.8.3-x86_64.AppImage --uninstall-desktop
 ```
 
 See [RELEASE.md](RELEASE.md) for checksum verification and clean-room build details.
@@ -167,10 +169,10 @@ cargo run --locked --example check -- examples/tour.CT
 
 ## Security Model & Current Scope
 
-- **Explicit opt-in:** Opening a `.CT` file never executes Lua or Auto Assembler. Live sessions default to `ReadOnly`; memory writes default to `WritePolicy::PrivateData` (`rw-p`), and code patching/allocation requires `WritePolicy::CodePatch`.
+- **Explicit opt-in:** Opening a `.CT` file never executes Lua or Auto Assembler. Live sessions default to `ReadOnly`; memory writes default to `WritePolicy::PrivateData` (`rw-p`). The desktop also writes to private memory that is both writable and executable (`rwxp`), which is where old games keep their data under Wine. Code patching/allocation requires `WritePolicy::CodePatch`.
 - **Sandboxed Lua 5.3:** Arbitrary OS/filesystem/code-execution APIs (`io`, `os.execute`, `loadfile`/`dofile`, `shellExecute`, `getFileList`, `writeRegionToFile`, `executeCodeEx`) are intentionally excluded. `load()` is restricted to text chunks inside the sandboxed `_ENV`, and memory/instruction/wall-clock limits are enforced.
 - **No Yama bypass:** Cheat Star respects Linux `kernel.yama.ptrace_scope` and same-user ownership; `PR_SET_CHILD_SUBREAPER` only keeps descendants spawned via `--launch` within Cheat Star's own process tree.
-- **Out of scope for 0.8.x:** Binary/encrypted `.CETRAINER` tables, speedhack, and Mono/.NET data collectors (`mono_*`).
+- **Out of scope for 0.8.x:** Binary/encrypted `.CETRAINER` tables and Mono/.NET data collectors (`mono_*`).
 
 ---
 

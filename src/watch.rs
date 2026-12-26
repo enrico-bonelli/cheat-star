@@ -27,10 +27,11 @@ pub struct Watches {
     session: Weak<Session>,
     process: Option<Process>,
     items: BTreeMap<usize, Item>,
+    /// Rows on screen, sampled without being asked for.
+    seen: BTreeMap<usize, Item>,
     freezer: Option<Arc<Freezer>>,
     freeze_error: Option<String>,
     edit_key: Option<usize>,
-    focus_edit: Option<usize>,
     edit_value: String,
     write_error: Option<String>,
     // Manual bindings are independent of symbols published by a running script.
@@ -55,7 +56,6 @@ impl Watches {
             }
             self.freeze_error = None;
             self.write_error = None;
-            self.focus_edit = None;
             let same_process =
                 self.process.is_some() && self.process.as_ref() == session.map(|s| s.process());
             if same_process {
@@ -85,6 +85,39 @@ impl Watches {
             );
             self.pending.invalidate();
             self.last = None;
+        }
+    }
+
+    /// Follow the rows on screen, so that a table shows its values at once.
+    pub fn show(&mut self, ctx: &egui::Context, table: &Table, rows: &[usize]) {
+        if !self.connected() {
+            self.seen.clear();
+            return;
+        }
+        let mut old = std::mem::take(&mut self.seen);
+        let mut changed = false;
+        for &index in rows {
+            if self.items.contains_key(&index) {
+                continue;
+            }
+            let Ok(plan) = table.watch(index) else {
+                continue;
+            };
+            let item = old.remove(&index).filter(|item| item.plan == plan);
+            changed |= item.is_none();
+            let item = item.unwrap_or(Item {
+                plan,
+                automatic: true,
+                reading: None,
+            });
+            self.seen.insert(index, item);
+        }
+        if changed || !old.is_empty() {
+            self.pending.invalidate();
+        }
+        if changed {
+            self.last = None;
+            ctx.request_repaint();
         }
     }
 
@@ -319,8 +352,19 @@ impl Watches {
         self.last = None;
     }
 
+    fn sample(&self, index: usize) -> Option<&Option<anyhow::Result<Reading>>> {
+        let item = self.items.get(&index).or_else(|| self.seen.get(&index))?;
+        Some(&item.reading)
+    }
+
+    /// Why the value of a row cannot be read.
+    pub fn failure(&self, index: usize) -> Option<String> {
+        let err = self.sample(index)?.as_ref()?.as_ref().err()?;
+        Some(crate::desktop::i18n::engine(err))
+    }
+
     pub fn reading(&self, index: usize) -> Option<&Reading> {
-        self.items.get(&index)?.reading.as_ref()?.as_ref().ok()
+        self.sample(index)?.as_ref()?.as_ref().ok()
     }
 
     pub fn value(&self, index: usize) -> Option<&str> {
@@ -332,7 +376,7 @@ impl Watches {
     }
 
     pub fn status_text(&self, index: usize) -> Option<&'static str> {
-        match self.items.get(&index)?.reading.as_ref() {
+        match self.sample(index)?.as_ref() {
             None => Some("…"),
             Some(Err(_)) => Some(tr("Unavailable")),
             Some(Ok(_)) => None,
@@ -374,7 +418,7 @@ impl Watches {
         let Some(session) = self.session.upgrade() else {
             return;
         };
-        if self.items.is_empty() {
+        if self.items.is_empty() && self.seen.is_empty() {
             return;
         }
         if let Some(t) = self.last
@@ -385,7 +429,8 @@ impl Watches {
             return;
         }
         let Some(result) = self.pending.poll(ui.ctx(), || {
-            let plans: Vec<_> = self.items.values().map(|item| item.plan.clone()).collect();
+            let items = self.items.values().chain(self.seen.values());
+            let plans: Vec<_> = items.map(|item| item.plan.clone()).collect();
             let symbols = Self::display_symbols(&self.script_symbols, &self.symbols);
             move || session.observe(&plans.iter().collect::<Vec<_>>(), &symbols)
         }) else {
@@ -393,7 +438,8 @@ impl Watches {
         };
         match result {
             Ok(values) => {
-                for (item, value) in self.items.values_mut().zip(values) {
+                let items = self.items.values_mut().chain(self.seen.values_mut());
+                for (item, value) in items.zip(values) {
                     item.reading = Some(value);
                 }
                 self.error = None;
@@ -402,6 +448,8 @@ impl Watches {
             }
             Err(err) => {
                 self.items.clear();
+                self.seen.clear();
+                self.last = Some(Instant::now());
                 self.unfreeze_all();
                 let err = crate::desktop::i18n::engine(&err);
                 self.error = Some(localized_format!(
@@ -480,22 +528,15 @@ impl Watches {
     }
 
     pub fn sample_editable_now(&self, plan: &Watch) -> Option<String> {
-        let session = self.session.upgrade()?;
-        let symbols = self.effective_symbols();
-        let readings = session.observe(&[plan], &symbols).ok()?;
-        readings
-            .into_iter()
-            .next()?
-            .ok()
-            .map(|reading| reading.editable)
+        self.read_now(plan).ok()
     }
 
-    pub fn request_edit(&mut self, key: usize) -> bool {
-        if self.session.upgrade().is_some_and(|s| s.is_writable()) {
-            self.focus_edit = Some(key);
-            return true;
-        }
-        false
+    /// Read a value that can be written back, or say why that is impossible.
+    pub fn read_now(&self, plan: &Watch) -> anyhow::Result<String> {
+        let session = self.session.upgrade().context("Disconnected")?;
+        let symbols = self.effective_symbols();
+        let reading = session.observe(&[plan], &symbols)?.pop();
+        Ok(reading.context("Disconnected")??.editable)
     }
 
     pub fn menu(
@@ -509,10 +550,6 @@ impl Watches {
         let writable = session.is_writable();
         if ui.button(tr("Change value")).clicked() {
             ui.close();
-            if writable {
-                self.request_edit(key);
-                return None;
-            }
             return Some(MenuRequest::Edit(key));
         }
         if self.toggle_button(ui, index, address.clone()) {
@@ -620,8 +657,8 @@ impl Watches {
     }
 
     fn reading_details(&self, ui: &mut Ui, index: usize) {
-        if let Some(item) = self.items.get(&index) {
-            match &item.reading {
+        if let Some(reading) = self.sample(index) {
+            match reading {
                 Some(Ok(r)) => {
                     resolved_address(ui, r.location);
                 }
@@ -672,8 +709,7 @@ impl Watches {
                     .on_hover_text(value);
                 }
             });
-            let focus = self.focus_edit.take() == Some(key) && writable;
-            if focus || self.edit_key != Some(key) {
+            if self.edit_key != Some(key) {
                 self.edit_key = Some(key);
                 self.edit_value = self
                     .frozen_value(key)
@@ -755,10 +791,6 @@ impl Watches {
                     } else {
                         tr("Choose a value from the dropdown list")
                     });
-                if focus && text_editable {
-                    input.scroll_to_me(Some(egui::Align::Center));
-                    crate::desktop::focus_text(&input, &self.edit_value);
-                }
                 let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let can_write = text_editable && !self.edit_value.is_empty();
                 let write_hint = if !writable {

@@ -746,8 +746,9 @@ fn writable_toggle_live_edit_and_freeze_in_headless_gui() {
         app.doc.as_ref().unwrap().table.entries[0].description.value,
         "Score"
     );
-    shortcut(&ctx, &mut app, Key::A, Modifiers::COMMAND);
-    frame(&ctx, &mut app, vec![Event::Text("654321".into())]);
+    shortcut(&ctx, &mut app, Key::Escape, Modifiers::NONE);
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.doc.as_ref().unwrap().batch_edit.is_none());
 
     // Freeze via Inspector button, verify frozen badge & status bar controls.
     click(&ctx, &mut app, "Freeze");
@@ -1582,4 +1583,126 @@ fn delete_saved_entry_and_undo_work_from_gui() {
     frame(&ctx, &mut app, vec![]);
     assert_eq!(app.doc.as_ref().unwrap().table.entries.len(), initial_len);
     assert!(!app.doc.as_ref().unwrap().table.changed());
+}
+
+/// Pointer entries of an original table: their values appear at once, and a
+/// double-click asks for a new one or says why there is none.
+#[test]
+#[cfg(target_os = "linux")]
+fn table_values_appear_at_once_and_double_click_asks_for_a_new_one() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+        sync::atomic::{AtomicI32, AtomicUsize},
+        time::Duration,
+    };
+    if std::env::var_os("CHEAT_STAR_GUI_POINTER_FIXTURE").is_some() {
+        let value = AtomicI32::new(77);
+        let pointer = AtomicUsize::new(value.as_ptr() as usize);
+        let null = AtomicUsize::new(0);
+        println!(
+            "\nready {:X} {:X} {:X}",
+            value.as_ptr() as usize,
+            pointer.as_ptr() as usize,
+            null.as_ptr() as usize
+        );
+        let _ = std::io::stdin().lock().lines().next();
+        std::hint::black_box((&value, &pointer, &null));
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "desktop::tests::table_values_appear_at_once_and_double_click_asks_for_a_new_one",
+            "--nocapture",
+        ])
+        .env("CHEAT_STAR_GUI_POINTER_FIXTURE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(Result::unwrap)
+        .find_map(|line| line.strip_prefix("ready ").map(str::to_owned))
+        .unwrap();
+    let words: Vec<_> = ready.split(' ').collect();
+    let [value, pointer, null] = words[..] else {
+        panic!("{ready}");
+    };
+    let process = cheat_star::scan::Process::by_pid(child.id()).unwrap();
+    // Wine makes the data of old games executable.
+    process
+        .attach_writable_with_policy(cheat_star::scan::WritePolicy::CodePatch)
+        .unwrap()
+        .protect_memory(
+            u64::from_str_radix(value, 16).unwrap() & !0xFFF,
+            4096,
+            cheat_star::scan::RemoteProt::ReadWriteExec,
+        )
+        .unwrap();
+    let entry = |id: u32, name: &str, address: &str| {
+        format!(
+            r#"<CheatEntry><ID>{id}</ID><Description>"{name}"</Description><VariableType>4 Bytes</VariableType><Address>{address}</Address><Offsets><Offset>0</Offset></Offsets></CheatEntry>"#
+        )
+    };
+    let xml = format!(
+        "<CheatTable><CheatEntries>{}{}</CheatEntries></CheatTable>",
+        entry(1, "Health", pointer),
+        entry(2, "Experience", null)
+    );
+    let ctx = Context::default();
+    style(&ctx);
+    let mut app = App::default();
+    app.scanner.hidden = true;
+    app.doc = Some(Editor::new(Table::parse(xml).unwrap(), None));
+    frame(&ctx, &mut app, vec![]);
+    app.scanner.session = Some(std::sync::Arc::new(process.attach().unwrap()));
+    let wait = |app: &mut App, text: &str| {
+        for _ in 0..400 {
+            if let Some(at) = label(&frame(&ctx, app, vec![]), text) {
+                return at;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("{text} not shown");
+    };
+    let double_click = |app: &mut App, at: Pos2| {
+        // Not a triple click together with the one before. Time advances by 1/60 s
+        // in each frame.
+        for _ in 0..45 {
+            frame(&ctx, app, vec![]);
+        }
+        for _ in 0..2 {
+            click_at(&ctx, app, at, egui::PointerButton::Primary, Modifiers::NONE);
+        }
+        frame(&ctx, app, vec![]);
+    };
+    let value = wait(&mut app, "77");
+    let unavailable = wait(&mut app, "Unavailable");
+
+    // Read-only: ask for permission, then for the value.
+    double_click(&mut app, value);
+    click(&ctx, &mut app, "Enable writes & edit");
+    wait(&mut app, "Change value");
+    frame(&ctx, &mut app, vec![Event::Text("1234".into())]);
+    click(&ctx, &mut app, "Apply");
+    wait(&mut app, "1234");
+    assert!(app.doc.as_ref().unwrap().batch_edit.is_none());
+
+    // Already writable: ask at once, and accept Enter.
+    double_click(&mut app, value);
+    frame(&ctx, &mut app, vec![Event::Text("55".into())]);
+    assert!(app.doc.as_ref().unwrap().batch_edit.is_some());
+    shortcut(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+    wait(&mut app, "55");
+
+    // The pointer leads nowhere: the dialog opens and gives the reason.
+    double_click(&mut app, unavailable);
+    let out = frame(&ctx, &mut app, vec![]);
+    assert!(label(&out, "Change value").is_some());
+    let null = format!("Null pointer at {null}");
+    assert!(label(&out, &null).is_some());
+    child.kill().unwrap();
+    child.wait().unwrap();
 }

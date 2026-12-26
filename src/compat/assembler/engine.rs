@@ -26,6 +26,7 @@ const MAX_DEFINES: usize = 256;
 const MAX_DEFINE_DEPTH: usize = 16;
 const MAX_PATCHES: usize = 1024;
 const MAX_TOTAL_PATCH_BYTES: usize = 256 * 1024;
+const MAX_THREADS: usize = 16;
 const MAX_READMEM_BYTES: usize = 4096;
 
 /// One contiguous byte patch produced by the Auto Assembler engine.
@@ -131,6 +132,17 @@ pub trait AaBackend {
         false
     }
 
+    /// Remember the bytes that `[ENABLE]` replaced outside its own caves.
+    fn record_hooks(&mut self, _patches: &[AaPatch]) {}
+
+    /// Forget them once `[DISABLE]` has restored the target.
+    fn forget_hooks(&mut self, _patches: &[AaPatch]) {}
+
+    /// The bytes that this script's `[ENABLE]` replaced at `address`.
+    fn hook_original(&self, _address: u64) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Apply target code patches (RIP-guarded Stop-All on live `WritePolicy::CodePatch`,
     /// or sequential writes with rollback on other backends).
     fn apply_code_patches(
@@ -164,6 +176,16 @@ pub trait AaBackend {
         _first_line: usize,
     ) -> Result<Option<String>> {
         bail!("Embedded {{$lua}} block requires a Lua runtime")
+    }
+
+    /// Run the command of a `luacall(...)` line, or only check its syntax.
+    fn call_lua(&mut self, _command: &str, _line: usize, _run: bool) -> Result<()> {
+        bail!("luacall requires a Lua runtime")
+    }
+
+    /// Start the code at `address` on a new thread of the target.
+    fn start_thread(&mut self, _address: u64) -> Result<()> {
+        Err(AccessError::Unsupported("createThread requires a live game".into()).into())
     }
 }
 
@@ -868,6 +890,8 @@ struct CompiledPlan {
     pending_deallocs: Vec<(String, u64, usize)>,
     /// Names in `newly_allocated` that came from `globalalloc`.
     shared: BTreeSet<String>,
+    /// Addresses of `createthread`, in script order.
+    threads: Vec<u64>,
 }
 
 fn parse_alloc_size(text: &str) -> Result<usize> {
@@ -979,12 +1003,23 @@ fn compile_plan_inner(
     let mut pending_deallocs: Vec<(String, u64, usize)> = Vec::new();
     let mut shared: BTreeSet<String> = BTreeSet::new();
     let mut asserts: Vec<AssertCheck> = Vec::new();
+    let mut thread_lines: Vec<(usize, String)> = Vec::new();
     let mut blocks: Vec<OriginBlock> = Vec::new();
 
     for entry in lines {
         backend.check_progress()?;
         let line_no = entry.line;
         let mut text = entry.text.as_str().trim();
+
+        // Before labels: a Lua command may contain colons.
+        if let Some((op, command)) = split_directive(text)
+            && op.eq_ignore_ascii_case("luacall")
+        {
+            backend
+                .call_lua(command, line_no, !dry_run)
+                .with_context(|| format!("Line {line_no}: luacall"))?;
+            continue;
+        }
 
         // Handle optional `origin:` or `label:` prefix (possibly with a statement after `:`).
         if let Some((prefix, rest)) = split_origin_line(text) {
@@ -1123,6 +1158,24 @@ fn compile_plan_inner(
                             }
                         }
                     }
+                    continue;
+                }
+                "createthread" => {
+                    ensure!(
+                        !args.is_empty(),
+                        "Line {line_no}: createthread expects (address)"
+                    );
+                    if !dry_run {
+                        ensure!(backend.is_writable(), AccessError::ReadOnly);
+                    }
+                    backend
+                        .check_remote_alloc()
+                        .with_context(|| format!("Line {line_no}: createthread({args})"))?;
+                    ensure!(
+                        thread_lines.len() < MAX_THREADS,
+                        "Line {line_no}: too many threads (max {MAX_THREADS})"
+                    );
+                    thread_lines.push((line_no, args.to_owned()));
                     continue;
                 }
                 "aobscan" => {
@@ -1449,6 +1502,14 @@ fn compile_plan_inner(
         registered.insert(name, addr);
     }
 
+    // Labels are placed by now, so threads may start at any of them.
+    let mut threads = Vec::with_capacity(thread_lines.len());
+    for (line_no, target) in thread_lines {
+        let address = resolve_address_expr(&target, &known_symbols, backend)
+            .with_context(|| format!("Line {line_no}: createthread({target})"))?;
+        threads.push(address);
+    }
+
     let result = AaResult {
         patches,
         registered,
@@ -1464,6 +1525,7 @@ fn compile_plan_inner(
         newly_allocated: std::mem::take(newly_allocated),
         pending_deallocs,
         shared,
+        threads,
     })
 }
 
@@ -1624,6 +1686,58 @@ pub fn check_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) 
     }
 }
 
+/// Keep `[DISABLE]` from writing past the bytes that `[ENABLE]` replaced.
+///
+/// Old tables restore instructions by text that assemblers now encode longer,
+/// such as `add [esi+1c],ff` (once -1 in one byte, today 255 in four). The
+/// surplus would destroy the instructions that follow and crash the target.
+fn limit_to_hooks(backend: &dyn AaBackend, patches: &mut [AaPatch]) {
+    for patch in patches {
+        let Some(replaced) = backend.hook_original(patch.address) else {
+            continue;
+        };
+        let len = replaced.len();
+        if patch.bytes.len() > len && patch.bytes[len..] != patch.original[len..] {
+            patch.bytes = replaced;
+            patch.original.truncate(len);
+        }
+    }
+}
+
+/// Restore the target after an `[ENABLE]` whose thread could not start.
+fn undo_enable(
+    backend: &mut dyn AaBackend,
+    patches: &[AaPatch],
+    caves: &[(String, u64, usize)],
+    cause: anyhow::Error,
+) -> anyhow::Error {
+    let in_cave = |p: &AaPatch| {
+        caves
+            .iter()
+            .any(|&(_, base, size)| (base..base.saturating_add(size as u64)).contains(&p.address))
+    };
+    let restore: Vec<_> = patches
+        .iter()
+        .filter(|p| !in_cave(p))
+        .map(|p| AaPatch {
+            address: p.address,
+            original: p.bytes.clone(),
+            bytes: p.original.clone(),
+        })
+        .collect();
+    let guarded: Vec<_> = restore
+        .iter()
+        .map(|p| (p.address, p.address.saturating_add(p.bytes.len() as u64)))
+        .collect();
+    if let Err(err) = backend.apply_code_patches(&restore, &guarded) {
+        // The hooks still lead into the caves, so those must stay.
+        return cause.context(format!("The script is still active, undo failed: {err:#}"));
+    }
+    backend.forget_hooks(&restore);
+    deallocate_caves_best_effort(backend, caves);
+    cause
+}
+
 /// Preflight the complete batch, then apply in safe order:
 /// - `[ENABLE]`: write newly allocated code caves FIRST, then apply target hook
 ///   patches via `apply_code_patches` (RIP-guarded on live `CodePatch`). On any
@@ -1637,7 +1751,11 @@ pub fn run_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) ->
         newly_allocated,
         pending_deallocs,
         shared,
+        threads,
     } = compiled;
+    if !enable {
+        limit_to_hooks(backend, &mut result.patches);
+    }
 
     let apply_outcome: Result<()> = (|| {
         if !result.patches.is_empty() {
@@ -1680,6 +1798,11 @@ pub fn run_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) ->
                     .map(|p| (p.address, p.address.saturating_add(p.bytes.len() as u64)))
                     .collect();
                 backend.apply_code_patches(&target_patches, &guarded_ranges)?;
+                if enable {
+                    backend.record_hooks(&target_patches);
+                } else {
+                    backend.forget_hooks(&target_patches);
+                }
             }
         }
         Ok(())
@@ -1692,7 +1815,20 @@ pub fn run_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) ->
         return Err(err);
     }
 
-    // 3. Record newly allocated caves on the backend so a future [DISABLE] can free them.
+    // 3. Start threads once all their code is in place. Until one runs, the
+    // whole script can still be undone.
+    for (index, &address) in threads.iter().enumerate() {
+        let started = backend
+            .start_thread(address)
+            .with_context(|| format!("createThread at {address:X}"));
+        let Err(err) = started else { continue };
+        if index > 0 || !enable {
+            return Err(err);
+        }
+        return Err(undo_enable(backend, &result.patches, &newly_allocated, err));
+    }
+
+    // 4. Record newly allocated caves on the backend so a future [DISABLE] can free them.
     for (name, addr, size) in &newly_allocated {
         if shared.contains(name) {
             backend.record_shared_allocation(name, *addr, *size);
@@ -1701,7 +1837,7 @@ pub fn run_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) ->
         }
     }
 
-    // 4. Execute dealloc() AFTER hook bytes have been restored.
+    // 5. Execute dealloc() AFTER hook bytes have been restored.
     for (name, addr, size) in pending_deallocs {
         backend.deallocate(addr, size)?;
         backend.remove_named_allocation(&name);
@@ -1926,6 +2062,9 @@ impl AaBackend for SessionBackend<'_> {
         );
         Ok(())
     }
+    fn start_thread(&mut self, address: u64) -> Result<()> {
+        self.session.start_thread_with_policy(address, self.policy)
+    }
     fn allocate(&mut self, size: usize, near: Option<u64>) -> Result<u64> {
         self.session
             .allocate_memory_with_policy(size, near, RemoteProt::ReadWriteExec, self.policy)
@@ -1958,6 +2097,15 @@ impl AaBackend for SessionBackend<'_> {
     fn record_shared_allocation(&mut self, name: &str, address: u64, size: usize) {
         self.session
             .record_named_allocation(CaveOwner::Shared, name, address, size);
+    }
+    fn record_hooks(&mut self, patches: &[AaPatch]) {
+        self.session.record_hooks(self.owner, patches);
+    }
+    fn forget_hooks(&mut self, patches: &[AaPatch]) {
+        self.session.forget_hooks(self.owner, patches);
+    }
+    fn hook_original(&self, address: u64) -> Option<Vec<u8>> {
+        self.session.hook_original(self.owner, address)
     }
     fn was_named_allocation_freed(&self, name: &str) -> bool {
         self.session.was_named_allocation_freed(self.owner, name)

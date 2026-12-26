@@ -534,7 +534,7 @@ impl App {
                         doc.selected = Some(idx);
                         doc.organization.reset_selection();
                         doc.show_lua = false;
-                        doc.watches.request_edit(key);
+                        doc.open_batch_edit(vec![key]);
                         ctx.request_repaint();
                     }
                 }
@@ -1210,7 +1210,11 @@ impl App {
                 } else if std::mem::take(&mut doc.request_allow_scripts) {
                     pending_consent = Some(ConsentAction::Scripts { toggle_key: None });
                 } else if let Some(key) = doc.request_value_edit.take() {
-                    pending_consent = Some(ConsentAction::EditTableValue { key });
+                    if doc.watches.writable() {
+                        doc.open_batch_edit(vec![key]);
+                    } else {
+                        pending_consent = Some(ConsentAction::EditTableValue { key });
+                    }
                 } else if let Some(key) = doc.request_value_freeze.take() {
                     pending_consent = Some(ConsentAction::FreezeTableValue { key });
                 } else if let Some(keys) = doc.request_batch_edit.take() {
@@ -1348,6 +1352,10 @@ impl App {
                 }
             }
         }
+        // Always: a window that is not drawn in one pass would close.
+        if let Some(doc) = &mut self.doc {
+            doc.scripts.draw_windows(&ctx);
+        }
         if self.pending.is_none()
             && self.consent.is_none()
             && self.draft.is_none()
@@ -1366,11 +1374,11 @@ impl App {
         self.settings_ui(&ctx);
         self.project_ui(&ctx);
         self.library_ui(&ctx);
-        if self.pending.is_none()
-            && self.consent.is_none()
-            && let Some(record) = self.scanner.range_dialog(&ctx)
-        {
-            self.transfer(vec![record]);
+        if self.pending.is_none() && self.consent.is_none() {
+            let records = self.scanner.range_dialog(&ctx);
+            if !records.is_empty() {
+                self.transfer(records);
+            }
         }
         if self.pending.is_none()
             && self.consent.is_none()
@@ -1441,6 +1449,8 @@ struct Editor {
 
 #[path = "desktop/editor.rs"]
 mod editor;
+#[path = "desktop/forms.rs"]
+mod forms;
 #[path = "desktop/scripts.rs"]
 mod scripts;
 #[cfg(test)]

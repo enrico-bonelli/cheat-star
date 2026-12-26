@@ -6,6 +6,7 @@
 //! on disconnect, process switch, read-only downgrade, or table reload.
 mod background;
 mod profiler;
+use crate::desktop::forms::Windows;
 use crate::desktop::{ACCENT, AMBER, MUTED, TEXT, focus_text, primary};
 use crate::desktop::{i18n::tr, settings::LuaTimeout};
 use anyhow::{Context as _, Result, ensure};
@@ -427,6 +428,7 @@ pub(super) struct ScriptRunner {
     session_cancel: Arc<AtomicBool>,
     ui_rx: Option<UiPromptReceiver>,
     active_modal: Option<ActiveUiModal>,
+    windows: Windows,
     lua_log: VecDeque<String>,
     timer_error: Option<String>,
     profiler: profiler::ProfilePanel,
@@ -1054,6 +1056,12 @@ impl ScriptRunner {
         }
 
         changed
+    }
+
+    /// Show the windows that scripts created with `createForm`.
+    pub(super) fn draw_windows(&mut self, ctx: &Context) {
+        let host = self.ui_rx.as_ref().map(|rx| Arc::clone(rx.forms()));
+        self.windows.draw(ctx, host.as_ref());
     }
 
     /// Render any active interactive Lua modal (`inputQuery`, `messageDialog`,

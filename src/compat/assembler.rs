@@ -42,6 +42,11 @@ impl Comments {
     fn strip(&mut self, line: &str, out: &mut String) {
         out.clear();
         let mut rest = line;
+        // `;` starts an assembly comment, but separates Lua statements.
+        let lua = line
+            .trim_start()
+            .get(..7)
+            .is_some_and(|word| word.eq_ignore_ascii_case("luacall"));
         while !rest.is_empty() {
             if let Some(end) = self.end {
                 let Some((_, tail)) = rest.split_once(end) else {
@@ -55,8 +60,13 @@ impl Comments {
             let n = rest.find(['/', '{', ';', '"', '\'']).unwrap_or(rest.len());
             out.push_str(&rest[..n]);
             rest = &rest[n..];
-            if rest.is_empty() || rest.starts_with("//") || rest.starts_with(';') {
+            if rest.is_empty() || rest.starts_with("//") || !lua && rest.starts_with(';') {
                 break;
+            }
+            if let Some(tail) = rest.strip_prefix(';') {
+                out.push(';');
+                rest = tail;
+                continue;
             }
             if let Some(tail) = rest.strip_prefix("/*") {
                 self.end = Some("*/");
@@ -157,7 +167,8 @@ impl Script {
         Self::walk(source, budget, entry, index_lua, |_| {}).0
     }
 
-    /// Return `true` when `source` contains any `{$lua}` block outside comments.
+    /// Return `true` when `source` contains any `{$lua}` block or
+    /// `luacall` outside comments.
     pub fn has_lua(source: &str) -> bool {
         let mut budget = 0;
         Self::walk(source, &mut budget, 0, &mut Default::default(), |_| {})
@@ -261,6 +272,7 @@ impl Script {
                 continue;
             };
             let command = command.trim_end();
+            script.lua |= command.eq_ignore_ascii_case("luacall");
             let global = command.eq_ignore_ascii_case("globalalloc");
             let relevant = if disabling {
                 command.eq_ignore_ascii_case("unregistersymbol")

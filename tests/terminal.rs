@@ -11,6 +11,19 @@ struct Interactive {
 }
 
 impl Interactive {
+    /// Find the score of a fixture that has only just been launched. Its data
+    /// may not be mapped yet, so an empty first scan is repeated.
+    fn first_score(&mut self) -> Value {
+        for _ in 0..50 {
+            let first = self.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+            if first["count"].as_u64().is_some_and(|n| n >= 1) {
+                return first;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the launched fixture never showed its score");
+    }
+
     fn start(mut command: Command) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
@@ -253,8 +266,7 @@ fn cli_launch_defaults_to_read_only_and_rejects_writes() {
     assert_eq!(status["writable"], false);
     let child_pid = status["pid"].as_u64().unwrap() as u32;
 
-    let first = session.call(json!({"op":"first","kind":"I32","value":"713942875"}));
-    assert!(first["count"].as_u64().unwrap() >= 1);
+    let first = session.first_score();
     let addr = first["rows"][0]["address"].as_u64().unwrap();
     let added = session.call(json!({"op":"add","row":0,"name":"Score"}));
     assert_eq!(added["entry"], 0);
@@ -290,8 +302,7 @@ fn cli_launch_allow_write_modifies_address_hex_and_entry_and_reaps_child() {
     assert_eq!(status["writable"], true);
     let child_pid = status["pid"].as_u64().unwrap() as u32;
 
-    let first = session.call(json!({"op":"first","kind":"I32","value":"713942875"}));
-    assert!(first["count"].as_u64().unwrap() >= 1);
+    let first = session.first_score();
     let addr = first["rows"][0]["address"].as_u64().unwrap();
     let added = session.call(json!({"op":"add","row":0,"name":"Score"}));
     assert_eq!(added["entry"], 0);

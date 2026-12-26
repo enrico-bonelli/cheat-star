@@ -8,7 +8,7 @@ local env = {
   syntaxcheck = false,
   vtByte = 0, vtWord = 1, vtDword = 2, vtQword = 3, vtSingle = 4,
   vtDouble = 5, vtString = 6, vtUnicodeString = 7, vtByteArray = 8, vtBinary = 9,
-  vtAutoAssembler = 11, vtPointer = 12, vtCustom = 13, vtCodePageString = 16,
+  vtAutoAssembler = 11, vtPointer = 12, vtCustom = 13, vtGrouped = 14, vtCodePageString = 16,
   bptExecute = 0, bptAccess = 1, bptWrite = 2,
   bpmInt3 = 0, bpmDebugRegister = 1, bpmException = 2,
   process = host.processName,
@@ -474,6 +474,15 @@ if host.width then
     end
     return false, err
   end
+end
+
+if host.setSpeed then
+  env.speedhack_setSpeed = function(speed)
+    speed = tonumber(speed)
+    if not speed then error('Expected a speed', 2) end
+    host.setSpeed(speed)
+  end
+  env.speedhack_getSpeed = function() return host.getSpeed() end
 end
 
 if host.allocateMemory then
@@ -961,10 +970,15 @@ invoke = function(owner, callback, sender, event)
 end
 readValue, writeCustom = custom(host,env,proxy,method,scope,invoke)
 streams(host,env,method)
-local virtuals, timerOwner, finish = virtual(host, method, stringList, scope, invoke)
+local virtuals, timerOwner, finish, forms = virtual(host, method, stringList, scope, invoke)
 local keys = hotkeys(virtuals, host, env, clock, method, scope, invoke)
 local dispatch, pump, pumpLive, resetTimers = timers(env, clock, method, scope, invoke, timerOwner, keys, host)
-virtuals.processMessages = pump
+-- Windows stay usable while a script works, even inside another callback.
+virtuals.processMessages = function()
+  local errors = forms.service()
+  if #errors > 0 then error(errors[1], 0) end
+  return pump()
+end
 host.virtuals = {}
 for name, value in pairs(virtuals) do
   env[name] = value
@@ -1350,8 +1364,11 @@ if host.persistentLive then
     end,
     pumpTimers = function()
       scope.failure, scope.failure_err = nil, nil
-      return pumpLive()
+      local errors = forms.service()
+      for _, message in ipairs(pumpLive()) do errors[#errors+1] = message end
+      return errors
     end,
+    publishForms = forms.publish,
     clearFailure = function()
       scope.failure, scope.failure_err = nil, nil
       resetTimers()

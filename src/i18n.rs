@@ -210,6 +210,14 @@ pub fn tr(s: &str) -> &str {
         "Too many long text matches to keep. Choose a more specific string." => {
             "Troppi risultati lunghi da conservare. Scegli una sequenza più specifica."
         }
+        "Values that lie next to each other in memory, as type:value.\n1 2 4 8 = integers · F D = floats · S SU = text · W = skip bytes\nR = range (4R:1-50) · P = add only these to the table (4P:100)\nBA:4 = alignment · BS:64 = block size · OOO: = any order" => {
+            "Valori vicini in memoria, come tipo:valore.\n1 2 4 8 = interi · F D = decimali · S SU = testo · W = salta byte\nR = intervallo (4R:1-50) · P = aggiungi solo questi alla tabella (4P:100)\nBA:4 = allineamento · BS:64 = dimensione del blocco · OOO: = ordine qualsiasi"
+        }
+        "Speed" => "Velocità",
+        "Speed of the game's clocks" => "Velocità degli orologi del gioco",
+        "Enable writes to change the speed of the game." => {
+            "Abilita le scritture per cambiare la velocità del gioco."
+        }
         "Range scan" => "Ricerca per intervallo",
         "Pointer scan" => "Scansione puntatori",
         "Pointer scanner" => "Scanner puntatori",

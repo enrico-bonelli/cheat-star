@@ -2,7 +2,7 @@
 //! Never expose a process handle to Lua or reuse another PID's hits.
 use super::{
     AccessError, MAX_HITS, MemoryImage, Process, Progress, Region, Session, Source,
-    offline::{Budget, CompiledQuery, Criteria, QueryPlan, Request, Results, format_bytes},
+    offline::{Budget, CompiledQuery, Criteria, QueryPlan, Request, Results},
 };
 use anyhow::{Context, Result, ensure};
 use std::{io::ErrorKind, ops::Range, sync::atomic::Ordering::Relaxed};
@@ -410,7 +410,7 @@ fn query_live_with_limits(
                                 let cand = off + rel;
                                 let slice = &sub_data[cand..cand + width];
                                 if matcher.accepts(slice, &[]) {
-                                    let value = format_bytes(matcher.kind, slice);
+                                    let value = matcher.format(slice);
                                     check_hit_cap(
                                         prior.addresses.len(),
                                         width,
@@ -445,7 +445,7 @@ fn query_live_with_limits(
                                 let pos = (at - sub_base) as usize;
                                 let slice = &sub_data[pos..pos + width];
                                 if matcher.accepts(slice, &[]) {
-                                    let value = format_bytes(matcher.kind, slice);
+                                    let value = matcher.format(slice);
                                     check_hit_cap(
                                         prior.addresses.len(),
                                         width,
@@ -588,7 +588,7 @@ fn refine_live(
                             let data = &buf[pos..pos + width];
                             let prev = &old_samples[k * width..(k + 1) * width];
                             if matcher.accepts(data, prev) {
-                                let value = format_bytes(matcher.kind, data);
+                                let value = matcher.format(data);
                                 check_hit_cap(
                                     prior.addresses.len(),
                                     width,
@@ -902,6 +902,28 @@ impl Matches {
             kind,
             bytes,
         })
+    }
+
+    /// What to add to the table for a result: its address, or the picked
+    /// values of a group.
+    pub fn live_addresses(&self, index: usize) -> Vec<crate::Address> {
+        let Some(address) = self.live_address(index) else {
+            return Vec::new();
+        };
+        let Some(group) = &self.prior.group else {
+            return vec![address];
+        };
+        let width = self.prior.width;
+        let data = &self.prior.samples()[index * width..(index + 1) * width];
+        group
+            .picked(data)
+            .into_iter()
+            .map(|(offset, kind, bytes)| crate::Address {
+                location: address.location + offset as u64,
+                kind,
+                bytes,
+            })
+            .collect()
     }
 
     pub(crate) fn len(&self) -> usize {

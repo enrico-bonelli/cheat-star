@@ -7,14 +7,14 @@
 Per avviare la versione portatile, apri un terminale nella cartella del pacchetto. Se hai scaricato entrambi gli archivi e `SHA256SUMS`, verifica i file con `sha256sum -c SHA256SUMS`.
 
 ```sh
-chmod +x Cheat_Star-0.8.1-x86_64.AppImage
-./Cheat_Star-0.8.1-x86_64.AppImage --appimage-extract-and-run
+chmod +x Cheat_Star-0.8.3-x86_64.AppImage
+./Cheat_Star-0.8.3-x86_64.AppImage --appimage-extract-and-run
 ```
 
 Con FUSE puoi anche eseguire il file direttamente. Per aggiungere **Cheat Star** al menu delle applicazioni usa il comando seguente. Installa una copia locale che funziona anche se sposti l’AppImage.
 
 ```sh
-./Cheat_Star-0.8.1-x86_64.AppImage --appimage-extract-and-run --install-desktop
+./Cheat_Star-0.8.3-x86_64.AppImage --appimage-extract-and-run --install-desktop
 ```
 
 Ripeti il comando per aggiornare la copia. Per rimuoverla sostituisci `--install-desktop` con `--uninstall-desktop`. Le preferenze e le tabelle restano sul disco.
@@ -69,7 +69,7 @@ Dopo una scansione, la colonna **Attuale** rilegge una volta al secondo le righe
    - Passa il puntatore sulla riga per leggere l’istruzione completa. Il disassemblatore attraversa le regioni leggibili contigue e si ferma al primo intervallo inaccessibile. Una riga `db` rossa indica un byte non valido (`valid: false` in JSONL). Non puoi sostituirlo con NOP. Le istruzioni incomplete alla fine della lettura vengono omesse.
    - **Pagina prima** torna all’inizio di una pagina già decodificata. **Indietro** resta disponibile anche se la lettura fallisce. **Modifica valore** nello scanner apre il campo del valore in modalità **Esadecimale**.
    - Prima della scrittura, il visualizzatore ricontrolla i byte selezionati. Se sono cambiati, aggiorna la vista e chiede di selezionare di nuovo l’istruzione. Il controllo non è atomico. La pausa sospende solo il campionamento e il processo può ancora modificare la memoria.
-7. Fai doppio clic nella colonna **Valore** della tabella o scegli **Modifica valore** / **Blocca valore** dal menu contestuale (confermando le scritture nella finestra rapida se la sessione è in sola lettura). Puoi modificare e bloccare anche voci basate su simboli registrati dagli script (incluse le cave allocate da `alloc`/`globalalloc`), righe **Array di byte**, **Binario** e **Puntatore**, nonché valori da **menu a tendina** (`DropDownList` / `DropDownListLink`). Selezionando più righe (`Ctrl+clic`, `Maiusc+clic`, `Ctrl+A`) puoi modificare, bloccare, sbloccare, monitorare o eliminare tutte le voci selezionate insieme (con annullamento `Ctrl+Z` anche per le voci già salvate).
+7. I valori delle righe visibili compaiono da soli appena colleghi il gioco. Se leggi **Non disponibile**, passa il puntatore sulla riga per vederne il motivo. Fai doppio clic nella colonna **Valore** della tabella o scegli **Modifica valore** dal menu contestuale per aprire la finestra del nuovo valore, con l’opzione **Blocca valore** (confermando le scritture nella finestra rapida se la sessione è in sola lettura). Puoi modificare e bloccare anche voci basate su simboli registrati dagli script (incluse le cave allocate da `alloc`/`globalalloc`), righe **Array di byte**, **Binario** e **Puntatore**, nonché valori da **menu a tendina** (`DropDownList` / `DropDownListLink`). Selezionando più righe (`Ctrl+clic`, `Maiusc+clic`, `Ctrl+A`) puoi modificare, bloccare, sbloccare, monitorare o eliminare tutte le voci selezionate insieme (con annullamento `Ctrl+Z` anche per le voci già salvate).
 8. **Editor script, Dissezione strutture e Scorciatoie globali:**
    - Scegli **Modifica script** (`Ctrl+E` su uno script), **Organizza → Nuovo script** oppure **Modifica Table Lua** per aprire l’editor ridimensionabile con validazione sintattica e salvataggio XML senza perdita.
    - Dal menu contestuale di una riga risolta o dal Browser memoria, scegli **Disseziona struttura** per ispezionare strutture live (riconoscimento automatico tipi, espansione puntatori fino a 4 livelli, confronto fino a 4 indirizzi affiancati, modifica inline e aggiunta diretta di campi o catene di puntatori alla tabella).
@@ -180,7 +180,7 @@ Per `--run-lua` e per il comando JSONL `run_lua` puoi impostare `CHEAT_STAR_LUA_
 
 - `cheat-star --check-lua tabella.CT` compila lo script della tabella e ogni blocco `{$lua}` senza eseguirli. Il rapporto JSON indica anche le voci miste con Auto Assembler. Le righe degli errori partono da 1 nel campo XML decodificato. La compilazione verifica solo la sintassi.
 - `cheat-star --audit-lua tabella.CT` conta le chiamate globali dirette senza eseguire il codice. Il JSON mostra per ogni nome fino a cinque esempi con ID, fase e riga. Con più file, ad esempio `cheat-star --audit-lua *.ct`, ordina i nomi non risolti per numero di chiamate e indica quante tabelle li usano. Ogni file viene analizzato separatamente. La presenza di una funzione non garantisce che l’intero script funzioni.
-- La categoria `virtual` distingue le API simulate. `virtual_calls` conta i punti di chiamata che le usano. I controlli Lua, gli appunti e i percorsi dei dialoghi restano nella sessione. Le finestre non appaiono sul desktop.
+- La categoria `virtual` distingue le API simulate. `virtual_calls` conta i punti di chiamata che le usano. I controlli Lua, gli appunti e i percorsi dei dialoghi restano nella sessione. Nelle esecuzioni offline le finestre non appaiono. Con un processo collegato, invece, l’app apre le finestre create dalla tabella con `createForm`.
 - Per provare le hotkey Lua usa `cheat-star --run-lua tabella.CT --responses tasti.json --advance-ms 20`. Con `{"keys":[{"at_ms":5,"key":116,"down":true},{"at_ms":20,"key":116,"down":false}]}` il motore preme F5 al millisecondo 5 e lo rilascia al 20. Il tempo parte dopo l’attivazione della voce. A parità di tempo vengono prima i tasti in ordine di file, poi i timer. La tastiera resta interna alla sessione. Il motore non legge né invia input al desktop o al gioco.
 - `createHotkey` associa una funzione a una combinazione da uno a cinque tasti. La disattivazione della voce rimuove le sue associazioni. `processMessages()` esegue i timer già scaduti senza avanzare il tempo. `HotkeyCount` e `Hotkey[i].Keys` permettono di consultare le combinazioni salvate nelle voci XML. Per impostazione predefinita le azioni XML restano inattive.
 - `cheat-star --check-hotkeys tabella.CT` controlla ogni voce con hotkey, senza eseguire Lua. Il rapporto JSON mostra descrizione, selettore, requisiti e impedimenti per voce. Per distinguere ID duplicati usa il selettore restituito, ad esempio `41@2` per l’ID 41 alla terza posizione della tabella. L’indice parte da zero, comprende gruppi e figli e segue l’ordine originale della sessione. Funziona per la voce principale, `--allow-record` e `--allow-hotkey`. Rigenera i selettori dopo un riordino salvato.
@@ -294,3 +294,8 @@ Cargo compila [cheat-star-fixture](tests/fixtures/scan_target.rs), incluso nei s
 `READ score` restituisce il valore decimale. `SET score 40`, `INC`, `DEC` e `TOUCH` cambiano il punteggio nel figlio. `REPOINT` alterna la destinazione della catena di puntatori tra `score` e `reserve`. `QUIT` chiude il processo. I comandi di modifica rispondono con `OK` o `ERR`.
 
 Le sessioni aprono il processo in sola lettura per impostazione predefinita; le scritture live e il blocco dei valori richiedono l’attivazione esplicita (il pulsante **Abilita scritture** nell’interfaccia desktop oppure `--allow-write` con `--pid` o `--launch` da terminale, limitati per impostazione predefinita alle mappature private non eseguibili `rw-p`). Se Linux impedisce al test di leggere la memoria del proprio figlio tramite `/proc`, la verifica segnala un errore.
+
+## Velocità del gioco e ricerca di gruppo
+
+- **Velocità** nella ricerca valori accelera o rallenta gli orologi del gioco (da 0 a 1000×). Funziona con i giochi Windows a 64 e 32 bit sotto Wine e Proton e richiede le scritture abilitate. In Lua usa `speedhack_setSpeed(2)`. I giochi che misurano il tempo in altro modo, per esempio con `rdtsc`, non reagiscono. Riporta la velocità a 1 prima di scollegarti. Non usarla nei giochi online.
+- **Ricerca per intervallo → Gruppo** trova più valori vicini, con la sintassi di Cheat Engine, per esempio `4:100 F:1.5 W:8 2R:1-50`. La tabella completa dei simboli è in [GUIDE.md](GUIDE.md#group-scan).

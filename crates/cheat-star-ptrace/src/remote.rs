@@ -264,6 +264,34 @@ pub fn find_nearby_map_gaps(
     find_nearby_map_gaps_bounded(maps_text, target, size, page_size, max_addr, max_candidates)
 }
 
+/// Preferred location for memory used by 32-bit code. Every address below 4 GiB
+/// is reachable there because `rel32` wraps, and Windows programs rarely, if
+/// ever, get memory this high from Wine.
+const HIGH_32: u64 = 0xE000_0000;
+const HIGH_32_START: u64 = 0x8000_0000;
+const HIGH_32_END: u64 = 0xFFF0_0000;
+
+/// Finds room for a 32-bit allocation inside address space that Wine's WoW64
+/// loader reserved above 2 GiB (`---p`, anonymous) and does not use.
+fn find_reserved_32(maps_text: &str, size: u64, page_size: u64) -> Option<u64> {
+    reserved_32(maps_text)
+        .filter(|&(start, end)| end - start >= size)
+        .map(|(start, end)| (HIGH_32 & !(page_size - 1)).clamp(start, end - size))
+        .min_by_key(|addr| addr.abs_diff(HIGH_32))
+}
+
+fn reserved_32(maps_text: &str) -> impl Iterator<Item = (u64, u64)> + '_ {
+    maps_text.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let (start, end) = fields.next()?.split_once('-')?;
+        let start = u64::from_str_radix(start, 16).ok()?.max(HIGH_32_START);
+        let end = u64::from_str_radix(end, 16).ok()?.min(HIGH_32_END);
+        let anonymous =
+            fields.next()? == "---p" && fields.nth(2)? == "0" && fields.next().is_none();
+        (anonymous && start < end).then_some((start, end))
+    })
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
     use std::cell::Cell;
@@ -273,8 +301,9 @@ mod imp {
     use crate::error::PtraceError;
     use crate::lock::PidGuard;
     use crate::remote::{
-        CodePatch, MAX_REMOTE_SIZE, MemProt, find_nearby_map_gaps, find_nearby_map_gaps_bounded,
-        is_wine_process, is_within_rel32_range,
+        CodePatch, HIGH_32, HIGH_32_END, HIGH_32_START, MAX_REMOTE_SIZE, MemProt, THREAD_RUNNING,
+        THREAD_STARTED, find_nearby_map_gaps, find_nearby_map_gaps_bounded, find_reserved_32,
+        is_wine_process, is_within_rel32_range, reserved_32,
     };
     use crate::sys::{
         self, SudConfig, WaitOutcome, await_stop, pending_delivery_signal, ptrace_cont,
@@ -288,9 +317,11 @@ mod imp {
     const MAX_THREADS: usize = 65_536;
     const MAX_GAP_ATTEMPTS: usize = 8;
     const CS_X86_64: u64 = 0x33;
+    const CS_I386: u64 = 0x23;
     const WINE_WOW64_LIMIT: u64 = 0x1_0000_0000;
     const WINE_WOW64_MAX_ADDR: u64 = 0x7FFE_0000;
     const SYSCALL_INT3_BYTES: u64 = 0x00cc_050f; // `syscall; int3` (0f 05 cc)
+    const INT80_INT3_BYTES: u64 = 0x00cc_80cd; // `int 0x80; int3` (cd 80 cc)
     const SYSCALL_INT3_MASK: u64 = 0x00ff_ffff;
 
     fn prot_to_libc(prot: MemProt) -> u64 {
@@ -391,6 +422,8 @@ mod imp {
     #[derive(Clone, Copy)]
     struct ThreadSlot<'a> {
         tid: u32,
+        /// Stopped in 32-bit code, where only `int 0x80` is available.
+        compat: bool,
         stopped: &'a Cell<bool>,
         delivery_signal: &'a Cell<libc::c_int>,
     }
@@ -540,32 +573,46 @@ mod imp {
         /// (`CS == 0x33`), preferring `leader` and falling back to the first
         /// stopped worker with `CS == 0x33`.
         fn select_x64_thread(&self) -> Result<ThreadSlot<'_>, PtraceError> {
-            if self.leader_seized && self.leader_stopped.get() {
-                let regs = ptrace_getregs(self.leader)?;
-                if regs.cs == CS_X86_64 {
-                    return Ok(ThreadSlot {
-                        tid: self.leader,
-                        stopped: &self.leader_stopped,
-                        delivery_signal: &self.leader_delivery_signal,
-                    });
+            self.find_thread(CS_X86_64)?.ok_or_else(|| {
+                PtraceError::Unsupported(
+                    "target process has no 64-bit (CS=0x33) thread for x86-64 remote syscalls"
+                        .into(),
+                )
+            })
+        }
+
+        /// A thread able to run syscalls on `[.., end)`. Threads in 32-bit code
+        /// only reach the first 4 GiB, which is all a 32-bit process has.
+        fn select_thread_for(&self, end: u64) -> Result<ThreadSlot<'_>, PtraceError> {
+            if end <= WINE_WOW64_LIMIT
+                && self.find_thread(CS_X86_64)?.is_none()
+                && let Some(thread) = self.find_thread(CS_I386)?
+            {
+                return Ok(thread);
+            }
+            self.select_x64_thread()
+        }
+
+        fn find_thread(&self, cs: u64) -> Result<Option<ThreadSlot<'_>>, PtraceError> {
+            let leader = (self.leader_seized && self.leader_stopped.get()).then_some(ThreadSlot {
+                tid: self.leader,
+                compat: cs == CS_I386,
+                stopped: &self.leader_stopped,
+                delivery_signal: &self.leader_delivery_signal,
+            });
+            let workers = self.workers.iter().filter(|w| w.stopped.get());
+            let workers = workers.map(|worker| ThreadSlot {
+                tid: worker.tid,
+                compat: cs == CS_I386,
+                stopped: &worker.stopped,
+                delivery_signal: &worker.delivery_signal,
+            });
+            for thread in leader.into_iter().chain(workers) {
+                if ptrace_getregs(thread.tid)?.cs == cs {
+                    return Ok(Some(thread));
                 }
             }
-            for worker in &self.workers {
-                if !worker.stopped.get() {
-                    continue;
-                }
-                let regs = ptrace_getregs(worker.tid)?;
-                if regs.cs == CS_X86_64 {
-                    return Ok(ThreadSlot {
-                        tid: worker.tid,
-                        stopped: &worker.stopped,
-                        delivery_signal: &worker.delivery_signal,
-                    });
-                }
-            }
-            Err(PtraceError::Unsupported(
-                "target process has no 64-bit (CS=0x33) thread for x86-64 remote syscalls".into(),
-            ))
+            Ok(None)
         }
 
         fn ensure_no_rip_in_ranges(&self, ranges: &[(u64, u64)]) -> Result<(), PtraceError> {
@@ -770,8 +817,27 @@ mod imp {
         }
     }
 
+    /// Translate the few memory syscalls used here to their `int 0x80` form.
+    fn i386_syscall(nr: i64, mut args: [u64; 6]) -> Result<(u64, [u64; 6]), PtraceError> {
+        let nr = match nr {
+            // `mmap2` takes the offset in pages. Only anonymous memory is mapped.
+            libc::SYS_mmap if args[5] == 0 => 192,
+            libc::SYS_munmap => 91,
+            libc::SYS_mprotect => 125,
+            _ => {
+                return Err(PtraceError::Unsupported(format!(
+                    "syscall {nr} has no 32-bit equivalent here"
+                )));
+            }
+        };
+        for arg in &mut args {
+            *arg &= 0xffff_ffff;
+        }
+        Ok((nr, args))
+    }
+
     /// RAII guard for injecting and running a single remote syscall on the
-    /// chosen stopped `CS == 0x33` thread while all other threads remain stopped.
+    /// chosen stopped thread while all other threads remain stopped.
     /// Unconditionally restores the saved 8 bytes at `inject_addr` (`rip & !7`)
     /// and `user_regs_struct`.
     struct SyscallGuard<'a> {
@@ -779,6 +845,8 @@ mod imp {
         thread: ThreadSlot<'a>,
         saved_regs: libc::user_regs_struct,
         inject_addr: u64,
+        /// Where the injected code stops at its own `int3`.
+        trap: u64,
         original_word: u64,
         code_patched: bool,
         regs_modified: bool,
@@ -804,34 +872,73 @@ mod imp {
                 thread,
                 saved_regs,
                 inject_addr,
+                trap: inject_addr + 3,
                 original_word,
                 code_patched: false,
                 regs_modified: false,
             };
 
-            let injected = (original_word & !SYSCALL_INT3_MASK) | SYSCALL_INT3_BYTES;
+            let code = if thread.compat {
+                INT80_INT3_BYTES
+            } else {
+                SYSCALL_INT3_BYTES
+            };
+            let injected = (original_word & !SYSCALL_INT3_MASK) | code;
             ptrace_poketext(thread.tid, inject_addr, injected)?;
             guard.code_patched = true;
 
             let mut regs = saved_regs;
             regs.rip = inject_addr;
-            regs.rax = nr as u64;
             regs.orig_rax = u64::MAX;
-            regs.rdi = args[0];
-            regs.rsi = args[1];
-            regs.rdx = args[2];
-            regs.r10 = args[3];
-            regs.r8 = args[4];
-            regs.r9 = args[5];
+            if thread.compat {
+                let (nr, args) = i386_syscall(nr, args)?;
+                regs.rax = nr;
+                regs.rbx = args[0];
+                regs.rcx = args[1];
+                regs.rdx = args[2];
+                regs.rsi = args[3];
+                regs.rdi = args[4];
+                regs.rbp = args[5];
+            } else {
+                regs.rax = nr as u64;
+                regs.rdi = args[0];
+                regs.rsi = args[1];
+                regs.rdx = args[2];
+                regs.r10 = args[3];
+                regs.r8 = args[4];
+                regs.r9 = args[5];
+            }
             ptrace_setregs(thread.tid, &regs)?;
             guard.regs_modified = true;
 
+            let raw_ret = guard.run_to_trap()?;
+
+            // Explicit restore so any restore error is surfaced immediately.
+            guard.restore()?;
+
+            // 32-bit results may lack a sign extension, or be valid addresses
+            // above 2 GiB. Only the last page holds error codes.
+            let raw_ret = match raw_ret as u32 {
+                _ if !thread.compat => raw_ret,
+                low if low > 0xffff_f000 => i64::from(low as i32),
+                low => i64::from(low),
+            };
+
+            if (-4095..0).contains(&raw_ret) {
+                Err(PtraceError::from_errno((-raw_ret) as i32))
+            } else {
+                Ok(raw_ret as u64)
+            }
+        }
+
+        /// Resume the thread until it reaches our `int3`, and return `rax`.
+        fn run_to_trap(&self) -> Result<i64, PtraceError> {
+            let thread = self.thread;
             ptrace_cont(thread.tid, 0)?;
             thread.stopped.set(false);
 
-            let expected_trap_rip = inject_addr + 3;
             let deadline = std::time::Instant::now() + STOP_TIMEOUT;
-            let raw_ret: i64 = loop {
+            loop {
                 match waitpid_tid_nohang(thread.tid)? {
                     WaitOutcome::StillRunning => {
                         if std::time::Instant::now() >= deadline {
@@ -844,8 +951,21 @@ mod imp {
                         thread.stopped.set(true);
                         let event = (status >> 16) & 0xffff;
                         let sig = libc::WSTOPSIG(status);
-                        if event == libc::PTRACE_EVENT_STOP && sig == libc::SIGTRAP {
-                            // Delayed PTRACE_INTERRUPT stop: resume to hit `syscall; int3`.
+                        let held = thread.delivery_signal.get();
+                        let pausing = event == 0
+                            && sys::is_group_stop_signal(sig)
+                            && (held == 0 || sys::is_group_stop_signal(held));
+                        if event == libc::PTRACE_EVENT_STOP || pausing {
+                            // Delayed PTRACE_INTERRUPT stop, or a pause of the game that
+                            // took or takes effect now: resume to hit `syscall; int3`.
+                            // The pause is passed on when detaching.
+                            let pause = pending_delivery_signal(status);
+                            if pause != 0 && held == 0 {
+                                thread.delivery_signal.set(pause);
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                return Err(PtraceError::Timeout);
+                            }
                             ptrace_cont(thread.tid, 0)?;
                             thread.stopped.set(false);
                             continue;
@@ -855,27 +975,30 @@ mod imp {
                             if sig_to_deliver != 0 && thread.delivery_signal.get() == 0 {
                                 thread.delivery_signal.set(sig_to_deliver);
                             }
+                            // The signal may have come between the system call and
+                            // `int3`. The call then took effect, unless the kernel
+                            // wants to repeat it (ERESTARTSYS and its variants).
+                            let regs = ptrace_getregs(thread.tid)?;
+                            let result = if thread.compat {
+                                i64::from(regs.rax as i32)
+                            } else {
+                                regs.rax as i64
+                            };
+                            if regs.rip == self.trap - 1 && !(-516..=-512).contains(&result) {
+                                return Ok(regs.rax as i64);
+                            }
                             return Err(PtraceError::from_errno(libc::EINTR));
                         }
                         let after = ptrace_getregs(thread.tid)?;
-                        if after.rip != expected_trap_rip {
+                        if after.rip != self.trap {
                             return Err(PtraceError::Io(std::io::Error::other(format!(
                                 "unexpected SIGTRAP RIP {:#x} during remote syscall (expected {:#x})",
-                                after.rip, expected_trap_rip
+                                after.rip, self.trap
                             ))));
                         }
-                        break after.rax as i64;
+                        return Ok(after.rax as i64);
                     }
                 }
-            };
-
-            // Explicit restore so any restore error is surfaced immediately.
-            guard.restore()?;
-
-            if (-4095..0).contains(&raw_ret) {
-                Err(PtraceError::from_errno((-raw_ret) as i32))
-            } else {
-                Ok(raw_ret as u64)
             }
         }
 
@@ -902,9 +1025,8 @@ mod imp {
                         // the tracee on detach.
                         let is_own_trap = event == 0
                             && sig == libc::SIGTRAP
-                            && ptrace_getregs(self.thread.tid).is_ok_and(|r| {
-                                r.rip >= self.inject_addr && r.rip <= self.inject_addr + 3
-                            });
+                            && ptrace_getregs(self.thread.tid)
+                                .is_ok_and(|r| r.rip >= self.inject_addr && r.rip <= self.trap);
                         if !is_own_trap && self.thread.delivery_signal.get() == 0 {
                             self.thread.delivery_signal.set(pending_delivery_signal(st));
                         }
@@ -1102,23 +1224,97 @@ mod imp {
         result
     }
 
+    pub(super) fn remote_mmap32(pid: u32, size: usize, prot: MemProt) -> Result<u64, PtraceError> {
+        validate_target_pid(pid)?;
+        let page = sys::page_size()?;
+        let aligned_size = validate_size_and_align(size, page)?;
+        let is_wine = is_wine_process(pid)?;
+
+        let stop = StopAllGuard::acquire(pid)?;
+        let thread = stop.select_thread_for(WINE_WOW64_LIMIT)?;
+        let maps_text = std::fs::read_to_string(format!("/proc/{pid}/maps"))
+            .map_err(PtraceError::from_proc_io)?;
+        let gaps = find_nearby_map_gaps_bounded(
+            &maps_text,
+            HIGH_32,
+            aligned_size,
+            page,
+            HIGH_32_END,
+            MAX_GAP_ATTEMPTS,
+        );
+        // Wine hands out free space below 2 GiB itself, so prefer its unused
+        // reservation above. No thread runs meanwhile, so `maps` stays true.
+        let (high, low): (Vec<u64>, Vec<u64>) = gaps.iter().partition(|&&a| a >= HIGH_32_START);
+        let reserved = is_wine
+            .then(|| find_reserved_32(&maps_text, aligned_size, page))
+            .flatten();
+
+        let mut sud = SudGuard::disable_if_active(thread)?;
+        let result = (|| -> Result<Option<u64>, PtraceError> {
+            let flags = prot_to_libc(prot);
+            if let Some(found) = try_mmap_gaps(&stop, thread, &sud, &high, aligned_size, flags)? {
+                return Ok(Some(found));
+            }
+            if let Some(address) = reserved {
+                return map_fixed(&stop, thread, &sud, address, aligned_size, flags, 0).map(Some);
+            }
+            try_mmap_gaps(&stop, thread, &sud, &low, aligned_size, flags)
+        })();
+        sud.restore()?;
+        result?.ok_or_else(|| PtraceError::from_errno(libc::ENOMEM))
+    }
+
+    /// Replace whatever is mapped at `address` with fresh anonymous memory.
+    fn map_fixed(
+        stop: &StopAllGuard,
+        thread: ThreadSlot<'_>,
+        sud: &SudGuard<'_>,
+        address: u64,
+        size: u64,
+        prot: u64,
+        extra_flags: libc::c_int,
+    ) -> Result<u64, PtraceError> {
+        let flags =
+            (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | extra_flags) as u64;
+        let args = [address, size, prot, flags, u64::MAX, 0];
+        SyscallGuard::execute(stop, thread, sud, libc::SYS_mmap, args)
+    }
+
     pub(super) fn remote_munmap(pid: u32, address: u64, size: usize) -> Result<(), PtraceError> {
         validate_target_pid(pid)?;
         let page = sys::page_size()?;
         let aligned_size = validate_page_aligned_range(address, size, page)?;
 
         let stop = StopAllGuard::acquire(pid)?;
-        let thread = stop.select_x64_thread()?;
-        stop.ensure_no_rip_in_ranges(&[(address, address + aligned_size)])?;
+        let end = address + aligned_size;
+        let thread = stop.select_thread_for(end)?;
+        stop.ensure_no_rip_in_ranges(&[(address, end)])?;
+
+        // Give the range back to Wine's reservation instead of leaving a hole
+        // that Wine still believes to own.
+        let reserved = address >= HIGH_32_START
+            && end <= HIGH_32_END
+            && is_wine_process(pid)?
+            && reserved_32(
+                &std::fs::read_to_string(format!("/proc/{pid}/maps"))
+                    .map_err(PtraceError::from_proc_io)?,
+            )
+            .next()
+            .is_some();
 
         let mut sud = SudGuard::disable_if_active(thread)?;
-        let res = SyscallGuard::execute(
-            &stop,
-            thread,
-            &sud,
-            libc::SYS_munmap,
-            [address, aligned_size, 0, 0, 0, 0],
-        );
+        let res = if reserved {
+            let (none, lazy) = (libc::PROT_NONE as u64, libc::MAP_NORESERVE);
+            map_fixed(&stop, thread, &sud, address, aligned_size, none, lazy)
+        } else {
+            SyscallGuard::execute(
+                &stop,
+                thread,
+                &sud,
+                libc::SYS_munmap,
+                [address, aligned_size, 0, 0, 0, 0],
+            )
+        };
         sud.restore()?;
         res.map(|_| ())
     }
@@ -1134,7 +1330,7 @@ mod imp {
         let aligned_size = validate_page_aligned_range(address, size, page)?;
 
         let stop = StopAllGuard::acquire(pid)?;
-        let thread = stop.select_x64_thread()?;
+        let thread = stop.select_thread_for(address + aligned_size)?;
         if !prot.exec {
             stop.ensure_no_rip_in_ranges(&[(address, address + aligned_size)])?;
         }
@@ -1148,6 +1344,119 @@ mod imp {
         );
         sud.restore()?;
         res.map(|_| ())
+    }
+
+    /// Offsets inside the memory block of a started thread.
+    const THREAD_MASK: u64 = 0xF0;
+    /// Thread storage: zeroed variables below, glibc's thread header above.
+    const THREAD_TLS: u64 = 0x8000;
+    const MIN_THREAD_BLOCK: usize = 0x1_0000;
+
+    /// The parent stops at `int3`; the child blocks all signals (the game's
+    /// handlers do not know this thread), calls `entry` and exits.
+    fn thread_code(entry: u64) -> Vec<u8> {
+        let mut code = vec![
+            0x0F, 0x05, // syscall (clone)
+            0x48, 0x85, 0xC0, // test rax,rax
+            0x74, 0x01, // jz child
+            0xCC, // int3
+            0xB8, 0x0E, 0, 0, 0, // child: mov eax,rt_sigprocmask
+            0x31, 0xFF, // xor edi,edi (SIG_BLOCK)
+            0x48, 0x8D, 0x35, 0, 0, 0, 0, // lea rsi,[mask]
+            0x31, 0xD2, // xor edx,edx
+            0x41, 0xBA, 0x08, 0, 0, 0, // mov r10d,8
+            0x0F, 0x05, // syscall
+            0x31, 0xC9, // xor ecx,ecx
+            0x48, 0xB8, // mov rax,entry
+        ];
+        let next = 22;
+        let mask = (THREAD_MASK as u32 - next).to_le_bytes();
+        code[18..22].copy_from_slice(&mask);
+        code.extend(entry.to_le_bytes());
+        code.extend([
+            0xFF, 0xD0, // call rax
+            0xB8, 0x3C, 0, 0, 0, // mov eax,exit
+            0x31, 0xFF, // xor edi,edi
+            0x0F, 0x05, // syscall
+        ]);
+        code.resize(THREAD_MASK as usize, 0xCC);
+        code.extend(u64::MAX.to_le_bytes());
+        code
+    }
+
+    pub(super) fn remote_start_thread(
+        pid: u32,
+        block: u64,
+        size: usize,
+        entry: u64,
+    ) -> Result<u64, PtraceError> {
+        validate_target_pid(pid)?;
+        let page = sys::page_size()?;
+        let size = validate_page_aligned_range(block, size, page)?;
+        if size < MIN_THREAD_BLOCK as u64 {
+            return Err(PtraceError::InvalidArgument(
+                "thread block is too small".into(),
+            ));
+        }
+        let stop = StopAllGuard::acquire(pid)?;
+        let thread = stop.select_x64_thread()?;
+        let tls = block + THREAD_TLS;
+        let running = block + THREAD_RUNNING;
+        for (at, word) in (block..).step_by(8).zip(thread_code(entry).chunks(8)) {
+            let word = word.try_into().expect("whole words");
+            ptrace_pokedata(thread.tid, at, u64::from_le_bytes(word))?;
+        }
+        // The thread header points at itself. The kernel replaces `running`
+        // with the thread's id, and clears it when the thread has gone.
+        for (at, word) in [(tls, tls), (tls + 0x10, tls), (running, 1)] {
+            ptrace_pokedata(thread.tid, at, word)?;
+        }
+
+        let mut sud = SudGuard::disable_if_active(thread)?;
+        let saved_regs = ptrace_getregs(thread.tid)?;
+        let mut guard = SyscallGuard {
+            stop: &stop,
+            thread,
+            saved_regs,
+            inject_addr: block,
+            trap: block + 8,
+            original_word: 0,
+            code_patched: false,
+            regs_modified: false,
+        };
+        let flags = libc::CLONE_VM
+            | libc::CLONE_FS
+            | libc::CLONE_FILES
+            | libc::CLONE_SIGHAND
+            | libc::CLONE_THREAD
+            | libc::CLONE_SYSVSEM
+            | libc::CLONE_SETTLS
+            | libc::CLONE_PARENT_SETTID
+            | libc::CLONE_CHILD_SETTID
+            | libc::CLONE_CHILD_CLEARTID;
+        let mut regs = saved_regs;
+        regs.rip = block;
+        regs.orig_rax = u64::MAX;
+        regs.rax = libc::SYS_clone as u64;
+        regs.rdi = flags as u64;
+        regs.rsi = block + size;
+        regs.rdx = block + THREAD_STARTED;
+        regs.r10 = running;
+        regs.r8 = tls;
+        ptrace_setregs(thread.tid, &regs)?;
+        guard.regs_modified = true;
+        let result = guard.run_to_trap();
+        guard.restore()?;
+        sud.restore()?;
+        // A signal can stop the parent after the system call but before `int3`.
+        let started = ptrace_peekdata(thread.tid, block + THREAD_STARTED)? as u32;
+        if result.is_err() && started != 0 {
+            return Ok(running);
+        }
+        match result? {
+            error @ -4095..0 => Err(PtraceError::from_errno(-error as i32)),
+            _ => Ok(running),
+        }
     }
 
     pub(super) fn guarded_code_patch(
@@ -1324,6 +1633,26 @@ pub fn remote_mmap(
     }
 }
 
+/// Allocates anonymous memory for a target running 32-bit code, whether a real
+/// 32-bit process or a 32-bit Windows program under Wine's WoW64.
+///
+/// The result is always below 4 GiB, where `rel32` jumps reach every address.
+/// Under Wine it may come from unused reserved address space above 2 GiB, to
+/// which [`remote_munmap`] returns it.
+pub fn remote_mmap32(pid: u32, size: usize, prot: MemProt) -> Result<u64, PtraceError> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        imp::remote_mmap32(pid, size, prot)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = (pid, size, prot);
+        Err(PtraceError::Unsupported(
+            "remote_mmap32 is only supported on Linux x86_64".into(),
+        ))
+    }
+}
+
 /// Unmaps `[address, address + aligned_size)` in target process `pid`.
 ///
 /// Validates page alignment of `address` and `1..=16 MiB` bounds on `size`.
@@ -1391,6 +1720,39 @@ pub fn guarded_code_patch(
         let _ = (pid, patches, guarded_ranges);
         Err(PtraceError::Unsupported(
             "guarded_code_patch is only supported on Linux x86_64".into(),
+        ))
+    }
+}
+
+/// Offset in the block of [`remote_start_thread`] of a 32-bit word that is not
+/// zero once the thread exists.
+pub const THREAD_STARTED: u64 = 0xF8;
+/// Offset of the 32-bit word that becomes zero when the thread has ended: `tid`
+/// in glibc's x86-64 `struct pthread`, which some of its locks compare.
+pub const THREAD_RUNNING: u64 = 0x8000 + 0x2D0;
+
+/// Run the 64-bit code at `entry` on a new thread of a native Linux process.
+///
+/// `block` is zeroed, page-aligned, readable, writable and executable memory
+/// of at least 64 KiB in the target. It holds the thread's stack and storage,
+/// and must stay mapped until the 32-bit word at the returned address is zero.
+/// After an error the thread may still exist: free the block only if the word
+/// at [`THREAD_STARTED`] is zero.
+pub fn remote_start_thread(
+    pid: u32,
+    block: u64,
+    size: usize,
+    entry: u64,
+) -> Result<u64, PtraceError> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        imp::remote_start_thread(pid, block, size, entry)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = (pid, block, size, entry);
+        Err(PtraceError::Unsupported(
+            "remote threads require Linux x86-64".into(),
         ))
     }
 }
@@ -1525,5 +1887,30 @@ mod tests {
             find_nearby_map_gaps_bounded(partial_maps, target, 0x2000, 0x1000, WOW64_MAX, 8);
         assert_eq!(partial, vec![0x0040_5000]);
         assert!(partial[0] + 0x2000 <= WOW64_MAX);
+    }
+
+    #[test]
+    fn reserved_space_above_2_gib_is_found_only_when_anonymous_and_inaccessible() {
+        let maps = "\
+00400000-00401000 r--p 00000000 00:2b 7 /tmp/game.exe
+00c6f000-7aae0000 ---p 00000000 00:00 0
+80000000-100000000 ---p 00000000 00:00 0
+";
+        assert_eq!(find_reserved_32(maps, 0x2000, 0x1000), Some(HIGH_32));
+        // A cave splits the reservation. The next one goes beside it.
+        let split = "\
+80000000-e0000000 ---p 00000000 00:00 0
+e0000000-e0001000 rwxp 00000000 00:00 0
+e0001000-100000000 ---p 00000000 00:00 0
+";
+        assert_eq!(find_reserved_32(split, 0x1000, 0x1000), Some(0xDFFF_F000));
+        let used = "\
+80000000-90000000 rw-p 00000000 00:00 0
+90000000-a0000000 ---p 00000000 00:2b 9 /tmp/guard
+a0000000-a0001000 ---p 00000000 00:00 0
+7fff00000000-7ffff0000000 ---p 00000000 00:00 0
+";
+        assert_eq!(find_reserved_32(used, 0x2000, 0x1000), None);
+        assert_eq!(find_reserved_32(used, 0x1000, 0x1000), Some(0xA000_0000));
     }
 }

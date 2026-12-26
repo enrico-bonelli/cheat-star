@@ -1,7 +1,8 @@
 //! Persistent live Lua 5.3 VM with real-time timer pumping and a UI-agnostic
 //! interactive dialog/clipboard bridge.
 use super::{
-    Backend, Fatal, MAX_SYMBOLS, WriteReport, check_fatal, clock, compile, environment,
+    Backend, Fatal, FormHost, MAX_SYMBOLS, WriteReport, check_fatal, clock, compile, environment,
+    forms,
     host::{HostContext, install_common_host},
     lookup, lua_error_is_read_only,
     profile::{HostApi, LuaProfile, LuaProfiles, NativeProfile, ThreadCpu, ms},
@@ -73,6 +74,11 @@ pub trait UiBridge: Send + Sync + 'static {
 
     /// Unblock any in-flight `prompt()` call immediately (called on VM shutdown).
     fn cancel(&self) {}
+
+    /// Where to show windows created by the script, if the frontend can.
+    fn forms(&self) -> Option<Arc<FormHost>> {
+        None
+    }
 }
 
 /// Closure adapter for [`UiBridge`], convenient in tests and custom hosts.
@@ -176,6 +182,7 @@ pub struct UiChannelBridge {
     shared: Arc<SharedChannelState>,
     on_prompt: Option<Box<dyn Fn() + Send + Sync>>,
     confirm_reads: bool,
+    forms: Arc<FormHost>,
 }
 
 impl UiChannelBridge {
@@ -239,15 +246,25 @@ impl UiBridge for UiChannelBridge {
     fn cancel(&self) {
         self.shared.close_and_cancel();
     }
+
+    fn forms(&self) -> Option<Arc<FormHost>> {
+        Some(Arc::clone(&self.forms))
+    }
 }
 
 /// Frontend receiver half of [`ui_channel`]. Dropping it cancels any pending prompt.
 pub struct UiPromptReceiver {
     rx: mpsc::Receiver<UiRequest>,
     shared: Arc<SharedChannelState>,
+    forms: Arc<FormHost>,
 }
 
 impl UiPromptReceiver {
+    /// Windows of the script at the other end.
+    pub fn forms(&self) -> &Arc<FormHost> {
+        &self.forms
+    }
+
     pub fn try_recv(&self) -> std::result::Result<UiRequest, mpsc::TryRecvError> {
         self.rx.try_recv()
     }
@@ -276,6 +293,7 @@ pub fn ui_channel(
     on_prompt: Option<Box<dyn Fn() + Send + Sync>>,
 ) -> (UiChannelBridge, UiPromptReceiver) {
     let (tx, rx) = mpsc::channel();
+    let forms = Arc::new(FormHost::default());
     let shared = Arc::new(SharedChannelState {
         closed: AtomicBool::new(false),
         active_slot: Mutex::new(None),
@@ -286,8 +304,9 @@ pub fn ui_channel(
             shared: Arc::clone(&shared),
             on_prompt,
             confirm_reads: false,
+            forms: Arc::clone(&forms),
         },
-        UiPromptReceiver { rx, shared },
+        UiPromptReceiver { rx, shared, forms },
     )
 }
 
@@ -506,6 +525,8 @@ enum WorkerCmd {
         remove: Vec<String>,
         reply: mpsc::Sender<Result<()>>,
     },
+    /// The user did something in a window of the script.
+    FormEvents,
     Shutdown,
 }
 
@@ -591,6 +612,14 @@ impl PersistentLiveLua {
         let worker_timers = Arc::clone(&active_timers);
         let worker_shutdown = Arc::clone(&shutdown_flag);
         let worker_ui = ui_bridge.clone();
+        let forms = ui_bridge.as_ref().and_then(|bridge| bridge.forms());
+        if let Some(forms) = &forms {
+            let events = Mutex::new(cmd_tx.clone());
+            forms.attach(move || {
+                let events = events.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = events.send(WorkerCmd::FormEvents);
+            });
+        }
 
         let handle = thread::Builder::new()
             .name(format!("cs-lua-live-{pid}"))
@@ -611,6 +640,9 @@ impl PersistentLiveLua {
                     cmd_rx,
                 );
                 worker_timers.store(0, Relaxed);
+                if let Some(forms) = forms {
+                    forms.close();
+                }
             })
             .context("Could not spawn persistent live Lua worker thread")?;
 
@@ -1113,6 +1145,7 @@ fn worker_main(
     let output_bytes = Cell::new(0usize);
     let copied = Cell::new(0usize);
     let ui_prompts = Cell::new(0usize);
+    let form_events = Cell::new(0usize);
     let lua_env_slot: RefCell<Option<mlua::Table>> = RefCell::new(None);
     let counters = Rc::new(RunCounters::new(profiles));
     let writable = backend.is_writable(false);
@@ -1162,6 +1195,21 @@ fn worker_main(
         let programs_tbl = lua.create_table()?;
         host.set("programs", programs_tbl.clone())?;
 
+        if let Some(forms) = ui_bridge.as_ref().and_then(|bridge| bridge.forms()) {
+            let handled = &form_events;
+            let source = Arc::clone(&forms);
+            api.bind("formEvents", move |lua, ()| {
+                let list = forms::events(lua, &source)?;
+                handled.set(handled.get() + list.raw_len());
+                Ok(list)
+            })?;
+            api.bind("publishForms", move |_, list: mlua::Table| {
+                let views = list.sequence_values::<mlua::Table>();
+                let views = views.map(|view| forms::control(&view?, 0));
+                forms.publish(views.collect::<mlua::Result<_>>()?);
+                Ok(())
+            })?;
+        }
         if let Some(bridge) = ui_bridge.as_ref() {
             let bridge = Arc::clone(bridge);
             let prompt_fatal = fatal.clone();
@@ -1364,6 +1412,12 @@ fn worker_main(
         let exec_fn: mlua::Function = live_ops.get("execute")?;
         let pump_fn: mlua::Function = live_ops.get("pumpTimers")?;
         let clear_failure_fn: mlua::Function = live_ops.get("clearFailure")?;
+        let publish_fn: mlua::Function = live_ops.get("publishForms")?;
+        let publish = || {
+            if let Err(err) = publish_fn.call::<()>(()) {
+                output.borrow_mut().push(format!("[window error] {err}"));
+            }
+        };
 
         // Run table-level <LuaScript> initializers once.
         counters.native.reset();
@@ -1392,6 +1446,8 @@ fn worker_main(
             return Ok(());
         }
 
+        publish();
+
         // Command loop: shares the same VM, globals, symbols, AddressList, and timers.
         let mut timeout = timeout;
         let mut auto_timers: Option<(Duration, WakeCallback)> = None;
@@ -1416,8 +1472,9 @@ fn worker_main(
             if shutdown_flag.load(SeqCst) {
                 break;
             }
-            let Some(cmd) = cmd else {
+            let Some(cmd) = cmd.filter(|cmd| !matches!(cmd, WorkerCmd::FormEvents)) else {
                 auto_pulsing.store(true, SeqCst);
+                form_events.set(0);
                 let res = handle_pulse_timers(
                     &backend,
                     &pump_fn,
@@ -1437,7 +1494,11 @@ fn worker_main(
                     &shutdown_flag,
                     timeout,
                 );
-                if let Ok(report) = res {
+                if let Ok(mut report) = res {
+                    if form_events.get() > 0 {
+                        report.fired += form_events.get();
+                        report.symbols = Some(offline.borrow().symbols.clone());
+                    }
                     let interesting =
                         report.fired > 0 || !report.output.is_empty() || !report.errors.is_empty();
                     if interesting {
@@ -1457,6 +1518,7 @@ fn worker_main(
                 continue;
             };
             match cmd {
+                WorkerCmd::FormEvents => unreachable!("handled with the timers"),
                 WorkerCmd::Shutdown => break,
                 WorkerCmd::SetTimeout(next) => timeout = next,
                 WorkerCmd::EnableAutoTimers { interval, wake } => {
@@ -1504,6 +1566,7 @@ fn worker_main(
                         enable,
                         &external_symbols,
                     );
+                    publish();
                     let _ = reply.send(res);
                     if let Some(cb) = notify {
                         cb();
@@ -1529,6 +1592,7 @@ fn worker_main(
                         &shutdown_flag,
                         timeout,
                     );
+                    publish();
                     let _ = reply.send(res);
                     if let Some(cb) = notify {
                         cb();

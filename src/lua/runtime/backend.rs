@@ -934,6 +934,31 @@ impl<'a> Backend<'a> {
         }
     }
 
+    pub(super) fn speed(&self) -> Result<f64> {
+        match self {
+            Self::Image { .. } => Ok(1.),
+            Self::Live { session, .. } => session.speed(),
+        }
+    }
+
+    pub(super) fn set_speed(&self, speed: f64) -> Result<()> {
+        match self {
+            Self::Image { .. } => Err(AccessError::Unsupported(
+                "Speedhack requires a live session (not supported on offline images)".into(),
+            )
+            .into()),
+            Self::Live {
+                session,
+                policy,
+                progress,
+                ..
+            } => {
+                progress.check()?;
+                session.set_speed_with_policy(speed, *policy)
+            }
+        }
+    }
+
     pub(super) fn allocate_memory(&self, size: usize, near: Option<u64>) -> Result<u64> {
         match self {
             Self::Image { .. } => Err(AccessError::Unsupported(

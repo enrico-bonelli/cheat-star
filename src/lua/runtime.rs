@@ -23,8 +23,10 @@ mod backend;
 mod bindings;
 mod capability;
 mod encoding;
+mod forms;
 use backend::Backend;
 pub use capability::Capability;
+pub use forms::{Control, ControlKind, FormAction, FormEvent, FormHost};
 
 mod clock;
 mod custom_aa;
@@ -173,6 +175,8 @@ pub(super) fn globals(mode: super::Availability) -> mlua::Result<Vec<(String, bo
                 host.set("writeRecord", stub.clone())?;
                 host.set("allocateMemory", stub.clone())?;
                 host.set("deAlloc", stub.clone())?;
+                host.set("setSpeed", stub.clone())?;
+                host.set("getSpeed", stub.clone())?;
                 host.set("patchCode", stub.clone())?;
                 host.set("compareExchangeInteger", stub.clone())?;
                 host.set("fullAccess", stub.clone())?;
@@ -299,12 +303,45 @@ struct LuaAaBackend<'a, 'b> {
     writable: bool,
     simulate: bool,
     syntaxcheck: bool,
+    /// Not zero while a script is prepared, which forbids side effects.
+    depth: &'a Cell<usize>,
     owners: &'a RefCell<BTreeMap<String, mlua::Table>>,
     disable_info: Option<mlua::Table>,
     owner: CaveOwner,
     locals: BTreeMap<String, u64>,
     allocs: BTreeMap<String, (u64, usize)>,
     prepared: Option<PreparedSymbols>,
+}
+
+thread_local! {
+    /// How many `luacall` lines are running inside one another.
+    static LUA_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+const MAX_LUA_CALLS: usize = 4;
+
+/// Lifts the ban on side effects while a `luacall` runs, whose purpose they are.
+struct LuaCallGuard<'a> {
+    depth: &'a Cell<usize>,
+    saved: usize,
+}
+
+impl<'a> LuaCallGuard<'a> {
+    fn enter(depth: &'a Cell<usize>) -> Result<Self> {
+        let calls = LUA_CALLS.get();
+        anyhow::ensure!(calls < MAX_LUA_CALLS, "luacall nesting limit exceeded");
+        LUA_CALLS.set(calls + 1);
+        Ok(Self {
+            depth,
+            saved: depth.replace(0),
+        })
+    }
+}
+
+impl Drop for LuaCallGuard<'_> {
+    fn drop(&mut self) {
+        self.depth.set(self.saved);
+        LUA_CALLS.set(LUA_CALLS.get().saturating_sub(1));
+    }
 }
 
 struct PreparedSymbols {
@@ -557,6 +594,25 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
         self.memory.owned_allocations(self.owner)
     }
 
+    fn record_hooks(&mut self, patches: &[crate::compat::AaPatch]) {
+        if let Backend::Live { session, .. } = self.memory {
+            session.record_hooks(self.owner, patches);
+        }
+    }
+
+    fn forget_hooks(&mut self, patches: &[crate::compat::AaPatch]) {
+        if let Backend::Live { session, .. } = self.memory {
+            session.forget_hooks(self.owner, patches);
+        }
+    }
+
+    fn hook_original(&self, address: u64) -> Option<Vec<u8>> {
+        match self.memory {
+            Backend::Live { session, .. } => session.hook_original(self.owner, address),
+            _ => None,
+        }
+    }
+
     fn record_named_allocation(&mut self, name: &str, address: u64, size: usize) {
         self.memory
             .record_named_allocation(self.owner, name, address, size);
@@ -673,6 +729,54 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
                 Err(err)
             }
         }
+    }
+
+    fn call_lua(&mut self, command: &str, line: usize, run: bool) -> Result<()> {
+        self.check_progress()?;
+        let block = Block {
+            phase: Phase::Shared,
+            first_line: line,
+            source: command,
+            closed_by_asm: false,
+        };
+        let func = compile(self.lua, block).map_err(|e| anyhow::anyhow!("{e}"))?;
+        // A check must not have the effects of the command.
+        if self.syntaxcheck || !run {
+            return Ok(());
+        }
+        // The patches of the script would be refused too, but only later.
+        if !self.writable {
+            return Err(crate::scan::AccessError::ReadOnly.into());
+        }
+        anyhow::ensure!(
+            func.set_environment(self.env.clone())
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            "Missing Lua environment"
+        );
+        let guard = LuaCallGuard::enter(self.depth)?;
+        let result = func.call::<mlua::MultiValue>(());
+        drop(guard);
+        self.check_progress()?;
+        result.map(drop).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    fn start_thread(&mut self, address: u64) -> Result<()> {
+        if !self.writable {
+            return Err(crate::scan::AccessError::ReadOnly.into());
+        }
+        self.check_progress()?;
+        let Backend::Live {
+            session, policy, ..
+        } = self.memory
+        else {
+            return Err(crate::scan::AccessError::Unsupported(
+                "createThread requires a live game".into(),
+            )
+            .into());
+        };
+        session.start_thread_with_policy(address, *policy)?;
+        self.names.borrow_mut().invalidate();
+        Ok(())
     }
 
     fn restore(&mut self, patch: &AaPatch) -> Result<()> {

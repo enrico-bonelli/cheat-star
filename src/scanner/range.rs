@@ -1,7 +1,7 @@
 //! A separate bounded search. Results never enter the live address table
 //! implicitly, including while switching between a file and an attached game.
 use super::*;
-use cheat_star::scan::{Matches, MemoryImage, Request};
+use cheat_star::scan::{GROUP, Matches, MemoryImage, Request};
 
 struct Worker {
     progress: Arc<Progress>,
@@ -22,7 +22,7 @@ pub(super) struct RangeSearch {
     modules: Vec<cheat_star::scan::Module>,
     loading_modules: crate::desktop::sampling::Pending<Vec<cheat_star::scan::Module>>,
     modules_requested: bool,
-    choice: Option<(cheat_star::Address, bool)>,
+    choice: Option<(Vec<cheat_star::Address>, bool)>,
     start: String,
     end: String,
     request: Request,
@@ -301,11 +301,16 @@ impl RangeSearch {
                 "U8", "U16", "U32", "U64", "Float", "Double", "UTF-8", "UTF-16LE", "AOB", "Bits",
             ];
             egui::ComboBox::from_id_salt("range-type")
-                .selected_text(*types.get(q.vartype as usize).unwrap_or(&"—"))
+                .selected_text(if q.vartype == GROUP {
+                    tr("Group")
+                } else {
+                    types.get(q.vartype as usize).copied().unwrap_or("—")
+                })
                 .show_ui(ui, |ui| {
                     for (n, title) in types.iter().enumerate() {
                         ui.selectable_value(&mut q.vartype, n as u8, tr(title));
                     }
+                    ui.selectable_value(&mut q.vartype, GROUP, tr("Group"));
                 });
             if was_type != q.vartype {
                 q.option = 1;
@@ -328,7 +333,8 @@ impl RangeSearch {
                 .show_ui(ui, |ui| {
                     for (n, title) in options.iter().enumerate() {
                         if q.vartype <= 5
-                            || matches!(n, 1 | 9 | 10)
+                            || n == 1
+                            || q.vartype != GROUP && matches!(n, 9 | 10)
                             || q.vartype == 9 && matches!(n, 5 | 7)
                         {
                             ui.selectable_value(&mut q.option, n as u8, tr(title));
@@ -349,11 +355,18 @@ impl RangeSearch {
         if matches!(q.option, 1..=4 | 6 | 8) {
             ui.horizontal(|ui| {
                 ui.label(tr("Value"));
-                ui.add(
+                let input = ui.add(
                     TextEdit::singleline(&mut q.low)
-                        .desired_width(205.)
-                        .hint_text(if q.vartype == 8 { "A? 71 ?? C4" } else { "" }),
+                        .desired_width(if q.vartype == GROUP { 400. } else { 205. })
+                        .hint_text(match q.vartype {
+                            8 => "A? 71 ?? C4",
+                            GROUP => "4:100 F:1.5 W:8 2R:1-50",
+                            _ => "",
+                        }),
                 );
+                if q.vartype == GROUP {
+                    input.on_hover_text(tr("Values that lie next to each other in memory, as type:value.\n1 2 4 8 = integers · F D = floats · S SU = text · W = skip bytes\nR = range (4R:1-50) · P = add only these to the table (4P:100)\nBA:4 = alignment · BS:64 = block size · OOO: = any order"));
+                }
                 if q.option == 2 {
                     ui.add(TextEdit::singleline(&mut q.high).desired_width(135.));
                 }
@@ -435,7 +448,7 @@ impl RangeSearch {
                             ui.horizontal(|ui| {
                                 if let Some(address) = hits.live_address(index) {
                                     if ui.small_button(tr("Browse memory")).clicked() {
-                                        self.choice = Some((address, false));
+                                        self.choice = Some((vec![address], false));
                                         close = true;
                                     }
                                     if ui
@@ -443,7 +456,7 @@ impl RangeSearch {
                                         .on_hover_text(tr(address.kind.name()))
                                         .clicked()
                                     {
-                                        self.choice = Some((address, true));
+                                        self.choice = Some((hits.live_addresses(index), true));
                                         close = true;
                                     }
                                 }
@@ -463,19 +476,26 @@ impl RangeSearch {
     }
 }
 impl Scanner {
-    pub(crate) fn range_dialog(&mut self, ctx: &egui::Context) -> Option<Record> {
-        let dialog = self.range.as_mut()?;
+    pub(crate) fn range_dialog(&mut self, ctx: &egui::Context) -> Vec<Record> {
+        let Some(dialog) = self.range.as_mut() else {
+            return Vec::new();
+        };
         if dialog.draw(ctx, self.session.as_ref()) {
             let choice = dialog.choice.take();
             self.range = None;
-            if let Some((address, add)) = choice {
+            if let Some((addresses, add)) = choice {
                 if add {
-                    return Some(Record::direct(String::new(), address));
+                    return addresses
+                        .into_iter()
+                        .map(|address| Record::direct(String::new(), address))
+                        .collect();
                 }
-                self.viewer.browse(address.location, address.kind);
+                if let Some(address) = addresses.first() {
+                    self.viewer.browse(address.location, address.kind);
+                }
             }
         }
-        None
+        Vec::new()
     }
     pub(crate) fn range_open(&self) -> bool {
         self.range.is_some()
@@ -484,6 +504,40 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_adds_its_picked_values_to_the_table() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let session = Process::by_pid(child.id()).unwrap().attach().unwrap();
+        // The auxiliary vector starts a few words above the stack pointer.
+        // AT_PAGESZ (6) and its value 4096 are next to each other in it.
+        let regions = session.readable_regions().unwrap();
+        let stack = regions.iter().find(|r| r.name == "[stack]").unwrap();
+        let mut dialog = RangeSearch::default();
+        dialog.start = format!("{:X}", stack.span.start);
+        dialog.end = format!("{:X}", stack.span.end);
+        dialog.request.vartype = GROUP;
+        dialog.request.low = "8:6 8P:4096 BA:8".into();
+        dialog.run(Some(Arc::new(session)), false).unwrap();
+        while dialog.worker.is_some() {
+            dialog.poll();
+            thread::yield_now();
+        }
+        assert_eq!(dialog.error, None);
+        let hits = dialog.matches.as_ref().unwrap();
+        assert_eq!(hits.rows[0].value, "4096");
+        let [address] = hits.live_addresses(0)[..] else {
+            panic!("expected one picked value");
+        };
+        assert_eq!(address.location, hits.rows[0].address + 8);
+        assert_eq!((address.kind, address.bytes), (Kind::U64, 8));
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     #[test]
     fn simulated_range_keeps_last_matches_after_invalid_refinement() {
         let mut dialog = RangeSearch::default();
