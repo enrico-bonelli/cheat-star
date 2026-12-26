@@ -16,7 +16,10 @@ use std::{
 use tempfile::tempdir;
 
 fn start(dir: &Path) -> App {
-    App::from_settings(Settings::from_path(Some(dir.join("settings.json"))))
+    App::from_settings(Settings::from_path(
+        Some(dir.join("settings.json")),
+        crate::desktop::i18n::Language::Italian,
+    ))
 }
 
 fn finish(d: &mut Dialog) {
@@ -30,7 +33,11 @@ fn finish(d: &mut Dialog) {
 
 #[test]
 fn import_folder_search_and_refresh_duplicate_groups() {
-    let dir = tempdir().unwrap();
+    // The search also covers paths, and random names can contain a searched number.
+    let mut names = std::iter::repeat_with(|| tempdir().unwrap());
+    let dir = names
+        .find(|d| !d.path().to_string_lossy().contains("12"))
+        .unwrap();
     let root = dir.path();
     let sub = root.join("folder");
     fs::create_dir(&sub).unwrap();

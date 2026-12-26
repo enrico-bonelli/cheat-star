@@ -463,17 +463,10 @@ impl Watches {
     pub fn status(&mut self, ui: &mut Ui) {
         if let Some(err) = &self.error {
             ui.colored_label(Color32::LIGHT_RED, err);
-        } else if let Some(session) = self.session.upgrade() {
-            let game = session.process();
+        } else if self.connected() {
             ui.colored_label(
                 ACCENT,
-                localized_format!(
-                    "{} · PID {} · {} watched",
-                    "{} · PID {} · {} in osservazione",
-                    game.name,
-                    game.pid,
-                    self.items.len()
-                ),
+                localized_format!("{} watched", "{} in osservazione", self.items.len()),
             );
             let frozen = self.frozen_count();
             if frozen > 0 {

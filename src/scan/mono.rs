@@ -1014,7 +1014,10 @@ impl Mono<'_> {
             return Ok(Vec::new());
         }
         let width = self.slot.as_ref().expect("connected").worker.width;
-        let needle = &header.to_le_bytes()[..width];
+        // A garbage collection marks objects in the two lowest bits for a moment.
+        let is_header = |word: &[u8]| {
+            word[0] & !3 == header.to_le_bytes()[0] && word[1..] == header.to_le_bytes()[1..width]
+        };
         let own = self.slot.as_ref().expect("connected").worker.span();
         let mut found = Vec::new();
         for region in self.session.readable_regions()? {
@@ -1029,7 +1032,7 @@ impl Mono<'_> {
                 // The game may free memory in the meantime.
                 if let Ok(bytes) = self.session.read_bytes(at, len as usize) {
                     let words = bytes.chunks_exact(width).enumerate();
-                    let hits = words.filter(|(_, word)| *word == needle);
+                    let hits = words.filter(|(_, word)| is_header(word));
                     found.extend(hits.map(|(i, _)| at + (i * width) as u64));
                 }
                 ensure!(

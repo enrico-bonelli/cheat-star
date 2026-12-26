@@ -25,6 +25,26 @@ pub(crate) fn label(output: &FullOutput, text: &str) -> Option<Pos2> {
     })
 }
 
+/// The box in front of a table row, if it has the expected state.
+pub(crate) fn checkbox(output: &FullOutput, row: &str, on: bool) -> Option<Pos2> {
+    let y = output.shapes.iter().find_map(|s| match &s.shape {
+        Shape::Text(t) if t.galley.text().trim_start_matches("• ") == row && t.pos.x < 400. => {
+            Some(t.pos.y + t.galley.size().y * 0.5)
+        }
+        _ => None,
+    })?;
+    output.shapes.iter().find_map(|s| match &s.shape {
+        Shape::Rect(r)
+            if r.rect.size() == egui::Vec2::splat(rows::BOX)
+                && (r.rect.center().y - y).abs() < 2.
+                && (r.fill != INK) == on =>
+        {
+            Some(r.rect.center())
+        }
+        _ => None,
+    })
+}
+
 pub(crate) fn click(ctx: &Context, app: &mut App, text: &str) {
     click_with(ctx, app, text, egui::PointerButton::Primary);
 }
@@ -413,7 +433,7 @@ fn right_click_targets_the_clicked_entry() {
     frame(&ctx, &mut app, vec![]);
     click_with(&ctx, &mut app, "Energy", egui::PointerButton::Secondary);
     let out = frame(&ctx, &mut app, vec![]);
-    assert!(label(&out, "Copy address").is_some());
+    assert!(label(&out, "Copy").is_some());
     click(&ctx, &mut app, "Rename");
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![Event::Text("Stamina".into())]);
@@ -762,7 +782,7 @@ fn writable_toggle_live_edit_and_freeze_in_headless_gui() {
     assert!(label(&out, "1 frozen").is_some());
     assert!(label(&out, "Unfreeze all").is_some());
     assert!(label(&out, "Unfreeze").is_some());
-    assert!(label(&out, "[F] 654321").is_some());
+    assert!(checkbox(&out, "Score", true).is_some());
 
     // Unfreeze via button clears frozen entry.
     click(&ctx, &mut app, "Unfreeze");

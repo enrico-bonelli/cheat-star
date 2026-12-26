@@ -162,7 +162,8 @@ impl State {
         self.editing = None;
     }
 
-    pub fn actions(&mut self, ui: &mut Ui, table: &Table, selected: Option<usize>) {
+    /// Commands for the selected rows. `steps` adds moving by one place.
+    pub fn actions(&mut self, ui: &mut Ui, table: &Table, selected: Option<usize>, steps: bool) {
         let Some(index) = selected else { return };
         if self.extra.is_empty()
             && table.entries[index].can_configure()
@@ -184,12 +185,9 @@ impl State {
             self.pending = Some(Command::Edit);
             ui.close();
         }
+        ui.separator();
         if ui.button(tr("Duplicate")).on_hover_text("Ctrl+D").clicked() {
             self.pending = Some(Command::Duplicate);
-            ui.close();
-        }
-        if ui.button(tr("Delete")).on_hover_text("Del").clicked() {
-            self.pending = Some(Command::Delete);
             ui.close();
         }
         for (title, action, hint) in [
@@ -197,6 +195,9 @@ impl State {
             (tr("Move up"), Arrange::Up, "Alt+Up"),
             (tr("Move down"), Arrange::Down, "Alt+Down"),
         ] {
+            if !steps && !matches!(action, Arrange::Group) {
+                continue;
+            }
             if ui.button(title).on_hover_text(hint).clicked() {
                 self.pending = Some(Command::Arrange(action));
                 ui.close();
@@ -237,6 +238,11 @@ impl State {
                     }
                 });
         });
+        ui.separator();
+        if ui.button(tr("Delete")).on_hover_text("Del").clicked() {
+            self.pending = Some(Command::Delete);
+            ui.close();
+        }
     }
 
     /// Undo changes to several scripts at once.
@@ -289,7 +295,7 @@ impl State {
                 ui.close();
             }
             ui.separator();
-            self.actions(ui, table, selected);
+            self.actions(ui, table, selected, true);
         })
         .response
         .on_hover_text(tr("Ctrl+click to toggle rows · Shift+click for a range"));

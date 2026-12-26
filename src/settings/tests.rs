@@ -4,7 +4,10 @@ use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 
 fn start(path: &Path) -> App {
-    App::from_settings(Settings::from_path(Some(path.to_owned())))
+    App::from_settings(Settings::from_path(
+        Some(path.to_owned()),
+        Language::Italian,
+    ))
 }
 
 #[test]
@@ -105,7 +108,7 @@ fn italian_ui_switches_language_and_restores_layout() {
         "Successiva",
         "Nuovo gruppo",
         "Aggiungi",
-        "Sola lettura",
+        "Processo",
     ] {
         assert!(label(&out, name).is_some(), "missing {name}");
     }
@@ -290,4 +293,48 @@ fn shortcut_and_layout_opt_out_keep_defaults_after_restart() {
     assert!(app.scanner.hidden && !fresh.scanner.hidden);
     assert!(!fresh.settings.prefs.restore_layout);
     assert_eq!(fresh.settings.prefs.layout.size, SIZE);
+}
+
+#[test]
+fn language_follows_the_system_until_one_is_chosen() {
+    let system = |vars: &[(&str, &str)]| {
+        system_language(|name| {
+            let found = vars.iter().find(|(key, _)| *key == name);
+            found.map(|(_, value)| (*value).to_owned())
+        })
+    };
+    for italian in [
+        &[("LANG", "it_IT.UTF-8")][..],
+        &[("LANG", "it_CH.UTF-8"), ("LANGUAGE", "")],
+        &[("LANG", "en_US.UTF-8"), ("LC_ALL", "it_IT@euro")],
+        &[("LANG", "en_US.UTF-8"), ("LC_MESSAGES", "it")],
+        &[("LANG", "de_DE.UTF-8"), ("LANGUAGE", "de:it:en")],
+    ] {
+        assert!(system(italian) == Language::Italian, "{italian:?}");
+    }
+    for english in [
+        &[][..],
+        &[("LANG", "C.UTF-8"), ("LANGUAGE", "it")],
+        &[("LANG", "en_GB.UTF-8")],
+        &[("LANG", "fr_FR.UTF-8")],
+        &[("LANG", "it_IT.UTF-8"), ("LANGUAGE", "en_US:it")],
+        &[("LANG", "it_IT.UTF-8"), ("LC_ALL", "POSIX")],
+    ] {
+        assert!(system(english) == Language::English, "{english:?}");
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let read = |system| Settings::from_path(Some(path.clone()), system);
+    assert!(read(Language::English).language() == Language::English);
+    // Files of earlier versions name Italian even if nobody chose it.
+    fs::write(&path, r#"{"language":"italian"}"#).unwrap();
+    assert!(read(Language::English).language() == Language::English);
+    assert!(read(Language::Italian).language() == Language::Italian);
+    fs::write(&path, r#"{"language":"english"}"#).unwrap();
+    assert!(read(Language::Italian).language() == Language::English);
+    let mut settings = read(Language::English);
+    settings.prefs.ui_language = Some(Language::Italian);
+    settings.flush();
+    assert!(read(Language::English).language() == Language::Italian);
 }

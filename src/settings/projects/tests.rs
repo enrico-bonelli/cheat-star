@@ -12,7 +12,10 @@ use std::{
 use tempfile::tempdir;
 
 fn start(dir: &Path) -> App {
-    App::from_settings(Settings::from_path(Some(dir.join("settings.json"))))
+    App::from_settings(Settings::from_path(
+        Some(dir.join("settings.json")),
+        crate::desktop::i18n::Language::Italian,
+    ))
 }
 
 fn manager(app: &mut App, ctx: &Context) {

@@ -672,9 +672,18 @@ pub fn tr(s: &str) -> &str {
         "Choose a value from the dropdown list" => "Scegli un valore dall’elenco a tendina",
         "Freeze all at this value" => "Blocca tutti su questo valore",
         "Change values…" => "Modifica valori…",
-        "Freeze selected" => "Blocca selezione",
-        "Unfreeze selected" => "Sblocca selezione",
-        "Watch selected" => "Monitora selezione",
+        "Automatic" => "Automatica",
+        "Use the bar under the list to change them together." => {
+            "Usa la barra sotto l’elenco per modificarle insieme."
+        }
+        "Run the scripts and freeze the values · Space" => {
+            "Esegue gli script e blocca i valori · Spazio"
+        }
+        "Stop the scripts and release the values · Space" => {
+            "Ferma gli script e sblocca i valori · Spazio"
+        }
+        "Keep only the last row selected" => "Lascia selezionata solo l’ultima riga",
+        "Use the language of the system" => "Usa la lingua del sistema",
         "Structure dissect" => "Disseziona struttura",
         "Dissect structure" => "Disseziona struttura",
         "Size" => "Dimensione",

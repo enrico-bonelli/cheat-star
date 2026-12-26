@@ -52,12 +52,13 @@ impl Editor {
             find_pointers: None,
             find_access: None,
             request_script_toggle: None,
-            request_allow_scripts: false,
-            request_disallow_scripts: false,
             request_value_edit: None,
             request_value_freeze: None,
             request_batch_edit: None,
-            request_batch_freeze: None,
+            request_rows: None,
+            batch: None,
+            notice: None,
+            scroll_to_selected: false,
             reveal_added: false,
             rename: false,
         }
@@ -108,14 +109,6 @@ impl Editor {
         out.sort_unstable();
         out.dedup();
         out
-    }
-
-    fn selected_watchable_keys(&self) -> Vec<usize> {
-        self.selected_indices()
-            .into_iter()
-            .filter(|&i| self.table.watch(i).is_ok())
-            .map(|i| self.table.entries[i].key())
-            .collect()
     }
 
     pub(super) fn open_batch_edit(&mut self, keys: Vec<usize>) {
@@ -335,12 +328,9 @@ impl Editor {
                 ui.selectable_value(&mut self.show_lua, true, tr("Table Lua"));
             }
         });
-        match self.scripts.header_controls(ui) {
-            scripts::HeaderAction::None => {}
-            scripts::HeaderAction::RequestConsent => self.request_allow_scripts = true,
-            scripts::HeaderAction::RequestDisallow => self.request_disallow_scripts = true,
+        if ui.available_height() > 200. {
+            ui.separator();
         }
-        ui.separator();
         ScrollArea::vertical()
             .id_salt(("inspector", self.selected, self.show_lua))
             .auto_shrink([false, false])
@@ -367,14 +357,22 @@ impl Editor {
             && self.hotkey_dialog.is_none()
             && self.batch_edit.is_none()
             && self.report.is_none()
+            && self.repair.is_none()
+            && !self.scripts.modal_open()
             && !ui.ctx().text_edit_focused()
-            && ui
+        {
+            if ui
                 .ctx()
                 .input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A))
-        {
-            self.selected = rows.first().copied();
-            self.organization.reset_selection();
-            self.organization.extra.extend(rows.iter().skip(1).copied());
+            {
+                self.selected = rows.first().copied();
+                self.organization.reset_selection();
+                self.organization.extra.extend(rows.iter().skip(1).copied());
+            }
+            // A focused button or list keeps its own keys, and so does a menu.
+            if ui.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(ui.ctx()) {
+                self.row_keys(&ui.ctx().clone(), &rows);
+            }
         }
         let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 21.), Sense::hover());
         let columns = Columns::new(header);
@@ -401,8 +399,11 @@ impl Editor {
                 tr("No matching entries.")
             });
         }
+        let several = !self.organization.extra.is_empty();
+        let bar = if several { 36. } else { 0. };
         let mut area = ScrollArea::vertical()
             .id_salt("table-rows")
+            .max_height((ui.available_height() - bar).max(28.))
             .auto_shrink([false, false]);
         if std::mem::take(&mut self.reveal_added)
             && let Some(index) = self.selected
@@ -410,13 +411,27 @@ impl Editor {
         {
             area = area.vertical_scroll_offset(pos as f32 * (28. + ui.spacing().item_spacing.y));
         }
+        let reveal = std::mem::take(&mut self.scroll_to_selected);
         area.show_rows(ui, 28., rows.len(), |ui, range| {
+            if reveal
+                && let Some(index) = self.selected
+                && let Ok(pos) = rows.binary_search(&index)
+            {
+                let step = 28. + ui.spacing().item_spacing.y;
+                let top = ui.max_rect().top() + (pos as f32 - range.start as f32) * step;
+                let row = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + 28.);
+                ui.scroll_to_rect(row, None);
+            }
             self.watches
                 .show(ui.ctx(), &self.table, &rows[range.clone()]);
             for &index in &rows[range] {
                 self.row(ui, index, &rows);
             }
         });
+        if several {
+            ui.separator();
+            self.selection_bar(ui);
+        }
     }
 
     fn table_toolbar(&mut self, ui: &mut Ui, find: bool) -> Vec<usize> {
@@ -554,7 +569,7 @@ impl Editor {
         let selected = self.selected == Some(index) || self.organization.extra.contains(&index);
         let painter = ui.painter_at(rect);
         let group = entry.end > index + 1;
-        let x = rect.left() + 10. + (entry.depth.min(5) as f32) * 11.;
+        let x = rect.left() + 12. + (entry.depth.min(6) as f32) * 16.;
         let y = rect.center().y;
         let name = if entry.description.value.is_empty() {
             tr("(unnamed)")
@@ -600,10 +615,10 @@ impl Editor {
         } else {
             raw_address.clone()
         };
-        let toggle_rect = toggleable.then(|| {
-            let toggle_left = if group { x + 8. } else { x - 2. };
-            egui::Rect::from_center_size(egui::pos2(toggle_left + 12., y), vec2(24., 20.))
-        });
+        let freezable = !toggleable && self.table.watch(index).is_ok();
+        // Every row keeps the room for the arrow, so the boxes line up.
+        let toggle_rect = (toggleable || freezable)
+            .then(|| egui::Rect::from_center_size(egui::pos2(x + 20., y), vec2(24., 26.)));
         let row_hovered = hover_resp.hovered() || ui.rect_contains_pointer(rect);
         if selected || row_hovered {
             painter.rect_filled(
@@ -636,10 +651,10 @@ impl Editor {
                 (1.7, ACCENT),
             ));
         }
-        let title_left = if toggleable {
-            if group { x + 36. } else { x + 26. }
+        let title_left = if toggle_rect.is_some() {
+            x + 35.
         } else {
-            x + 11.
+            x + 12.
         };
         let draw = |left: f32, right: f32, text: &str, font: FontId, color: Color32| {
             let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
@@ -670,7 +685,7 @@ impl Editor {
         );
         let (value_display, value_color) = if let Some(ref fval) = frozen_val {
             let shown = displayed_current.as_deref().unwrap_or(fval.as_str());
-            (format!("[F] {shown}"), AMBER)
+            (shown.to_owned(), AMBER)
         } else if let Some(ref value) = displayed_current {
             (value.clone(), ACCENT)
         } else if let Some(status) = self.watches.status_text(index) {
@@ -699,25 +714,32 @@ impl Editor {
         let desc_editable = self.table.entries[index].description.editable();
         let hover_name = name.to_owned();
 
-        // 1. Place and interact with the [ ] / [x] toggle button FIRST in its own disjoint rect.
+        // 1. Place the box FIRST in its own disjoint rect.
         let mut toggle_clicked = false;
         let mut toggle_resp = None;
         if let Some(toggle_rect) = toggle_rect {
-            let mut child_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt(("row-toggle", index))
-                    .max_rect(toggle_rect)
-                    .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-            );
-            child_ui.spacing_mut().button_padding = vec2(2., 1.);
-            let (glyph, glyph_color) = scripts::row_toggle_style(
-                script_active,
-                script_running,
-                script_err.is_some(),
-                can_toggle,
-            );
-            let hover = if script_running {
+            let on = script_active || frozen_val.is_some();
+            let clickable = !self.switching() && (freezable || toggle_clickable);
+            let sense = if clickable {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let ready = if freezable {
+                self.watches.writable()
+            } else {
+                can_toggle
+            };
+            let hover = if script_running || self.switching() {
                 tr("Script execution in progress")
+            } else if !clickable {
+                self.scripts.disabled_hint()
+            } else if freezable {
+                if on {
+                    tr("Unfreeze value")
+                } else {
+                    tr("Freeze value")
+                }
             } else if script_active {
                 tr("Deactivate script")
             } else if can_toggle {
@@ -727,29 +749,37 @@ impl Editor {
             } else {
                 tr("Click to enable scripts and activate")
             };
-            let btn = child_ui
-                .add_enabled(
-                    toggle_clickable,
-                    Button::new(
-                        RichText::new(glyph)
-                            .monospace()
-                            .size(11.5)
-                            .color(glyph_color),
-                    )
-                    .frame(false)
-                    .min_size(vec2(24., 20.)),
-                )
-                .on_hover_text(hover)
-                .on_disabled_hover_text(self.scripts.disabled_hint());
+            let btn = ui
+                .interact(toggle_rect, ui.id().with(("row-toggle", index)), sense)
+                .on_hover_text(hover);
+            btn.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, clickable, on, name)
+            });
+            let check = rows::Check {
+                on,
+                running: script_running,
+                failed: script_err.is_some(),
+                ready,
+                color: if freezable { AMBER } else { ACCENT },
+            };
+            let hot = clickable && (btn.hovered() || btn.has_focus());
+            rows::paint_box(&painter, toggle_rect.center(), &check, hot);
             if btn.clicked() {
                 toggle_clicked = true;
-                self.selected = Some(index);
-                self.organization.reset_selection();
                 self.show_lua = false;
-                if can_toggle {
-                    let _ = self.scripts.toggle(ui.ctx(), &self.table, index);
+                if selected && !self.organization.extra.is_empty() {
+                    // A box inside a selection stands for all of it.
+                    self.switch_rows(self.selected_keys(), !on);
                 } else {
-                    self.request_script_toggle = Some(index);
+                    self.selected = Some(index);
+                    self.organization.reset_selection();
+                    if freezable {
+                        self.switch_rows(vec![entry_key], !on);
+                    } else if can_toggle {
+                        let _ = self.scripts.toggle(ui.ctx(), &self.table, index);
+                    } else {
+                        self.request_script_toggle = Some(index);
+                    }
                 }
             }
             if btn.secondary_clicked() {
@@ -835,65 +865,9 @@ impl Editor {
         }
 
         let draw_menu = |this: &mut Self, ui: &mut Ui| {
-            let multi_keys = if selected && !this.organization.extra.is_empty() {
-                this.selected_watchable_keys()
-            } else {
-                Vec::new()
-            };
-            if multi_keys.len() > 1 && this.watches.connected() {
-                let n = multi_keys.len();
-                let writable = this.watches.writable();
-                if ui
-                    .button(localized_format!(
-                        "Change {n} values…",
-                        "Modifica {n} valori…"
-                    ))
-                    .clicked()
-                {
-                    if writable {
-                        this.open_batch_edit(multi_keys.clone());
-                    } else {
-                        this.request_batch_edit = Some(multi_keys.clone());
-                    }
-                    ui.close();
-                }
-                if ui
-                    .button(localized_format!("Freeze {n} values", "Blocca {n} valori"))
-                    .clicked()
-                {
-                    if writable {
-                        let _ = this.freeze_keys(&multi_keys);
-                    } else {
-                        this.request_batch_freeze = Some(multi_keys.clone());
-                    }
-                    ui.close();
-                }
-                let any_frozen = multi_keys.iter().any(|&k| this.watches.is_frozen(k));
-                if any_frozen
-                    && ui
-                        .button(localized_format!(
-                            "Unfreeze {n} values",
-                            "Sblocca {n} valori"
-                        ))
-                        .clicked()
-                {
-                    for &k in &multi_keys {
-                        this.watches.unfreeze(k);
-                    }
-                    ui.close();
-                }
-                if ui
-                    .button(localized_format!("Watch {n} values", "Monitora {n} valori"))
-                    .clicked()
-                {
-                    for idx in this.selected_indices() {
-                        if let Ok(plan) = this.table.watch(idx) {
-                            this.watches.add(idx, plan);
-                        }
-                    }
-                    ui.close();
-                }
-                ui.separator();
+            if selected && !this.organization.extra.is_empty() {
+                this.several_menu(ui);
+                return;
             }
             if toggleable {
                 let label = if script_active {
@@ -921,31 +895,8 @@ impl Editor {
                     watch::MenuRequest::Freeze(key) => this.request_value_freeze = Some(key),
                 }
             }
-            if let Some(target) = this.watches.memory_target(&this.table, index) {
-                if ui.button(tr("Browse memory")).clicked() {
-                    this.browse = Some(target);
-                    ui.close();
-                }
-                if ui.button(tr("Dissect structure")).clicked() {
-                    this.dissect = Some(target.0);
-                    ui.close();
-                }
-                if ui.button(tr("Find pointers to address")).clicked() {
-                    this.find_pointers = Some(target);
-                    ui.close();
-                }
-                if ui.button(tr("Find what writes to this address")).clicked() {
-                    this.find_access =
-                        Some((target.0, target.1, cheat_star::scan::WatchAccess::Write));
-                    ui.close();
-                }
-                if ui.button(tr("Find what accesses this address")).clicked() {
-                    this.find_access =
-                        Some((target.0, target.1, cheat_star::scan::WatchAccess::ReadWrite));
-                    ui.close();
-                }
-            }
-            if desc_editable && ui.button(tr("Rename")).clicked() {
+            ui.separator();
+            if desc_editable && ui.button(tr("Rename")).on_hover_text("F2").clicked() {
                 this.rename = true;
                 ui.close();
             }
@@ -953,25 +904,55 @@ impl Editor {
                 this.open_hotkey_editor(index);
                 ui.close();
             }
-            if !raw_address.is_empty() && ui.button(tr("Copy address")).clicked() {
-                ui.ctx().copy_text(raw_address.clone());
-                ui.close();
-            }
-            if let Some(value) = &current
-                && ui.button(tr("Copy value")).clicked()
-            {
-                ui.ctx().copy_text(value.clone());
-                ui.close();
-            }
             let resolved = this.watches.reading(index).map(|r| r.location);
-            if let Some(at) = resolved
-                && ui.button(tr("Copy resolved address")).clicked()
-            {
-                ui.ctx().copy_text(format!("{at:X}"));
-                ui.close();
+            if !raw_address.is_empty() || current.is_some() {
+                ui.menu_button(tr("Copy"), |ui| {
+                    if !raw_address.is_empty() && ui.button(tr("Copy address")).clicked() {
+                        ui.ctx().copy_text(raw_address.clone());
+                        ui.close();
+                    }
+                    if let Some(value) = &current
+                        && ui.button(tr("Copy value")).clicked()
+                    {
+                        ui.ctx().copy_text(value.clone());
+                        ui.close();
+                    }
+                    if let Some(at) = resolved
+                        && ui.button(tr("Copy resolved address")).clicked()
+                    {
+                        ui.ctx().copy_text(format!("{at:X}"));
+                        ui.close();
+                    }
+                });
             }
-            ui.separator();
-            this.organization.actions(ui, &this.table, this.selected);
+            if let Some(target) = this.watches.memory_target(&this.table, index) {
+                ui.menu_button(tr("Memory"), |ui| {
+                    use cheat_star::scan::WatchAccess;
+                    for (title, access) in [
+                        ("Find what writes to this address", WatchAccess::Write),
+                        ("Find what accesses this address", WatchAccess::ReadWrite),
+                    ] {
+                        if ui.button(tr(title)).clicked() {
+                            this.find_access = Some((target.0, target.1, access));
+                            ui.close();
+                        }
+                    }
+                    if ui.button(tr("Find pointers to address")).clicked() {
+                        this.find_pointers = Some(target);
+                        ui.close();
+                    }
+                    if ui.button(tr("Browse memory")).clicked() {
+                        this.browse = Some(target);
+                        ui.close();
+                    }
+                    if ui.button(tr("Dissect structure")).clicked() {
+                        this.dissect = Some(target.0);
+                        ui.close();
+                    }
+                });
+            }
+            this.organization
+                .actions(ui, &this.table, this.selected, false);
         };
         response.context_menu(|ui| draw_menu(self, ui));
         if let Some(left) = &left_resp {
@@ -1022,52 +1003,17 @@ impl Editor {
             return;
         };
         if !self.organization.extra.is_empty() {
-            let selected_all = self.selected_indices();
-            let watchable_keys = self.selected_watchable_keys();
-            let total = selected_all.len();
-            panel().show(ui, |ui| {
-                ui.strong(localized_format!(
-                    "{total} entries selected",
-                    "{total} voci selezionate"
-                ));
-                ui.horizontal_wrapped(|ui| {
-                    if !watchable_keys.is_empty() && self.watches.connected() {
-                        let writable = self.watches.writable();
-                        if ui.button(tr("Change values…")).clicked() {
-                            if writable {
-                                self.open_batch_edit(watchable_keys.clone());
-                            } else {
-                                self.request_batch_edit = Some(watchable_keys.clone());
-                            }
-                        }
-                        if ui.button(tr("Freeze selected")).clicked() {
-                            if writable {
-                                let _ = self.freeze_keys(&watchable_keys);
-                            } else {
-                                self.request_batch_freeze = Some(watchable_keys.clone());
-                            }
-                        }
-                        if watchable_keys.iter().any(|&k| self.watches.is_frozen(k))
-                            && ui.button(tr("Unfreeze selected")).clicked()
-                        {
-                            for &k in &watchable_keys {
-                                self.watches.unfreeze(k);
-                            }
-                        }
-                        if ui.button(tr("Watch selected")).clicked() {
-                            for &idx in &selected_all {
-                                if let Ok(plan) = self.table.watch(idx) {
-                                    self.watches.add(idx, plan);
-                                }
-                            }
-                        }
-                    }
-                    if ui.button(tr("Delete")).clicked() {
-                        self.organization.pending = Some(organize::Command::Delete);
-                    }
-                });
-            });
-            ui.add_space(4.);
+            // Controls for one row would be mistaken for those of the selection.
+            let total = self.selected_indices().len();
+            ui.strong(localized_format!(
+                "{total} entries selected",
+                "{total} voci selezionate"
+            ));
+            ui.colored_label(
+                MUTED,
+                tr("Use the bar under the list to change them together."),
+            );
+            return;
         }
         self.inspect_support(ui, i);
         let added = self.table.is_new(i);

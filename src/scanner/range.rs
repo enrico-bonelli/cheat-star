@@ -510,21 +510,30 @@ mod tests {
         // Waits until the new program has replaced the copy of this one.
         let child = cheat_star::scan::Launched::command("sleep", &["30".into()]).unwrap();
         let session = child.attach().unwrap();
+        let session = Arc::new(session);
+        let mut dialog = RangeSearch::default();
         // The auxiliary vector starts a few words above the stack pointer.
         // AT_PAGESZ (6) and its value 4096 are next to each other in it.
-        let regions = session.readable_regions().unwrap();
-        let stack = regions.iter().find(|r| r.name == "[stack]").unwrap();
-        let mut dialog = RangeSearch::default();
-        dialog.start = format!("{:X}", stack.span.start);
-        dialog.end = format!("{:X}", stack.span.end);
         dialog.request.vartype = GROUP;
         dialog.request.low = "8:6 8P:4096 BA:8".into();
-        dialog.run(Some(Arc::new(session)), false).unwrap();
-        while dialog.worker.is_some() {
-            dialog.poll();
-            thread::yield_now();
+        // The kernel names the new program shortly before it places and fills
+        // its stack, so the first attempts can come too early.
+        let started = std::time::Instant::now();
+        let found = |d: &RangeSearch| d.matches.as_ref().is_some_and(|m| !m.rows.is_empty());
+        while !found(&dialog) {
+            assert!(started.elapsed().as_secs() < 5, "{:?}", dialog.error);
+            let regions = session.readable_regions().unwrap();
+            let Some(stack) = regions.iter().find(|r| r.name == "[stack]") else {
+                continue;
+            };
+            dialog.start = format!("{:X}", stack.span.start);
+            dialog.end = format!("{:X}", stack.span.end);
+            dialog.run(Some(session.clone()), false).unwrap();
+            while dialog.worker.is_some() {
+                dialog.poll();
+                thread::yield_now();
+            }
         }
-        assert_eq!(dialog.error, None);
         let hits = dialog.matches.as_ref().unwrap();
         assert_eq!(hits.rows[0].value, "4096");
         let [address] = hits.live_addresses(0)[..] else {

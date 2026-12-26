@@ -3,6 +3,7 @@ use crate::desktop::{ACCENT, INK, SURFACE};
 use eframe::egui::{Color32, CursorIcon, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 
 const GAP: f32 = 9.;
+const SHORT: f32 = 40.;
 const DEFAULT_HEIGHT: f32 = 0.46;
 const DEFAULT_TOOLS: f32 = 354.;
 
@@ -35,7 +36,9 @@ pub struct Panes {
 fn pane(ui: &mut Ui, name: &str, rect: Rect, tools: bool) -> Ui {
     ui.painter()
         .rect_filled(rect, 0., if tools { SURFACE } else { INK });
-    let padding = if rect.height() < 235. {
+    let padding = if rect.height() <= SHORT {
+        vec2(12., 7.)
+    } else if rect.height() < 235. {
         vec2(9., 6.)
     } else {
         vec2(12., 10.)
@@ -57,16 +60,18 @@ impl Workspace {
         self.fraction = self.fraction.clamp(0.01, 0.99);
         self.tools_width = self.tools_width.clamp(280., 530.);
     }
-    pub fn panes(&mut self, ui: &mut Ui, scanner: bool) -> Panes {
+    /// With `short`, the results take one line above a taller table.
+    pub fn panes(&mut self, ui: &mut Ui, scanner: bool, short: bool) -> Panes {
         let area = ui.available_rect_before_wrap();
         let size = (area.size() - vec2(GAP, GAP)).max(vec2(1., 1.));
         let max_width = (size.x - 392.).clamp(280., 530.);
         let min_width = 302_f32.min(max_width);
-        let min_height = 161_f32.min(size.y * 0.47);
+        let min_height = 168_f32.min(size.y * 0.47);
         let mut x = area.right() - self.tools_width.clamp(min_width, max_width) - GAP;
         let mut y = area.top() + (size.y * self.fraction).clamp(min_height, size.y - min_height);
         let column = Rect::from_min_size(pos2(x, area.top()), vec2(GAP, area.height()));
-        let row = Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), GAP));
+        let left = if short { x } else { area.left() };
+        let row = Rect::from_min_max(pos2(left, y), pos2(area.right(), y + GAP));
         let v = ui
             .interact(column, ui.id().with("tools-width"), Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::ResizeHorizontal);
@@ -125,24 +130,35 @@ impl Workspace {
         if scanner {
             grip(row.translate(vec2(0., y - row.top())), hot, false);
         }
-        let mut make = |top: f32, bottom: f32, list: &str, tools: &str| Row {
+        let line = area.top() + SHORT;
+        let split = if short { line } else { y };
+        if scanner && short {
+            // The divider of the tools ends at their edge.
+            let gap = Rect::from_min_max(pos2(area.left(), line), pos2(x, line + 1.));
+            ui.painter().rect_filled(gap, 0., SURFACE);
+        }
+        let mut make = |top: [f32; 2], bottom: [f32; 2], list: &str, tools: &str| Row {
             list: pane(
                 ui,
                 list,
-                Rect::from_min_max(pos2(area.left(), top), pos2(x, bottom)),
+                Rect::from_min_max(pos2(area.left(), top[0]), pos2(x, bottom[0])),
                 false,
             ),
             tools: pane(
                 ui,
                 tools,
-                Rect::from_min_max(pos2(x + GAP, top), pos2(area.right(), bottom)),
+                Rect::from_min_max(pos2(x + GAP, top[1]), pos2(area.right(), bottom[1])),
                 true,
             ),
         };
-        let scan = scanner.then(|| make(area.top(), y, "results", "scan-controls"));
+        let scan = scanner.then(|| make([area.top(); 2], [split, y], "results", "scan-controls"));
         let table = make(
-            if scanner { y + GAP } else { area.top() },
-            area.bottom(),
+            if scanner {
+                [split + if short { 1. } else { GAP }, y + GAP]
+            } else {
+                [area.top(); 2]
+            },
+            [area.bottom(); 2],
             "entries",
             "inspector",
         );
@@ -169,7 +185,7 @@ mod tests {
             };
             let mut cells = [Rect::NOTHING; 4];
             let mut output = ctx.run_ui(input, |ui| {
-                let panes = workspace.panes(ui, true);
+                let panes = workspace.panes(ui, true, false);
                 let top = panes.scan.unwrap();
                 cells = [
                     top.list.max_rect(),

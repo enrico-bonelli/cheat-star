@@ -65,7 +65,11 @@ impl LuaTimeout {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
-    language: Language,
+    /// Nothing chosen: follow the language of the system.
+    ui_language: Option<Language>,
+    /// Up to 0.9.0 every file named a language, chosen or not.
+    #[serde(rename = "language", skip_serializing)]
+    old_language: Option<Language>,
     show_home: bool,
     remember_recent: bool,
     #[serde(with = "paths")]
@@ -79,7 +83,8 @@ struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            language: Language::Italian,
+            ui_language: None,
+            old_language: None,
             show_home: true,
             remember_recent: true,
             recent: Vec::new(),
@@ -94,6 +99,10 @@ impl Default for Preferences {
 impl Preferences {
     fn read(path: &Path) -> Result<Self> {
         let mut prefs: Self = read_json(path, MAX_CONFIG)?;
+        // Italian was the default, so only English was certainly a choice.
+        if prefs.old_language.take() == Some(Language::English) {
+            prefs.ui_language.get_or_insert(Language::English);
+        }
         prefs.limit_mib = prefs.limit_mib.clamp(1, 4096);
         if !LuaTimeout::RANGE.contains(&prefs.lua_timeout_secs.0) {
             prefs.lua_timeout_secs = LuaTimeout::default();
@@ -203,8 +212,39 @@ fn config_path(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
         .map(|p| p.join("cheat-star/settings.json"))
 }
 
+/// The language of the messages, by the usual rules of gettext. Anything
+/// that is not Italian gets English.
+fn system_language(var: impl Fn(&str) -> Option<String>) -> Language {
+    let set = |name| var(name).filter(|value| !value.is_empty());
+    let code = |locale: &str| {
+        let end = locale.find(['_', '.', '@']).unwrap_or(locale.len());
+        locale[..end].to_ascii_lowercase()
+    };
+    let locale = set("LC_ALL")
+        .or_else(|| set("LC_MESSAGES"))
+        .or_else(|| set("LANG"))
+        .map_or_else(String::new, |value| code(&value));
+    if matches!(locale.as_str(), "" | "c" | "posix") {
+        return Language::English;
+    }
+    let preferred = set("LANGUAGE").and_then(|list| {
+        list.split(':')
+            .find_map(|entry| match code(entry).as_str() {
+                "it" => Some(Language::Italian),
+                "en" => Some(Language::English),
+                _ => None,
+            })
+    });
+    preferred.unwrap_or(if locale == "it" {
+        Language::Italian
+    } else {
+        Language::English
+    })
+}
+
 pub struct Settings {
     prefs: Preferences,
+    system: Language,
     projects: projects::Book,
     path: Option<PathBuf>,
     saved: Preferences,
@@ -217,11 +257,9 @@ pub struct Settings {
 // A detached instance is useful for embedded and headless UI sessions.
 impl Default for Settings {
     fn default() -> Self {
-        let prefs = Preferences {
-            language: Language::English,
-            ..Default::default()
-        };
+        let prefs = Preferences::default();
         Self {
+            system: Language::English,
             saved: prefs.clone(),
             prefs,
             projects: Default::default(),
@@ -240,10 +278,10 @@ impl Settings {
             env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
             env::var_os("HOME").map(PathBuf::from),
         );
-        Self::from_path(path)
+        Self::from_path(path, system_language(|name| env::var(name).ok()))
     }
 
-    fn from_path(path: Option<PathBuf>) -> Self {
+    fn from_path(path: Option<PathBuf>, system: Language) -> Self {
         let result = path
             .as_deref()
             .context("Missing configuration directory")
@@ -257,6 +295,7 @@ impl Settings {
             projects.clear_layouts();
         }
         Self {
+            system,
             saved: prefs.clone(),
             projects,
             prefs,
@@ -269,7 +308,7 @@ impl Settings {
 
     #[cfg(test)]
     pub(crate) fn test_language(&mut self, language: Language) {
-        self.prefs.language = language;
+        self.prefs.ui_language = Some(language);
     }
 
     pub(super) fn lua_timeout(&self) -> LuaTimeout {
@@ -277,7 +316,7 @@ impl Settings {
     }
 
     pub fn language(&self) -> Language {
-        self.prefs.language
+        self.prefs.ui_language.unwrap_or(self.system)
     }
 
     pub fn viewport(&self) -> egui::ViewportBuilder {
@@ -402,8 +441,11 @@ impl App {
                 ui.heading(tr("Preferences"));
                 ui.horizontal(|ui| {
                     ui.label("Lingua / Language");
-                    ui.selectable_value(&mut prefs.language, Language::Italian, "Italiano");
-                    ui.selectable_value(&mut prefs.language, Language::English, "English");
+                    let chosen = &mut prefs.ui_language;
+                    ui.selectable_value(chosen, None, tr("Automatic"))
+                        .on_hover_text(tr("Use the language of the system"));
+                    ui.selectable_value(chosen, Some(Language::English), "English");
+                    ui.selectable_value(chosen, Some(Language::Italian), "Italiano");
                 });
                 ui.separator();
                 ui.checkbox(&mut prefs.show_home, tr("Show start screen at launch"));

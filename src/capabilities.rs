@@ -14,10 +14,9 @@ impl Editor {
         let e = &self.table.entries[index];
         if e.script.is_none() && e.kind != "Group" {
             match self.table.watch(index) {
-                Ok(_) if self.watches.value(index).is_some() => ui.weak(localized_format!(
-                    "Current reading · read only",
-                    "Lettura corrente · sola lettura"
-                )),
+                Ok(_) if self.watches.value(index).is_some() => {
+                    ui.weak(localized_format!("Current reading", "Lettura corrente"))
+                }
                 Ok(_) if self.watches.contains(index) => ui.weak(localized_format!(
                     "Waiting for a valid reading",
                     "In attesa di una lettura valida"

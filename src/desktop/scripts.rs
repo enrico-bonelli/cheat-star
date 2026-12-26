@@ -7,7 +7,7 @@
 mod background;
 mod profiler;
 use crate::desktop::forms::Windows;
-use crate::desktop::{ACCENT, AMBER, MUTED, TEXT, focus_text, primary};
+use crate::desktop::{ACCENT, AMBER, MUTED, focus_text, primary};
 use crate::desktop::{i18n::tr, settings::LuaTimeout};
 use anyhow::{Context as _, Result, ensure};
 pub(super) use background::Background;
@@ -488,14 +488,6 @@ pub(super) struct ScriptRunner {
     pending_pulse: Option<mpsc::Receiver<Result<LivePulseReport>>>,
 }
 
-/// Action requested by the Inspector `"Allow scripts"` toggle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HeaderAction {
-    None,
-    RequestConsent,
-    RequestDisallow,
-}
-
 /// Progress of turning every active record off.
 #[derive(Debug, PartialEq)]
 pub(super) enum Stopping {
@@ -728,6 +720,11 @@ impl ScriptRunner {
         }
         *current = Some(key);
         Stopping::Running
+    }
+
+    /// Position in the order of activation, to turn records off in reverse.
+    pub(super) fn activated_at(&self, key: usize) -> Option<usize> {
+        self.order.iter().rposition(|k| *k == key)
     }
 
     pub(super) fn can_execute(&self) -> bool {
@@ -1430,62 +1427,6 @@ impl ScriptRunner {
         }
     }
 
-    /// Inspector header opt-in toggle (`"Allow scripts"` / `"Consenti script"`).
-    /// Returns [`HeaderAction::RequestConsent`] when toggled on a read-only
-    /// session, or [`HeaderAction::RequestDisallow`] when turning scripts off
-    /// so the app can settle any still-active scripts first.
-    pub(super) fn header_controls(&mut self, ui: &mut Ui) -> HeaderAction {
-        if !self.connected() {
-            return HeaderAction::None;
-        }
-        let writable = self.writable();
-        let mut action = HeaderAction::None;
-        ui.horizontal_wrapped(|ui| {
-            let mut allow = self.allow_scripts && writable;
-            let checkbox_enabled = !self.busy() || self.active_modal.is_some();
-            let resp = ui
-                .add_enabled(
-                    checkbox_enabled,
-                    egui::Checkbox::new(&mut allow, tr("Allow scripts")),
-                )
-                .on_hover_text(if writable {
-                    tr("Allow executing Auto Assembler and Lua scripts on the connected process")
-                } else {
-                    tr("Click to enable writes and allow scripts on the connected process")
-                })
-                .on_disabled_hover_text(tr("Script execution in progress"));
-            if resp.changed() {
-                if writable {
-                    if allow {
-                        self.set_allow_scripts(true);
-                    } else {
-                        action = HeaderAction::RequestDisallow;
-                    }
-                } else {
-                    action = HeaderAction::RequestConsent;
-                }
-            }
-            if !writable {
-                ui.colored_label(MUTED, tr("Read-only session"));
-            } else if self.busy() {
-                ui.spinner();
-                ui.colored_label(AMBER, tr("Running script…"));
-            } else if self.allow_scripts {
-                ui.colored_label(AMBER, tr("Scripts enabled"));
-                let timers = self.active_timers();
-                if timers > 0 {
-                    let badge = if timers == 1 {
-                        tr("1 timer").to_owned()
-                    } else {
-                        localized_format!("{timers} timers", "{timers} timer")
-                    };
-                    ui.colored_label(ACCENT, badge);
-                }
-            }
-        });
-        action
-    }
-
     /// Inspector live Lua output log and timer error banner.
     pub(super) fn output_controls(&mut self, ui: &mut Ui) {
         let mut shown = false;
@@ -1958,30 +1899,10 @@ fn run_live_step(
     }
 }
 
-/// Row-level text color helper exposed for `editor.rs` without duplicating style constants.
-pub(super) fn row_toggle_style(
-    active: bool,
-    running: bool,
-    has_error: bool,
-    can_toggle: bool,
-) -> (&'static str, Color32) {
-    if running {
-        ("…", AMBER)
-    } else if active {
-        ("[x]", ACCENT)
-    } else if has_error {
-        ("[ ]", Color32::LIGHT_RED)
-    } else if can_toggle {
-        ("[ ]", TEXT)
-    } else {
-        ("[ ]", MUTED)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desktop::tests::{click, frame, label};
+    use crate::desktop::tests::{checkbox, click, click_primary, frame, label, shortcut};
     use crate::desktop::{App, Editor, style};
     use std::time::Instant;
 
@@ -3062,7 +2983,7 @@ writeInteger(0x{data_addr:X}, 77)
         app.scanner.session = Some(Arc::clone(&session));
         app.doc = Some(Editor::new(Table::parse(xml.clone()).unwrap(), None));
 
-        // Initial render at 760x480: allow_scripts is false, "[ ]" toggle exists, Allow scripts visible.
+        // Initial render at 760x480: allow_scripts is false, the box exists, Allow scripts visible.
         let out = frame(&ctx, &mut app, vec![]);
         assert!(label(&out, "Allow scripts").is_some());
         assert!(!app.doc.as_ref().unwrap().scripts.allow_scripts());
@@ -3071,9 +2992,8 @@ writeInteger(0x{data_addr:X}, 77)
 
         // Opt-in via the GUI checkbox!
         click(&ctx, &mut app, "Allow scripts");
-        let out = frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
         assert!(app.doc.as_ref().unwrap().scripts.allow_scripts());
-        assert!(label(&out, "Scripts enabled").is_some());
 
         // 1. Activate the AA code-cave script entry via ScriptRunner!
         {
@@ -3234,7 +3154,6 @@ assert(1000, DE AD BE EF)
         // 1. ReadOnly session: "Allow scripts" is visible & disabled; clicking it must NOT enable scripts.
         let out = frame(&ctx, &mut app, vec![]);
         assert!(label(&out, "Allow scripts").is_some());
-        assert!(label(&out, "Read-only session").is_some());
         click(&ctx, &mut app, "Allow scripts");
         assert!(!app.doc.as_ref().unwrap().scripts.allow_scripts());
 
@@ -3249,9 +3168,8 @@ assert(1000, DE AD BE EF)
         assert!(label(&out, "Allow scripts").is_some());
         assert!(!app.doc.as_ref().unwrap().scripts.allow_scripts());
         click(&ctx, &mut app, "Allow scripts");
-        let out = frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
         assert!(app.doc.as_ref().unwrap().scripts.allow_scripts());
-        assert!(label(&out, "Scripts enabled").is_some());
 
         // 3. Click "Activate" in Inspector on Master Group (index 0): child assert fails -> error banner shown, zero active.
         click(&ctx, &mut app, "Activate");
@@ -3280,7 +3198,7 @@ assert(1000, DE AD BE EF)
                 .is_none()
         );
 
-        // 4. Select Toggle Group (moHideChildren) and activate via Inspector, then deactivate via row "[x]"!
+        // 4. Select Toggle Group (moHideChildren) and activate via Inspector, then deactivate via row the box!
         click(&ctx, &mut app, "Toggle Group");
         frame(&ctx, &mut app, vec![]);
         click(&ctx, &mut app, "Activate");
@@ -3295,12 +3213,12 @@ assert(1000, DE AD BE EF)
         let doc = app.doc.as_ref().unwrap();
         assert!(doc.scripts.is_active(doc.table.entries[2].key()));
         assert!(!doc.collapsed[2], "moHideChildren must expand Toggle Group");
-        assert!(label(&out, "[x]").is_some());
         assert!(label(&out, "1 script active").is_some());
         assert!(label(&out, "Nested Leaf").is_some());
 
-        // Click "[x]" in the table row to deactivate and re-collapse!
-        click(&ctx, &mut app, "[x]");
+        // Click the box in the table row to deactivate and re-collapse!
+        let mark = checkbox(&out, "Toggle Group", true).unwrap();
+        click_primary(&ctx, &mut app, mark);
         for _ in 0..400 {
             frame(&ctx, &mut app, vec![]);
             if !app.doc.as_ref().unwrap().scripts.busy() {
@@ -3321,7 +3239,6 @@ assert(1000, DE AD BE EF)
         app.settings.test_language(Language::Italian);
         let out = frame(&ctx, &mut app, vec![]);
         assert!(label(&out, "Consenti script").is_some());
-        assert!(label(&out, "Script abilitati").is_some());
         assert!(label(&out, "Attiva").is_some());
 
         // 6. Disconnecting resets allow_scripts cleanly!
@@ -4125,23 +4042,24 @@ writeInteger(0x{data_addr:X}, 77)
         app.scanner.hidden = true;
         app.doc = Some(Editor::new(Table::parse(xml).unwrap(), None));
 
-        // 1. Disconnected: clicking "[ ]" on the script row opens Scanner + focuses Process picker, never activates.
+        // 1. Disconnected: clicking the box on the script row opens Scanner + focuses Process picker, never activates.
         let out = frame(&ctx, &mut app, vec![]);
-        assert!(label(&out, "[ ]").is_some());
-        click(&ctx, &mut app, "[ ]");
+        let mark = checkbox(&out, "Boost Script", false).unwrap();
+        click_primary(&ctx, &mut app, mark);
         let out = frame(&ctx, &mut app, vec![]);
-        assert!(!app.scanner.hidden);
         assert!(label(&out, "Connect a process in Scanner first").is_some());
         assert!(!app.doc.as_ref().unwrap().rename);
         assert_eq!(send("READ"), "77");
 
-        // 2. Attach ReadOnly (Scanner hidden): clicking actual "[ ]" coordinates opens QuickConsent (never swallowed by row!).
+        // Choosing a game closes the list, which would cover the rows.
+        shortcut(&ctx, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        // 2. Attach ReadOnly (Scanner hidden): clicking actual the box coordinates opens QuickConsent (never swallowed by row!).
         let ro = Arc::new(launched.attach().unwrap());
         app.scanner.session = Some(ro);
         app.scanner.hidden = true;
-        frame(&ctx, &mut app, vec![]);
-
-        click(&ctx, &mut app, "[ ]");
+        let out = frame(&ctx, &mut app, vec![]);
+        let mark = checkbox(&out, "Boost Script", false).unwrap();
+        click_primary(&ctx, &mut app, mark);
         let out = frame(&ctx, &mut app, vec![]);
         assert!(label(&out, "Enable writes and scripts?").is_some());
         assert!(label(&out, "Enable & activate").is_some());
@@ -4221,11 +4139,11 @@ writeInteger(0x{data_addr:X}, 77)
             "script activation failed: {:?}",
             doc.scripts.error(key0)
         );
-        assert!(label(&out, "[x]").is_some());
         assert_eq!(send("READ"), "4242");
 
-        // 4. Click "[x]" directly on the row to deactivate and restore 77!
-        click(&ctx, &mut app, "[x]");
+        // 4. Click the box directly on the row to deactivate and restore 77!
+        let mark = checkbox(&out, "Boost Script", true).unwrap();
+        click_primary(&ctx, &mut app, mark);
         for _ in 0..400 {
             frame(&ctx, &mut app, vec![]);
             let doc = app.doc.as_ref().unwrap();

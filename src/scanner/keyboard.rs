@@ -20,7 +20,6 @@ impl Scanner {
         if pressed(Modifiers::COMMAND, Key::R) {
             self.range = Some(Default::default());
         } else if pressed(Modifiers::COMMAND, Key::K) {
-            self.hidden = false;
             self.focus_process = true;
         } else if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::D) {
             self.requested = Some(None);

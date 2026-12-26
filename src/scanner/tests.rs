@@ -42,7 +42,7 @@ fn project_preset_restores_controls_without_private_session_data() {
 fn render(scanner: &mut Scanner, ctx: &egui::Context) {
     ctx.run_ui(Default::default(), |ui| {
         scanner.poll(ui);
-        let mut panes = crate::desktop::workspace::Workspace::default().panes(ui, true);
+        let mut panes = crate::desktop::workspace::Workspace::default().panes(ui, true, false);
         scanner.draw(panes.scan.as_mut().unwrap())
     })
     .textures_delta

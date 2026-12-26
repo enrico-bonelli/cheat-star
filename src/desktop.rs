@@ -70,6 +70,37 @@ fn style(ctx: &Context) {
         s.visuals.widgets.inactive.bg_fill = Color32::from_rgb(45, 57, 75);
         s.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(45, 57, 75);
         s.visuals.widgets.noninteractive.fg_stroke.color = TEXT;
+        // Windows, menus and dividers in the blues of the panels.
+        let edge = Color32::from_rgb(52, 65, 84);
+        s.visuals.window_fill = SURFACE;
+        s.visuals.window_stroke = (1., edge).into();
+        s.visuals.faint_bg_color = Color32::from_rgb(31, 39, 53);
+        s.visuals.widgets.noninteractive.bg_fill = SURFACE;
+        s.visuals.widgets.noninteractive.bg_stroke = (1., Color32::from_rgb(42, 52, 68)).into();
+        let hot = &mut s.visuals.widgets.hovered;
+        hot.bg_fill = Color32::from_rgb(58, 74, 97);
+        hot.weak_bg_fill = hot.bg_fill;
+        hot.bg_stroke = (1., Color32::from_rgb(86, 109, 138)).into();
+        let pressed = &mut s.visuals.widgets.active;
+        pressed.bg_fill = Color32::from_rgb(37, 85, 87);
+        pressed.weak_bg_fill = pressed.bg_fill;
+        pressed.bg_stroke = (1., ACCENT).into();
+        let open = &mut s.visuals.widgets.open;
+        open.bg_fill = Color32::from_rgb(35, 45, 61);
+        open.weak_bg_fill = open.bg_fill;
+        open.bg_stroke = (1., edge).into();
+        let small = s.text_styles.get_mut(&egui::TextStyle::Small);
+        small.expect("built-in text style").size = 11.;
+        let widgets = &mut s.visuals.widgets;
+        for look in [
+            &mut widgets.noninteractive,
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+            &mut widgets.open,
+        ] {
+            look.corner_radius = 4.into();
+        }
     });
 }
 
@@ -169,7 +200,7 @@ enum ConsentAction {
     EditTableValue { key: usize },
     FreezeTableValue { key: usize },
     EditMultipleTableValues { keys: Vec<usize> },
-    FreezeMultipleTableValues { keys: Vec<usize> },
+    ActivateRows { keys: Vec<usize>, scripts: bool },
 }
 
 struct QuickConsent {
@@ -462,6 +493,7 @@ impl App {
                 doc.organization = Default::default();
                 doc.watches.rekey(&old_keys, &doc.table);
                 doc.scripts.rekey(&old_keys, &doc.table);
+                doc.rekey_batch(&old_keys);
                 self.error = None;
             }
             Err(err) => {
@@ -576,14 +608,14 @@ impl App {
                     ctx.request_repaint();
                 }
             }
-            ConsentAction::FreezeMultipleTableValues { keys } => {
-                if let Some(doc) = &mut self.doc
-                    && let Some(session) = self.scanner.session.as_ref()
-                {
-                    doc.watches.bind(Some(session));
-                    if let Err(err) = doc.freeze_keys(&keys) {
-                        self.error = Some(err);
+            ConsentAction::ActivateRows { keys, scripts } => {
+                if let Some(doc) = &mut self.doc {
+                    doc.watches.bind(self.scanner.session.as_ref());
+                    doc.scripts.bind(self.scanner.session.as_ref());
+                    if scripts {
+                        doc.scripts.set_allow_scripts(true);
                     }
+                    doc.switch_rows(keys, true);
                     ctx.request_repaint();
                 }
             }
@@ -615,11 +647,8 @@ impl App {
     }
 
     fn draw_session_bar(&mut self, ui: &mut Ui, ctx: &Context) {
-        let Some(session) = self.scanner.session.as_ref().cloned() else {
-            return;
-        };
-        let proc = session.process();
-        let writable = session.is_writable();
+        let session = self.scanner.session.clone();
+        let writable = session.as_ref().is_some_and(|s| s.is_writable());
         let busy = self.scanner.busy();
         let mut request_scripts_consent = false;
         let mut read_only = false;
@@ -636,23 +665,34 @@ impl App {
                 ui.spacing_mut().interact_size.y = 20.;
                 ui.spacing_mut().item_spacing.x = 6.;
                 ui.horizontal(|ui| {
-                    let dot_color = if writable { AMBER } else { ACCENT };
-                    ui.colored_label(dot_color, "●");
-                    let badge = format!("{} · PID {}", proc.name, proc.pid);
-                    let mode_label = if busy {
-                        tr("Attaching…")
-                    } else if writable {
-                        tr("Writable")
-                    } else {
-                        tr("Read only")
+                    let color = match &session {
+                        None => MUTED,
+                        Some(_) if writable => AMBER,
+                        Some(_) => ACCENT,
                     };
-                    let reserve = if self.doc.is_some() { 470. } else { 355. };
-                    ui.add_sized(
-                        [(ui.available_width() - reserve).clamp(72., 240.), 22.],
-                        egui::Label::new(RichText::new(&badge).strong().color(TEXT)).truncate(),
-                    )
-                    .on_hover_text(&badge);
-                    ui.colored_label(dot_color, mode_label);
+                    // The fonts have no filled circle.
+                    let (dot, _) = ui.allocate_exact_size(vec2(12., 22.), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.5, color);
+                    let reserve = match (&session, &self.doc) {
+                        (None, _) => 0.,
+                        (Some(_), None) => 340.,
+                        (Some(_), Some(_)) => 540.,
+                    };
+                    let room = ui.available_width() - reserve;
+                    self.scanner.process_picker(ui, room);
+                    let Some(session) = &session else {
+                        return;
+                    };
+                    ui.colored_label(
+                        color,
+                        if busy {
+                            tr("Attaching…")
+                        } else if writable {
+                            tr("Writable")
+                        } else {
+                            tr("Read only")
+                        },
+                    );
                     if busy {
                         ui.spinner();
                     }
@@ -715,7 +755,7 @@ impl App {
                             {
                                 self.hotkeys.set_enabled(hk_on, ctx);
                             }
-                            doc.scripts.bind(Some(&session));
+                            doc.scripts.bind(Some(session));
                             let mut allow = doc.scripts.allow_scripts();
                             let enabled = !doc.scripts.busy() || doc.scripts.modal_open();
                             let resp = ui
@@ -762,7 +802,8 @@ impl App {
             (
                 ConsentAction::Scripts {
                     toggle_key: Some(_),
-                },
+                }
+                | ConsentAction::ActivateRows { scripts: true, .. },
                 true,
             ) => (
                 tr("Enable writes and scripts?"),
@@ -782,7 +823,10 @@ impl App {
                 ),
                 tr("Enable writes & scripts"),
             ),
-            (ConsentAction::Scripts { .. }, false) => (
+            (
+                ConsentAction::Scripts { .. } | ConsentAction::ActivateRows { scripts: true, .. },
+                false,
+            ) => (
                 tr("Enable scripts?"),
                 localized_format!(
                     "Allow running scripts on {}?",
@@ -807,7 +851,7 @@ impl App {
             ),
             (
                 ConsentAction::FreezeTableValue { .. }
-                | ConsentAction::FreezeMultipleTableValues { .. },
+                | ConsentAction::ActivateRows { scripts: false, .. },
                 _,
             ) => (
                 tr("Enable writes?"),
@@ -1030,16 +1074,6 @@ impl App {
                         if doc.table.changed() {
                             ui.colored_label(ACCENT, tr("Unsaved"));
                         }
-                        if !doc.organization.extra.is_empty() {
-                            ui.colored_label(
-                                ACCENT,
-                                localized_format!(
-                                    "{} selected",
-                                    "{} selezionate",
-                                    doc.organization.extra.len() + 1
-                                ),
-                            );
-                        }
                         doc.watches.status(ui);
                         doc.scripts.status(ui);
                         if self.hotkeys.enabled() {
@@ -1127,7 +1161,9 @@ impl App {
             self.scanner.shortcuts(&ctx);
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            let mut panes = self.workspace.panes(ui, !self.scanner.hidden);
+            let mut panes =
+                self.workspace
+                    .panes(ui, !self.scanner.hidden, self.scanner.nothing_found_yet());
             if let Some(scan) = &mut panes.scan {
                 self.scanner.draw(scan);
                 if let Some(request) = self.scanner.transfer.take() {
@@ -1157,13 +1193,17 @@ impl App {
             }
             let mut pending_consent: Option<ConsentAction> = None;
             let mut add_requested = false;
-            let mut disallow_scripts = false;
             if let Some(doc) = &mut self.doc {
                 doc.watches.bind(self.scanner.session.as_ref());
                 doc.scripts.bind(self.scanner.session.as_ref());
                 if doc.poll_scripts(&ctx) {
                     self.scanner.visible.invalidate();
                 }
+                // Closing or switching the game stops the scripts instead.
+                if self.pending.is_some() {
+                    doc.batch = None;
+                }
+                doc.advance_batch(&ctx);
                 doc.watches.tick(&panes.table.list);
                 doc.sync_and_dispatch_hotkeys(
                     &ctx,
@@ -1212,8 +1252,6 @@ impl App {
                 if let Some(idx) = doc.request_script_toggle.take() {
                     let key = doc.table.entries.get(idx).map(cheat_star::Entry::key);
                     pending_consent = Some(ConsentAction::Scripts { toggle_key: key });
-                } else if std::mem::take(&mut doc.request_allow_scripts) {
-                    pending_consent = Some(ConsentAction::Scripts { toggle_key: None });
                 } else if let Some(key) = doc.request_value_edit.take() {
                     if doc.watches.writable() {
                         doc.open_batch_edit(vec![key]);
@@ -1224,11 +1262,13 @@ impl App {
                     pending_consent = Some(ConsentAction::FreezeTableValue { key });
                 } else if let Some(keys) = doc.request_batch_edit.take() {
                     pending_consent = Some(ConsentAction::EditMultipleTableValues { keys });
-                } else if let Some(keys) = doc.request_batch_freeze.take() {
-                    pending_consent = Some(ConsentAction::FreezeMultipleTableValues { keys });
+                } else if let Some(rows::Request { keys, scripts }) = doc.request_rows.take() {
+                    pending_consent = Some(ConsentAction::ActivateRows { keys, scripts });
+                }
+                if let Some(notice) = doc.notice.take() {
+                    self.error = Some(notice);
                 }
                 add_requested = std::mem::take(&mut doc.add_requested);
-                disallow_scripts = std::mem::take(&mut doc.request_disallow_scripts);
             } else {
                 let ui = &mut panes.table.list;
                 ui.horizontal(|ui| {
@@ -1266,9 +1306,6 @@ impl App {
             }
             if let Some(action) = pending_consent {
                 self.request_consent(action);
-            }
-            if disallow_scripts {
-                self.request(Pending::DisallowScripts, &ctx);
             }
         });
         if !self.settings.open
@@ -1451,12 +1488,14 @@ struct Editor {
     find_pointers: Option<(u64, Kind)>,
     find_access: Option<(u64, Kind, cheat_star::scan::WatchAccess)>,
     request_script_toggle: Option<usize>,
-    request_allow_scripts: bool,
-    request_disallow_scripts: bool,
     request_value_edit: Option<usize>,
     request_value_freeze: Option<usize>,
     request_batch_edit: Option<Vec<usize>>,
-    request_batch_freeze: Option<Vec<usize>>,
+    request_rows: Option<rows::Request>,
+    batch: Option<rows::Batch>,
+    /// Outcome of a command on rows, for the message of the window.
+    notice: Option<String>,
+    scroll_to_selected: bool,
     reveal_added: bool,
 }
 
@@ -1466,6 +1505,8 @@ mod editor;
 mod forms;
 #[path = "desktop/repair.rs"]
 mod repair;
+#[path = "desktop/rows.rs"]
+mod rows;
 #[path = "desktop/scripts.rs"]
 mod scripts;
 #[cfg(test)]

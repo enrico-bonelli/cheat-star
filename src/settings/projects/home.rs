@@ -425,7 +425,10 @@ mod tests {
     use tempfile::tempdir;
 
     fn start(dir: &Path) -> (App, Context) {
-        let settings = Settings::from_path(Some(dir.join("settings.json")));
+        let settings = Settings::from_path(
+            Some(dir.join("settings.json")),
+            crate::desktop::i18n::Language::Italian,
+        );
         let mut app = App::from_settings(settings);
         let ctx = Context::default();
         crate::desktop::style(&ctx);

@@ -284,7 +284,6 @@ impl Scanner {
     }
 
     pub(super) fn focus_process(&mut self) {
-        self.hidden = false;
         self.focus_process = true;
     }
 
@@ -591,6 +590,11 @@ impl Scanner {
         }
     }
 
+    /// The results need one line only, so the table gets their room.
+    pub(super) fn nothing_found_yet(&self) -> bool {
+        self.results.is_none()
+    }
+
     fn focused_hit(&self) -> Option<usize> {
         let hits = self.results.as_ref()?.snapshot.hits();
         match self.selection.rows.len() {
@@ -613,17 +617,29 @@ impl Scanner {
         }
     }
 
-    fn process_picker(&mut self, ui: &mut Ui) {
+    /// Choose, change or leave the game. `room` is the width to use.
+    pub(super) fn process_picker(&mut self, ui: &mut Ui, room: f32) {
         ui.horizontal(|ui| {
-            ui.strong(tr("Process"));
+            if room > 300. || self.session.is_none() {
+                ui.strong(tr("Process"));
+            }
             let label = self
                 .selected
                 .as_ref()
                 .map(|g| format!("{} · {}", g.name, g.pid))
                 .unwrap_or_else(|| tr("Select a game").into());
             let mut selected = None;
-            let spare = if self.selected.is_some() { 209. } else { 0. };
-            let width = (ui.available_width() - spare).clamp(110., 330.);
+            // Without room for its button, the list offers to disconnect.
+            let roomy = room > 380.;
+            let spare = if self.selected.is_some() && (roomy || self.session.is_none()) {
+                170.
+            } else if self.session.is_some() && room <= 300. {
+                0.
+            } else {
+                70.
+            };
+            let width = (room - spare).clamp(96., 300.);
+            let mut leave = false;
             ui.add_enabled_ui(self.job.is_none(), |ui| {
                 if std::mem::take(&mut self.focus_process) {
                     egui::Popup::open_id(
@@ -663,6 +679,13 @@ impl Scanner {
                                 enter
                             })
                             .inner;
+                        if self.selected.is_some() && !roomy {
+                            leave = ui.button(tr("Disconnect")).clicked();
+                            if leave {
+                                ui.close();
+                            }
+                            ui.separator();
+                        }
                         let q = self.search.trim().to_lowercase();
                         let mut found = 0;
                         let mut candidate = None;
@@ -702,14 +725,14 @@ impl Scanner {
                 self.requested = Some(selected);
                 self.focus_value = true;
             }
-            if self.selected.is_some() {
+            if let Some(game) = &self.selected {
                 if self.session.is_none()
                     && ui
                         .add_enabled(self.job.is_none(), Button::new(tr("Reconnect")))
                         .on_hover_text(tr("Retry attaching to the selected process"))
                         .clicked()
                 {
-                    match self.selected.as_ref().unwrap().attach() {
+                    match game.attach() {
                         Ok(session) => {
                             self.session = Some(Arc::new(session));
                             self.transfer = Some(Transfer::Connect);
@@ -718,18 +741,11 @@ impl Scanner {
                         Err(err) => self.error = Some(crate::desktop::i18n::engine(&err)),
                     }
                 }
-                if self.session.is_some()
+                leave |= roomy
                     && ui
-                        .button(tr("Memory"))
-                        .on_hover_text(tr("Open memory viewer · Ctrl+M"))
-                        .clicked()
-                {
-                    self.browse_result();
-                }
-                if ui
-                    .add_enabled(self.job.is_none(), Button::new(tr("Disconnect")))
-                    .clicked()
-                {
+                        .add_enabled(self.job.is_none(), Button::new(tr("Disconnect")))
+                        .clicked();
+                if leave {
                     self.requested = Some(None);
                 }
             }
@@ -737,29 +753,20 @@ impl Scanner {
     }
 
     pub fn draw(&mut self, panes: &mut crate::desktop::workspace::Row) {
-        let ui = &mut panes.list;
-        self.process_picker(ui);
-        ui.separator();
-        self.results(ui);
+        self.results(&mut panes.list);
         let ui = &mut panes.tools;
         ScrollArea::vertical()
             .id_salt("scanner-options")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let writable = self.session.as_ref().is_some_and(|s| s.is_writable());
                 ui.horizontal(|ui| {
                     ui.heading(tr("Value scanner"));
-                    if self.history.is_empty() || ui.available_width() > 188. {
-                        if writable {
-                            ui.colored_label(AMBER, tr("Writable"));
-                        } else {
-                            ui.colored_label(ACCENT, tr("Read only"));
-                        }
-                    }
                     self.history_menu(ui);
                 });
                 self.controls(ui);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().button_padding.x = 5.;
+                    ui.spacing_mut().item_spacing.x = 5.;
                     if ui
                         .add_enabled(!self.busy(), Button::new(tr("Range scan")))
                         .on_hover_text("AOB · UTF · Float · Bits · Group · Ctrl+R")
@@ -798,9 +805,11 @@ impl Scanner {
 
     fn results(&mut self, ui: &mut Ui) {
         let Some(set) = &self.results else {
-            ui.strong(tr("Scan results"));
-            ui.add_space((ui.available_height() * 0.32).max(0.));
-            ui.vertical_centered(|ui| {
+            ui.horizontal(|ui| {
+                ui.strong(tr("Scan results"));
+                if self.job.is_some() {
+                    ui.spinner();
+                }
                 ui.colored_label(
                     MUTED,
                     if self.job.is_some() {

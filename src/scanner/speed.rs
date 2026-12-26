@@ -66,6 +66,20 @@ impl Speed {
             RichText::new(title).color(AMBER)
         };
         let writable = session.is_writable();
+        // This scope cannot move to the next line by itself.
+        let wide = egui::WidgetText::from(title.clone())
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Button,
+            )
+            .size()
+            .x
+            + 2. * ui.spacing().button_padding.x;
+        if ui.available_size_before_wrap().x < wide {
+            ui.end_row();
+        }
         ui.add_enabled_ui(enabled && writable, |ui| {
             // Stay open while a speed is typed.
             let config =
