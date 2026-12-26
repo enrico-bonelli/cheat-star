@@ -11,6 +11,8 @@ pub(super) struct HostContext<'a, 'b> {
     pub fatal: &'a Rc<RefCell<Option<Fatal>>>,
     pub progress: &'a Rc<Progress>,
     pub aa_depth: &'a Cell<usize>,
+    /// The outermost script is really executed and not only checked.
+    pub aa_runs: &'a Cell<bool>,
     pub aa_owners: &'a RefCell<BTreeMap<String, mlua::Table>>,
     pub stack: &'a RefCell<Vec<BTreeMap<String, String>>>,
     pub output: &'a RefCell<Vec<String>>,
@@ -35,6 +37,15 @@ impl HostContext<'_, '_> {
         Ok(())
     }
 
+    /// As in Cheat Engine, `{$lua}` blocks of a script may write to memory and
+    /// wait when it runs. Scripts use this to tell their own hooks to stop.
+    pub(super) fn allow_when_run(&self) -> mlua::Result<()> {
+        if self.aa_runs.get() && self.aa_depth.get() == 1 {
+            return Ok(());
+        }
+        self.allow_mutation()
+    }
+
     pub(super) fn resolve(&self, target: OfflineTarget<'_>) -> mlua::Result<u64> {
         match self.backend {
             Some(memory) => memory
@@ -48,7 +59,7 @@ impl HostContext<'_, '_> {
     }
 
     pub(super) fn patch(&self, at: u64, data: &[u8]) -> mlua::Result<()> {
-        self.allow_mutation()?;
+        self.allow_when_run()?;
         if !self.writable {
             return Err(Error::external(crate::scan::AccessError::ReadOnly));
         }
@@ -316,8 +327,12 @@ pub(super) fn install_common_host<'scope, 'b: 'scope>(
         api.bind("clockSeconds", move |_, ()| {
             Ok(start.elapsed().as_secs_f64())
         })?;
+        api.bind("dates", |lua, ()| {
+            lua.named_registry_value::<mlua::Table>(crate::lua::DATE_FUNCTIONS)
+        })?;
     }
     api.bind("allowMutation", move |_, ()| ctx.allow_mutation())?;
+    api.bind("allowWhenRun", move |_, ()| ctx.allow_when_run())?;
     api.bind("check", move |_, caught: mlua::Value| {
         // A protected call may already have the original callback traceback.
         // Still enforce the watchdog at every boundary, even after pcall.
@@ -937,6 +952,8 @@ pub(super) fn install_common_host<'scope, 'b: 'scope>(
                 }
                 ctx.aa_depth.set(ctx.aa_depth.get() + 1);
                 let _guard = DepthGuard(ctx.aa_depth);
+                ctx.aa_runs.set(true);
+                let _runs = RunGuard(ctx.aa_runs);
                 let env = ctx
                     .lua_env_slot
                     .borrow()
@@ -1020,6 +1037,20 @@ pub(super) fn install_common_host<'scope, 'b: 'scope>(
                 run_aa_closure(lua, script, enable, info, CaveOwner::Record(key))
             },
         )?;
+        if let Backend::Live {
+            session, policy, ..
+        } = memory
+        {
+            // Allowed while a script is prepared: scripts connect in their
+            // first lines, and nothing here changes the game's state.
+            api.bind(
+                "mono",
+                move |lua, (question, a, b, c): (String, mlua::Value, mlua::Value, mlua::Value)| {
+                    check_fatal(ctx.fatal, ctx.progress)?;
+                    mono::answer(lua, session, *policy, ctx.progress, &question, (a, b, c))
+                },
+            )?;
+        }
         api.bind("getSpeed", move |_, ()| {
             check_fatal(ctx.fatal, ctx.progress)?;
             memory.speed().map_err(Error::external)

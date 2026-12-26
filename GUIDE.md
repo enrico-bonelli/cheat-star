@@ -537,7 +537,7 @@ assert(getAddressSafe("Energy") == nil)
 
 Run `cheat-star --run-lua TABLE.CT [ID[@ENTRY]] --pid PID` or `cheat-star --run-lua TABLE.CT [ID[@ENTRY]] --launch -- PROGRAM [ARGS...]` (or send `{"op":"run_lua",...}` in a `--session` JSONL terminal) to evaluate trusted table Lua against a live Linux or Wine process. Sessions attach read-only by default; add `--allow-write` to explicitly enable live `write*` functions, `memrec.Value` assignments, and writable AA byte rows (`db`/`dw`/`dd`/`dq`) under `WritePolicy::PrivateData`. Live flags cannot be combined with `--memory`, `--simulate-writes`, or `--local-data`. On Linux, `--launch` enables `PR_SET_CHILD_SUBREAPER` via safe `rustix` (`0` `unsafe`) before spawning so orphaned descendants in the launched subtree (such as Wine/Proton WoW64 32-bit child processes) stay under Cheat Star's ancestry under Yama `ptrace_scope = 1`; this applies only to the launched subtree and does not bypass Yama for externally launched processes, separate user namespaces, or non-dumpable targets. Launched children are always terminated and reaped on exit, error, or timeout, and `reap_adopted` individually reaps already-exited (`Z`) adopted zombies via `waitpid(Some(pid), NOHANG)` without signaling or terminating still-running adopted processes. `CHEAT_STAR_LUA_TIMEOUT` (1..3600 seconds, default 5) bounds both `--run-lua` and JSONL `run_lua` cooperatively.
 
-In live sessions, `getOpenedProcessID()` returns the attached PID, `enumModules()` discovers live ELF/PE modules directly from target memory, `AOBScan`/`AOBScanModule`/`AOBScanUnique`/`AOBScanModuleUnique` (plus `aobScan*` camelCase aliases) and `createMemScan` query live readable mappings, `disassemble(address)` / `getInstructionSize(address)` / `splitDisassembledString(line)` provide Cheat Engine-compatible x86/x86-64 disassembly (also available on offline `--memory` images, with `splitDisassembledString` available offline without an image), `assemble(instruction, address)` encodes x86/x86-64 instructions to a 1-indexed byte table, `autoAssembleCheck(script, enable, targetSelf)` dry-runs multi-pass Auto Assembler scripts with zero writes and zero remote allocations, `autoAssemble(script, targetSelf)` executes multi-pass Auto Assembler scripts (including embedded `{$lua}`→AA string splicing, `define()`, `aobscan`/`aobscanmodule`, `assert`, `readmem`, `reassemble`, `label`, `registersymbol`/`unregistersymbol`, `db`/`dw`/`dd`/`dq`, native x86/x86-64 instructions with rollback, and `alloc`/`globalalloc`/`dealloc` code caves on writable Linux `WritePolicy::CodePatch` sessions; write patches require `--simulate-writes` on images or a writable live session and respect `WritePolicy`, rejecting read-only sessions with `read_only`; remote `alloc`/`globalalloc`/`dealloc` return `unsupported` on offline images and reject unknown names in `dealloc(name)` while staying idempotent on `[DISABLE]` retries after `busy`), `allocateMemory(size[, baseAddress])` and `deAlloc(address[, size])` manage remote RWX mappings on writable `WritePolicy::CodePatch` sessions (live on **Linux native, Wine, and Proton, 64-bit and 32-bit** via `CS == 0x33` thread selection + Linux 6.4+ `SudGuard` + `MAP_FIXED_NOREPLACE` gap preservation, bounded by per-session allocation count and byte caps), `{$lua}` blocks in `<AssemblerScript>` records can return AA strings when a memory/live backend is active, and the safe extended Lua 5.3 helpers (`setmetatable`, `getmetatable`, `rawset`, `rawlen`, `bit32` including `lrotate`/`rrotate`, and monotonic `os.clock()`) are enabled while keeping adapter metatables protected and `os.execute`/`io`/`load`/`require` unavailable.
+In live sessions, `getOpenedProcessID()` returns the attached PID, `enumModules()` discovers live ELF/PE modules directly from target memory, `AOBScan`/`AOBScanModule`/`AOBScanUnique`/`AOBScanModuleUnique` (plus `aobScan*` camelCase aliases) and `createMemScan` query live readable mappings, `disassemble(address)` / `getInstructionSize(address)` / `splitDisassembledString(line)` provide Cheat Engine-compatible x86/x86-64 disassembly (also available on offline `--memory` images, with `splitDisassembledString` available offline without an image), `assemble(instruction, address)` encodes x86/x86-64 instructions to a 1-indexed byte table, `autoAssembleCheck(script, enable, targetSelf)` dry-runs multi-pass Auto Assembler scripts with zero writes and zero remote allocations, `autoAssemble(script, targetSelf)` executes multi-pass Auto Assembler scripts (including embedded `{$lua}`→AA string splicing, `define()`, `aobscan`/`aobscanmodule`, `assert`, `readmem`, `reassemble`, `label`, `registersymbol`/`unregistersymbol`, `db`/`dw`/`dd`/`dq`, native x86/x86-64 instructions with rollback, and `alloc`/`globalalloc`/`dealloc` code caves on writable Linux `WritePolicy::CodePatch` sessions; write patches require `--simulate-writes` on images or a writable live session and respect `WritePolicy`, rejecting read-only sessions with `read_only`; remote `alloc`/`globalalloc`/`dealloc` return `unsupported` on offline images and reject unknown names in `dealloc(name)` while staying idempotent on `[DISABLE]` retries after `busy`), `allocateMemory(size[, baseAddress])` and `deAlloc(address[, size])` manage remote RWX mappings on writable `WritePolicy::CodePatch` sessions (live on **Linux native, Wine, and Proton, 64-bit and 32-bit** via `CS == 0x33` thread selection + Linux 6.4+ `SudGuard` + `MAP_FIXED_NOREPLACE` gap preservation, bounded by per-session allocation count and byte caps), `{$lua}` blocks in `<AssemblerScript>` records can return AA strings when a memory/live backend is active, and the safe extended Lua 5.3 helpers (`setmetatable`, `getmetatable`, `rawset`, `rawlen`, `bit32` including `lrotate`/`rrotate`, monotonic `os.clock()`, and `os.date`, `os.time` and `os.difftime`) are enabled while keeping adapter metatables protected and `os.execute`/`io`/`load`/`require` unavailable.
 
 **`createThread` and `luacall`**
 
@@ -553,6 +553,10 @@ In live sessions, `getOpenedProcessID()` returns the attached PID, `enumModules(
 - At most 32 windows are shown at a time.
 - `showModal`, `Anchors`, images and drawing on a `Canvas` are not supported.
 
+**`align`**
+
+- `align 10 CC` in Auto Assembler fills up to the next multiple of 10 (hexadecimal) with the byte CC. Without a second number the filling is 00.
+
 **Speedhack**
 
 - `speedhack_setSpeed(speed)` lets the clocks of the game run faster or slower, from 0 to 1000. `speedhack_getSpeed()` returns the speed. In the app use **Speed** in the scanner, in a terminal session `{"op":"speed","speed":2,"allow_code_patch":true}`.
@@ -564,7 +568,7 @@ In live sessions, `getOpenedProcessID()` returns the attached PID, `enumModules(
 
 **Auto Assembler checks and recovery**
 
-The JSONL commands `auto_assemble_check` and `auto_assemble` have no Lua runtime. Use the Lua API in a trusted table for scripts with embedded `{$lua}`. During preparation of an AA batch, embedded Lua can read values and return assembly text. Direct memory writes, symbol changes, callback registration and nested AA execution are rejected. Printed output and changes to shared Lua objects are outside the batch. Keep the original `disableInfo` returned on enable for private labels and activation-specific wildcard cleanup.
+The JSONL commands `auto_assemble_check` and `auto_assemble` have no Lua runtime. Use the Lua API in a trusted table for scripts with embedded `{$lua}`. During preparation of an AA batch, embedded Lua can read values and return assembly text. Symbol changes, callback registration and nested AA execution are rejected. `write*` functions and `sleep` work when the script is really executed, as in Cheat Engine, and are rejected by checks. Such a write happens before the patches of the script and remains if the script then fails. Printed output and changes to shared Lua objects are outside the batch. Keep the original `disableInfo` returned on enable for private labels and activation-specific wildcard cleanup.
 
 With `--memory` and `--simulate-writes`, CT records can use native instructions and an origin supplied by Lua followed by a data row. This fallback runs only in simulation. Image patches are limited to 4,096 bytes each. The Lua run allows 4,096 writes and 1 MiB in total. The engine validates the batch before applying it. If a normal write fails it tries to restore earlier patches in reverse order. A partial write or failed restore is terminal. A running process can change its own memory between operations.
 
@@ -620,6 +624,32 @@ Scripts that write to a fixed address break when an update moves the game's code
 Values whose pointer starts at a fixed place in a module are searched too, up to 64 KiB around the old place. Cheat Star looks for a start from which every pointer of the chain can still be followed, so **load a saved game first**: in the main menu most chains lead nowhere. The window shows the value found, which you can compare with the game. A value counts as **Found** when only one start works and the chain has at least three pointers, or when another value confirms the same start. **Leads to a value** means that the chain works, not that the value is the right one. If the game also changed its offsets, use the pointer scan. Values at a fixed address without a pointer cannot be checked.
 
 `cheat-star --repair-table TABLE.CT --pid PID` prints the same report as JSON. `--exe PROGRAM.exe` reads a Windows program or DLL from disk instead, without starting the game, and cannot search for pointers. `--output NEW.CT` also saves a copy with the scripts and values whose result is `repaired`.
+
+## Classes of Mono and IL2CPP games
+
+Most Unity games run on Mono or IL2CPP. Cheat Star can ask that runtime for the classes of the game while it runs.
+
+1. Connect to the game and enable writes.
+2. Choose **Game classes** in the scanner, then **Read classes**.
+3. **Look in** starts with the code of the game, which Unity keeps in `Assembly-CSharp`. The libraries of Unity and .NET are at the end of that list. Type part of a class name and choose the class on the left.
+
+- **Fields** shows names, types and current values. Fields shared by the whole game can be added to the table at once. For those that every object has, choose **Find objects** first, then go through the objects with the arrows.
+- **Methods**: a click shows the code. The right-click menu copies its address or its name for scripts.
+- **Find objects** searches the memory for objects of exactly that class. Some may no longer be in use or be false hits with senseless values. Mono outside Unity moves objects, so their addresses can change.
+
+Scripts and tables use the names directly:
+
+- Auto Assembler accepts `Class:Method`, `Namespace.Class:Method` and `Namespace:Class:Method` where an address is expected, also with an offset such as `Player:Hurt+1A`. The method is compiled first if the game has not used it yet.
+- `aobscanregion(name,start,end,pattern)` searches between two addresses, which is how many of these scripts find the place inside a method.
+- In Lua, call `LaunchMonoDataCollector()` first. Then `mono_findClass`, `mono_class_enumFields`, `mono_class_enumMethods`, `mono_class_findMethod`, `mono_compile_method`, `mono_class_getStaticFieldAddress`, `mono_class_findInstancesOfClassListOnly`, `mono_object_getClass`, `mono_string_readString`, `mono_getJitInfo` and the related functions work as in Cheat Engine.
+
+How it works and what it cannot do:
+
+- Cheat Star loads no library into the game. It writes a small block of code and starts one thread there, which asks the runtime and ends after some seconds without questions. This needs a writable session that may change code, as the desktop has once writes are enabled. `--run-lua` from a terminal does not allow it.
+- `mono_invoke_method` and other functions that run code of the game are not available.
+- Native Linux games must be 64-bit. Windows games under Wine and Proton can be 64-bit or 32-bit.
+- Games whose functions have been hidden or renamed, and programs on CoreCLR or .NET Framework, are not supported.
+- Do not use it in online games.
 
 ## Organize a table
 

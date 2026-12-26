@@ -35,8 +35,9 @@ Cheat Star lets you inspect, edit, and run Cheat Engine XML tables (`.CT`) nativ
 ### Auto Assembler, Code Caves & Persistent Lua 5.3
 - **Tables for other game versions:** Warns before a script overwrites code it was not written for, and finds the new addresses from the original instructions kept in the table ([guide](GUIDE.md#tables-for-another-game-version)).
 - **Group scan and speedhack:** Finds several neighbouring values with Cheat Engine's group syntax. Changes the game speed under Wine and Proton, 32-bit and 64-bit.
+- **Unity games (Mono and IL2CPP):** Browses the classes, fields and methods of the running game, and runs scripts that use Cheat Engine's `mono_*` functions or `Class:Method` names ([guide](GUIDE.md#classes-of-mono-and-il2cpp-games)).
 - **Windows of Lua tables:** Forms that a table creates with `createForm` open as real windows.
-- **Multi-pass Auto Assembler engine:** Supports `define`, `aobscan`/`aobscanmodule`, `assert`, `readmem`, `reassemble`, `label`, `registersymbol`/`unregistersymbol`, embedded `{$lua}`→AA splicing, and `alloc`/`globalalloc`/`dealloc` code caves (±2 GiB near-allocation via `MAP_FIXED_NOREPLACE`) with side-effect-free dry runs (`autoAssembleCheck`), RIP-guarded patching, and automatic rollback on failure.
+- **Multi-pass Auto Assembler engine:** Supports `define`, `aobscan`/`aobscanmodule`/`aobscanregion`, `assert`, `readmem`, `reassemble`, `label`, `registersymbol`/`unregistersymbol`, embedded `{$lua}`→AA splicing, and `alloc`/`globalalloc`/`dealloc` code caves (±2 GiB near-allocation via `MAP_FIXED_NOREPLACE`) with side-effect-free dry runs (`autoAssembleCheck`), RIP-guarded patching, and automatic rollback on failure.
 - **Persistent live Lua 5.3 VM:** Desktop `.CT` script toggles (`[ENABLE]`/`[DISABLE]`, `moActivateChildrenAsWell`, `moDeactivateChildrenAsWell`, `moHideChildren`, `moAlwaysHideChildren` with reverse-order rollback) run on a persistent sandboxed Lua 5.3 VM (`64 MiB` cap, configurable timeout, built-in native API profiler) preserving globals, `<LuaScript>` state, real-time `createTimer` callbacks, interactive `inputQuery`/`messageDialog`/`showSelectionList` modals, and clipboard bridging across toggles.
 - **Broad CE Lua API compatibility:** Includes `*ByteTable*` conversions, global bitwise helpers (`bAnd`–`bNot`), `patchCode`, `compareExchangeInteger`, `fullAccess`, `allocateMemory`/`deAlloc`, `pause`/`unpause`, `getPreviousOpcode`, `registerCustomTypeAutoAssembler` (static `iced-x86` validation + safe emulation without native host code execution), and `debug_setBreakpoint` (`DR0–DR3`).
 
@@ -65,15 +66,15 @@ Cheat Star lets you inspect, edit, and run Cheat Engine XML tables (`.CT`) nativ
 Download the latest `Cheat_Star-*-x86_64.AppImage` (linked against Debian 12 `GLIBC_2.36` ceiling) and run:
 
 ```sh
-chmod +x Cheat_Star-0.8.4-x86_64.AppImage
-./Cheat_Star-0.8.4-x86_64.AppImage
+chmod +x Cheat_Star-0.9.0-x86_64.AppImage
+./Cheat_Star-0.9.0-x86_64.AppImage
 ```
 
 Optional desktop menu integration:
 
 ```sh
-./Cheat_Star-0.8.4-x86_64.AppImage --install-desktop
-./Cheat_Star-0.8.4-x86_64.AppImage --uninstall-desktop
+./Cheat_Star-0.9.0-x86_64.AppImage --install-desktop
+./Cheat_Star-0.9.0-x86_64.AppImage --uninstall-desktop
 ```
 
 See [RELEASE.md](RELEASE.md) for checksum verification and clean-room build details.
@@ -173,7 +174,7 @@ cargo run --locked --example check -- examples/tour.CT
 - **Explicit opt-in:** Opening a `.CT` file never executes Lua or Auto Assembler. Live sessions default to `ReadOnly`; memory writes default to `WritePolicy::PrivateData` (`rw-p`). The desktop also writes to private memory that is both writable and executable (`rwxp`), which is where old games keep their data under Wine. Code patching/allocation requires `WritePolicy::CodePatch`.
 - **Sandboxed Lua 5.3:** Arbitrary OS/filesystem/code-execution APIs (`io`, `os.execute`, `loadfile`/`dofile`, `shellExecute`, `getFileList`, `writeRegionToFile`, `executeCodeEx`) are intentionally excluded. `load()` is restricted to text chunks inside the sandboxed `_ENV`, and memory/instruction/wall-clock limits are enforced.
 - **No Yama bypass:** Cheat Star respects Linux `kernel.yama.ptrace_scope` and same-user ownership; `PR_SET_CHILD_SUBREAPER` only keeps descendants spawned via `--launch` within Cheat Star's own process tree.
-- **Out of scope for 0.8.x:** Binary/encrypted `.CETRAINER` tables and Mono/.NET data collectors (`mono_*`).
+- **Out of scope for 0.9.x:** Binary/encrypted `.CETRAINER` tables, and games on Microsoft's .NET (CoreCLR and .NET Framework), which use neither Mono nor IL2CPP.
 
 ---
 

@@ -141,6 +141,28 @@ pub(super) fn inspect_pe(file: &File, span: &Range<u64>) -> Option<PeInfo> {
     })
 }
 
+/// Whether a PE32 image is .NET code that runs in 64-bit programs as well, so
+/// that its header does not tell how wide the program's pointers are.
+pub(super) fn is_neutral_dotnet(file: &File, base: u64, windows: bool) -> bool {
+    let word = |at: u64| {
+        let mut word = [0; 4];
+        file.read_exact_at(&mut word, at).ok()?;
+        Some(u32::from_le_bytes(word))
+    };
+    let header = || {
+        let pe = base + u64::from(word(base + 60)?);
+        let magic = word(pe + 24)? as u16;
+        // Entry 14 of the data directories describes .NET code.
+        let rva = word(pe + 24 + 96 + 14 * 8)?;
+        (magic == 0x010B && rva != 0).then_some(rva)
+    };
+    let Some(rva) = header() else {
+        return false;
+    };
+    // Native Mono loads the file as it is and ignores these flags.
+    !windows || word(base + u64::from(rva) + 16).is_some_and(|flags| flags & 3 == 1)
+}
+
 fn align_down_4k(addr: u64) -> u64 {
     addr & !0xfff
 }

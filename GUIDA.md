@@ -7,14 +7,14 @@
 Per avviare la versione portatile, apri un terminale nella cartella del pacchetto. Se hai scaricato entrambi gli archivi e `SHA256SUMS`, verifica i file con `sha256sum -c SHA256SUMS`.
 
 ```sh
-chmod +x Cheat_Star-0.8.4-x86_64.AppImage
-./Cheat_Star-0.8.4-x86_64.AppImage --appimage-extract-and-run
+chmod +x Cheat_Star-0.9.0-x86_64.AppImage
+./Cheat_Star-0.9.0-x86_64.AppImage --appimage-extract-and-run
 ```
 
 Con FUSE puoi anche eseguire il file direttamente. Per aggiungere **Cheat Star** al menu delle applicazioni usa il comando seguente. Installa una copia locale che funziona anche se sposti l’AppImage.
 
 ```sh
-./Cheat_Star-0.8.4-x86_64.AppImage --appimage-extract-and-run --install-desktop
+./Cheat_Star-0.9.0-x86_64.AppImage --appimage-extract-and-run --install-desktop
 ```
 
 Ripeti il comando per aggiornare la copia. Per rimuoverla sostituisci `--install-desktop` con `--uninstall-desktop`. Le preferenze e le tabelle restano sul disco.
@@ -300,3 +300,18 @@ Le sessioni aprono il processo in sola lettura per impostazione predefinita; le 
 
 - **Velocità** nella ricerca valori accelera o rallenta gli orologi del gioco (da 0 a 1000×). Funziona con i giochi Windows a 64 e 32 bit sotto Wine e Proton e richiede le scritture abilitate. In Lua usa `speedhack_setSpeed(2)`. I giochi che misurano il tempo in altro modo, per esempio con `rdtsc`, non reagiscono. Riporta la velocità a 1 prima di scollegarti. Non usarla nei giochi online.
 - **Ricerca per intervallo → Gruppo** trova più valori vicini, con la sintassi di Cheat Engine, per esempio `4:100 F:1.5 W:8 2R:1-50`. La tabella completa dei simboli è in [GUIDE.md](GUIDE.md#group-scan).
+
+## Classi dei giochi Mono e IL2CPP
+
+Quasi tutti i giochi Unity usano Mono o IL2CPP. Cheat Star può chiedere al gioco in esecuzione le sue classi.
+
+1. Collegati al gioco e abilita le scritture.
+2. Nella ricerca valori scegli **Classi del gioco**, poi **Leggi le classi**.
+3. **Cerca in** parte dal codice del gioco, che Unity tiene in `Assembly-CSharp`. Le librerie di Unity e .NET sono in fondo a quell’elenco. Scrivi una parte del nome e scegli la classe a sinistra.
+
+- **Campi** mostra nomi, tipi e valori attuali. Quelli unici per tutto il gioco si aggiungono subito alla tabella. Per quelli di ogni oggetto usa prima **Trova oggetti**, poi scorri gli oggetti con le frecce. Un oggetto con valori senza senso è un falso risultato.
+- **Metodi**: un clic mostra il codice. Il menu del tasto destro copia l’indirizzo o il nome per gli script.
+- Negli script Auto Assembler puoi scrivere `Classe:Metodo` al posto di un indirizzo, e `aobscanregion(nome,inizio,fine,byte)` cerca tra due indirizzi. In Lua chiama prima `LaunchMonoDataCollector()`, poi le funzioni `mono_*` di Cheat Engine.
+- Non funziona con i programmi .NET di Microsoft (CoreCLR e .NET Framework), con i giochi Linux nativi a 32 bit e con quelli che nascondono i nomi delle funzioni. `mono_invoke_method` non è disponibile. Non usarlo nei giochi online.
+
+I dettagli sono in [GUIDE.md](GUIDE.md#classes-of-mono-and-il2cpp-games).

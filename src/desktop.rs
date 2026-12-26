@@ -880,6 +880,7 @@ impl App {
         }
         let active = !self.scanner.range_open()
             && !self.scanner.pointers_open()
+            && !self.scanner.classes_open()
             && !self.settings.open
             && self.project_dialog.is_none()
             && self.library.is_none()
@@ -1388,6 +1389,12 @@ impl App {
         if self.pending.is_none()
             && self.consent.is_none()
             && let Some(record) = self.scanner.pointer_dialog(&ctx)
+        {
+            self.transfer(vec![record]);
+        }
+        if self.pending.is_none()
+            && self.consent.is_none()
+            && let Some(record) = self.scanner.classes_dialog(&ctx)
         {
             self.transfer(vec![record]);
         }

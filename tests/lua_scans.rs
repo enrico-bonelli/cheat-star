@@ -401,6 +401,10 @@ for _, pair in ipairs({{math.maxinteger, 1}, {1, math.maxinteger}, {32, 1}, {0, 
   assert(not pcall(bit32.replace, 0xFFFFFFFF, 1, pair[1], pair[2]))
 end
 assert(os.clock() >= 0 and os.execute == nil and os.getenv == nil)
+assert(os.remove == nil and os.rename == nil and os.exit == nil and os.tmpname == nil)
+assert(os.date('!%Y-%m-%d %H:%M:%S', 86400) == '1970-01-02 00:00:00')
+assert(#os.date('%Y-%m-%d') == 10 and os.date('*t').year > 2000 and os.time() > 1e9)
+assert(os.difftime(5, 3) == 2 and not pcall(os.date, '%Ez'))
 assert(not pcall(function() os.clock = nil end))
 assert(not pcall(function() bit32.band = nil end))
 "#,
@@ -555,4 +559,47 @@ assert(splitDisassembledString('00001000 - E8 3B 10 00 00 - call 2040') == '[->A
     )
     .run_lua_with_image(None, Some(&img))
     .unwrap();
+}
+
+#[test]
+fn lua_blocks_write_only_when_the_script_runs() {
+    let image = br#"{"pointer_size":8,"segments":[{"address":"1000","protection":"XW","bytes":"01 00 00 00 90 90 90 90"}]}"#;
+    let image = cheat_star::scan::MemoryImage::parse(image).unwrap();
+    let lua = r#"
+local script = [[
+[ENABLE]
+{$lua}
+if syntaxcheck then return end
+writeInteger(0x1000, 7)
+sleep(1)
+assert(readInteger(0x1000) == 7)
+{$asm}
+1004:
+  db CC
+[DISABLE]
+]]
+assert(autoAssembleCheck(script, true))
+assert(readInteger(0x1000) == 1)
+local eager = script:gsub('if syntaxcheck then return end', '')
+local ok = autoAssembleCheck(eager, true)
+assert(not ok and readInteger(0x1000) == 1)
+assert(autoAssemble(script))
+assert(readInteger(0x1000) == 7 and readBytes(0x1004) == 0xCC)
+print('done')
+"#;
+    let table = format!("<CheatTable><LuaScript><![CDATA[{lua}]]></LuaScript></CheatTable>");
+    let run = cheat_star::Table::parse(table)
+        .unwrap()
+        .run_lua_with_options(cheat_star::lua::Session {
+            image: Some(&image),
+            simulate: true,
+            extended_stdlib: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        run.output.iter().any(|l| l.contains("done")),
+        "{:?}",
+        run.output
+    );
 }

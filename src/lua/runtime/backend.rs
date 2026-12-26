@@ -427,10 +427,22 @@ impl<'a> Backend<'a> {
                 table.offline_address(target, offline, Some(&image.borrow()))
             }
             Self::Live {
-                session, progress, ..
+                session,
+                progress,
+                policy,
+                ..
             } => {
                 progress.check()?;
-                let res = table.live_address(target, offline, session);
+                let mut res = table.live_address(target, offline, session);
+                // Only after `LaunchMonoDataCollector`, as in Cheat Engine.
+                if res.is_err()
+                    && let OfflineTarget::Expression(text) = target
+                    && text.contains(':')
+                    && session.mono_connected()
+                {
+                    let text = session.expand_mono_names(text, *policy)?;
+                    res = table.live_address(OfflineTarget::Expression(&text), offline, session);
+                }
                 progress.check()?;
                 res
             }

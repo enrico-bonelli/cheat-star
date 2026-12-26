@@ -1,3 +1,4 @@
+mod classes;
 mod controls;
 #[cfg(test)]
 mod flow;
@@ -191,6 +192,7 @@ pub(super) struct Scanner {
     range: Option<range::RangeSearch>,
     pointers: pointers::PointerScanner,
     speed: speed::Speed,
+    classes: classes::Classes,
     last_check: Option<Instant>,
     checking: super::sampling::Pending<()>,
     estimating: super::sampling::Pending<u64>,
@@ -771,6 +773,14 @@ impl Scanner {
                             .clicked()
                     {
                         self.pointers.open();
+                    }
+                    if self.session.is_some()
+                        && ui
+                            .button(tr("Game classes"))
+                            .on_hover_text("Unity · Mono · IL2CPP")
+                            .clicked()
+                    {
+                        self.open_classes();
                     }
                     if let Some(session) = &self.session {
                         self.speed.draw(

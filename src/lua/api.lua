@@ -62,9 +62,11 @@ if host.extendedStdlib then
   env.getmetatable = getmetatable
   env.rawset = rawset
   env.rawlen = rawlen
-  local osClock = host.clockSeconds
+  local dates = host.dates()
   env.os = setmetatable({}, {
-    __index = { clock = osClock },
+    __index = {
+      clock = host.clockSeconds, date = dates.date, time = dates.time, difftime = dates.difftime,
+    },
     __newindex = function() error('Read-only os table', 2) end,
     __metatable = false,
   })
@@ -476,6 +478,8 @@ if host.width then
   end
 end
 
+if host.monoLibrary then host.monoLibrary(env, host, resolve) end
+
 if host.setSpeed then
   env.speedhack_setSpeed = function(speed)
     speed = tonumber(speed)
@@ -734,6 +738,7 @@ local scope = lifecycle(function()
   return current
 end, host.raise)
 scope.allowMutation = host.allowMutation or function() end
+scope.allowWhenRun = host.allowWhenRun or function() end
 -- Keep the two CE event globals in managed slots, so every assignment,
 -- including replacement by a different cycle, goes through scope.assign.
 local hooks = {}

@@ -138,6 +138,7 @@ impl Process {
             named_allocations: Default::default(),
             threads: Default::default(),
             borrowing: Default::default(),
+            mono: Default::default(),
             speed: Default::default(),
         })
     }
@@ -147,9 +148,11 @@ mod access;
 pub mod asm;
 mod chains;
 pub mod disasm;
+mod elf;
 mod freeze;
 mod launch;
 mod modules;
+pub mod mono;
 mod pointers;
 mod remote;
 mod watchpoint;
@@ -543,6 +546,8 @@ pub struct Session {
     threads: std::sync::Mutex<Vec<threads::StartedThread>>,
     /// Held while a game thread is borrowed.
     borrowing: std::sync::Mutex<()>,
+    /// The helper thread inside a game that uses Mono or IL2CPP.
+    mono: std::sync::Mutex<Option<mono::Bridge>>,
     /// Block with the replaced clocks, and the current speed.
     speed: std::sync::Mutex<Option<(u64, f64)>>,
 }

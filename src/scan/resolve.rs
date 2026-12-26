@@ -550,6 +550,8 @@ impl Session {
     pub(super) fn pointer_width_in(&self, maps: &str) -> Option<usize> {
         let mut saw_exe = false;
         let mut exe_pe = None;
+        let windows = maps.to_ascii_lowercase().contains("/ntdll.dll");
+        let neutral = |base| super::modules::is_neutral_dotnet(&self.memory, base, windows);
         for region in super::readable(maps).filter(|r| {
             r.name
                 .trim_end_matches(" (deleted)")
@@ -558,6 +560,7 @@ impl Session {
         }) {
             if let Some(pe) = super::modules::inspect_pe(&self.memory, &region.span)
                 && !pe.is_dll
+                && !neutral(region.span.start)
             {
                 saw_exe = true;
                 if exe_pe.is_some_and(|prior| prior != pe.width) {
@@ -576,7 +579,7 @@ impl Session {
             .take(256)
             .filter_map(|r| {
                 let pe = super::modules::inspect_pe(&self.memory, &r.span)?;
-                (!pe.is_dll).then_some(pe.width)
+                (!pe.is_dll && !neutral(r.span.start)).then_some(pe.width)
             });
         choose_width(anon_widths, self.process.pid)
     }

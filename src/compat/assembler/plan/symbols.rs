@@ -44,6 +44,10 @@ impl Parser<'_> {
             }
             Some(module.to_owned())
         } else {
+            if op == "aobscanregion" {
+                // Start and end, which only a live game can resolve.
+                fields.nth(1);
+            }
             None
         };
         let Some(text) = fields.next() else {

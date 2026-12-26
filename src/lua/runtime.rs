@@ -135,6 +135,7 @@ pub struct Run {
 }
 
 mod environment;
+mod mono;
 use environment::{environment, read_layout, records};
 
 // Inspect the same adapter as the runner, with no records or user code.
@@ -842,6 +843,15 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
             .or_else(|| self.offline.borrow().symbols.get(&key).copied())
     }
 
+    fn expand_names(&mut self, line: &str) -> Result<String> {
+        match self.memory {
+            Backend::Live {
+                session, policy, ..
+            } if self.writable => session.expand_mono_names(line, *policy),
+            _ => Ok(line.to_owned()),
+        }
+    }
+
     fn eval_lua(
         &mut self,
         source: &str,
@@ -877,6 +887,13 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
             )),
             _ => anyhow::bail!("Embedded {{$lua}} block must return a string or nil"),
         }
+    }
+}
+
+struct RunGuard<'a>(&'a Cell<bool>);
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 
@@ -1335,6 +1352,7 @@ impl Table {
         let writes = Cell::new(WriteReport::default());
         let fatal = Rc::new(RefCell::new(None::<Fatal>));
         let aa_depth = Cell::new(0usize);
+        let aa_runs = Cell::new(false);
         let aa_owners = RefCell::new(BTreeMap::new());
         let output = RefCell::new(Vec::new());
         let output_bytes = Cell::new(0usize);
@@ -1351,6 +1369,7 @@ impl Table {
             fatal: &fatal,
             progress: &progress,
             aa_depth: &aa_depth,
+            aa_runs: &aa_runs,
             aa_owners: &aa_owners,
             stack: &stack,
             output: &output,

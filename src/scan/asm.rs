@@ -26,6 +26,8 @@ pub enum AsmItem {
     Bytes(Vec<u8>),
     /// Deferred integer data item whose expression may reference local labels.
     DataExpr { width: usize, expr: String },
+    /// Repeats `fill` until the address is a multiple of `boundary`.
+    Align { boundary: u64, fill: u8 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4318,6 +4320,18 @@ pub(crate) fn assemble_block_with_labels(
                     cur_ip = cur_ip
                         .checked_add(data.len() as u64)
                         .context("Instruction pointer overflow")?;
+                }
+                AsmItem::Align { boundary, fill } => {
+                    let count = cur_ip
+                        .checked_next_multiple_of(*boundary)
+                        .context("Invalid alignment")?
+                        - cur_ip;
+                    ensure!(
+                        count <= MAX_BLOCK_BYTES.saturating_sub(out.len()) as u64,
+                        "Assembled block exceeds {MAX_BLOCK_BYTES} bytes"
+                    );
+                    out.resize(out.len() + count as usize, *fill);
+                    cur_ip += count;
                 }
                 AsmItem::DataExpr { width, expr } => {
                     ensure!(

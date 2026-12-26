@@ -263,6 +263,63 @@ pub fn tr(s: &str) -> &str {
         "Enable writes to change the speed of the game." => {
             "Abilita le scritture per cambiare la velocità del gioco."
         }
+        "Game classes" => "Classi del gioco",
+        "Read classes" => "Leggi le classi",
+        "For games made with Unity or another program that uses Mono or IL2CPP. Cheat Star starts a small helper thread in the game to read its classes." => {
+            "Per i giochi fatti con Unity o con un altro programma che usa Mono o IL2CPP. Cheat Star avvia nel gioco un piccolo thread di servizio per leggerne le classi."
+        }
+        "Enable writes to read the classes of the game." => {
+            "Abilita le scritture per leggere le classi del gioco."
+        }
+        "Find a class" => "Cerca una classe",
+        "Fields" => "Campi",
+        "Methods" => "Metodi",
+        "Find objects" => "Trova oggetti",
+        "No objects found" => "Nessun oggetto trovato",
+        "Searches the memory for objects of exactly this class. Some may no longer be in use, and some games move them." => {
+            "Cerca in memoria gli oggetti di questa esatta classe. Alcuni potrebbero non essere più in uso, e certi giochi li spostano."
+        }
+        "The game has not used this class yet." => "Il gioco non ha ancora usato questa classe.",
+        "Find an object first." => "Trova prima un oggetto.",
+        "Show the code" => "Mostra il codice",
+        "Copy name for scripts" => "Copia il nome per gli script",
+        "Search cancelled" => "Ricerca annullata",
+        "This game does not use Mono or IL2CPP, or hides its functions" => {
+            "Questo gioco non usa Mono o IL2CPP, oppure ne nasconde le funzioni"
+        }
+        "The game's runtime refused the helper thread" => {
+            "Mono o IL2CPP ha rifiutato il thread di servizio"
+        }
+        "The method has no code" => "Il metodo non ha codice",
+        "Too many objects of this class" => "Troppi oggetti di questa classe",
+        "The game's class list is damaged" => "L’elenco delle classi del gioco è danneggiato",
+        "The game's class data is damaged" => "I dati delle classi del gioco sono danneggiati",
+        "The game's assembly list is damaged" => "L’elenco degli assembly del gioco è danneggiato",
+        "The game could not create the thread" => "Il gioco non è riuscito a creare il thread",
+        "the helper thread has ended" => "il thread di servizio è terminato",
+        "the helper thread did not start" => "il thread di servizio non è partito",
+        "the game does not answer. Resume it and try again" => {
+            "il gioco non risponde. Riprendilo e riprova"
+        }
+        "Look in" => "Cerca in",
+        "Code of the game" => "Codice del gioco",
+        "Other parts" => "Altri componenti",
+        "Unity and .NET" => "Unity e .NET",
+        "Classes" => "Classi",
+        "No class has this name here." => "Nessuna classe qui ha questo nome.",
+        "Choose a class on the left to see its fields and methods." => {
+            "Scegli una classe a sinistra per vederne campi e metodi."
+        }
+        "Based on" => "Deriva da",
+        "Click a method to see its code. Right-click it to copy its address or its name for scripts." => {
+            "Fai clic su un metodo per vederne il codice. Con il tasto destro copi l’indirizzo o il nome per gli script."
+        }
+        "Shared by the whole game" => "Unici per tutto il gioco",
+        "In every object of this class" => "In ogni oggetto di questa classe",
+        "The values appear when you choose an object." => {
+            "I valori compaiono quando scegli un oggetto."
+        }
+        "Constants" => "Costanti",
         "Range scan" => "Ricerca per intervallo",
         "Pointer scan" => "Scansione puntatori",
         "Pointer scanner" => "Scanner puntatori",

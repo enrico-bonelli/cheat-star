@@ -31,6 +31,7 @@ fn token(s: &str) -> (&str, &str) {
     (s[..end].trim(), &s[end..])
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum OfflineTarget<'a> {
     Expression(&'a str),
     Record(usize),

@@ -9,6 +9,7 @@
 
 use super::{AccessError, GuardedPatch, RemoteProt, Session, WritePolicy, asm, modules::Module};
 use anyhow::{Context, Result, ensure};
+use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
 use std::{
     collections::BTreeMap,
     thread::sleep,
@@ -44,6 +45,23 @@ const WAITS: [&str; 3] = [
     "NtWaitForMultipleObjects",
 ];
 
+/// The same in the C library of a native game. Nobody calls them while holding
+/// a lock that creating a thread needs.
+const NATIVE_WAITS: [&str; 12] = [
+    "poll",
+    "ppoll",
+    "select",
+    "epoll_wait",
+    "read",
+    "usleep",
+    "nanosleep",
+    "clock_nanosleep",
+    "sem_wait",
+    "sem_timedwait",
+    "pthread_cond_wait",
+    "pthread_cond_timedwait",
+];
+
 /// A thread started by a script, and the memory it runs on.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StartedThread {
@@ -63,14 +81,14 @@ fn dword(bytes: &[u8], at: usize) -> Result<usize> {
 }
 
 /// Where an exported name leads.
-enum Export {
+pub(super) enum Export {
     Code(u64),
     /// `module.name`, provided by another module.
     Forward(String),
 }
 
 /// Exports called `names` of a loaded PE module.
-fn exports(session: &Session, base: u64, names: &[&str]) -> Result<Vec<Option<Export>>> {
+pub(super) fn exports(session: &Session, base: u64, names: &[&str]) -> Result<Vec<Option<Export>>> {
     let dos = session.read_bytes(base, 64)?;
     let header = session.read_bytes(base + dword(&dos, 60)? as u64, 24 + 120)?;
     let directory = match (header[24], header[25]) {
@@ -171,6 +189,26 @@ fn stub_length(code: &[u8], width: usize) -> Option<usize> {
     }
 }
 
+/// Length of the first instructions of a native function that a jump can
+/// replace, if they work the same at another address.
+fn movable_length(code: &[u8]) -> Option<usize> {
+    let mut decoder = Decoder::new(64, code, DecoderOptions::NONE);
+    while decoder.position() < 5 {
+        let instruction = decoder.decode();
+        if instruction.is_invalid()
+            || matches!(instruction.op0_kind(), OpKind::NearBranch64)
+            || matches!(
+                instruction.mnemonic(),
+                Mnemonic::Call | Mnemonic::Jmp | Mnemonic::Ret | Mnemonic::Int3
+            )
+            || instruction.is_ip_rel_memory_operand()
+        {
+            return None;
+        }
+    }
+    Some(decoder.position())
+}
+
 /// What the borrowed thread does. The code may change `rax`, `rcx`, `rdx`, `r8`
 /// and `r9`, and leaves the answer of Windows in `status`.
 enum Call {
@@ -178,6 +216,12 @@ enum Call {
         entry: u64,
         create: u64,
         close: u64,
+    },
+    /// `pthread_create` in a native game.
+    CreatePthread {
+        entry: u64,
+        create: u64,
+        detach: u64,
     },
     /// Only for 32-bit games.
     Allocate {
@@ -253,6 +297,31 @@ impl Call {
                  call eax
                  failed:"
             ),
+            // Errors are positive here, but negative in `status`.
+            (
+                Self::CreatePthread {
+                    entry,
+                    create,
+                    detach,
+                },
+                _,
+            ) => format!(
+                "sub rsp,18
+                 lea rdi,[rsp+8]
+                 xor esi,esi
+                 mov rdx,thread
+                 mov rcx,{entry:X}
+                 mov rax,{create:X}
+                 call rax
+                 neg eax
+                 mov dword ptr [status],eax
+                 js failed
+                 mov rdi,[rsp+8]
+                 mov rax,{detach:X}
+                 call rax
+                 failed:
+                 add rsp,18"
+            ),
             // PAGE_EXECUTE_READWRITE, MEM_COMMIT | MEM_RESERVE.
             (Self::Allocate { size, allocate }, _) => format!(
                 "mov dword ptr [amount],{size:X}
@@ -272,7 +341,12 @@ impl Call {
 
 /// Borrow the calling thread once, then continue with the original function.
 fn detour(width: usize, call: &Call) -> String {
-    let (save, restore) = if width == 8 {
+    let (save, restore) = if matches!(call, Call::CreatePthread { .. }) {
+        (
+            "push rdi\npush rsi\npush rdx\npush rcx\npush r8\npush r9\n",
+            "\npop r9\npop r8\npop rcx\npop rdx\npop rsi\npop rdi",
+        )
+    } else if width == 8 {
         (
             "push rcx\npush rdx\npush r8\npush r9\n",
             "\npop r9\npop r8\npop rdx\npop rcx",
@@ -296,8 +370,15 @@ fn detour(width: usize, call: &Call) -> String {
 
 /// First code of the new thread. Its parameter is the script's address.
 /// The frame pointer keeps scripts working that end with `ret` or `ret 4`.
-fn thread_start(width: usize) -> &'static str {
-    if width == 8 {
+fn thread_start(width: usize, call: &Call) -> &'static str {
+    if matches!(call, Call::CreatePthread { .. }) {
+        "push rbx
+         call rdi
+         mov dword ptr [running],0
+         xor eax,eax
+         pop rbx
+         ret"
+    } else if width == 8 {
         "sub rsp,28
          mov rax,rcx
          xor ecx,ecx
@@ -337,10 +418,11 @@ pub(super) fn assemble(
     asm::assemble_block(at, &items, width as u32 * 8, symbols)
 }
 
-/// Functions of the game's `ntdll.dll`.
-struct Ntdll {
+/// System functions of the game, from `ntdll.dll` or the C library.
+struct Library {
     base: u64,
     width: usize,
+    windows: bool,
     /// The requested ones.
     calls: Vec<u64>,
     /// Where threads can be borrowed, and the code there.
@@ -376,7 +458,7 @@ fn windows_plan(
         ("region".to_owned(), block + REGION),
         ("amount".to_owned(), block + AMOUNT),
     ]);
-    let mut code = assemble(block, thread_start(width), width, &symbols)?;
+    let mut code = assemble(block, thread_start(width, call), width, &symbols)?;
     let body = detour(width, call);
     let mut hooks = Vec::new();
     for (address, original) in stubs {
@@ -449,7 +531,7 @@ impl Session {
         let names = ["RtlCreateUserThread", "NtClose"];
         let ntdll = self.ntdll(width, &names).context("createThread")?;
         let started = if let Some(ntdll) = ntdll {
-            self.start_windows_thread(entry, &ntdll, policy)?
+            self.start_borrowed_thread(entry, &ntdll, policy)?
         } else {
             ensure!(
                 width == 8,
@@ -462,7 +544,7 @@ impl Session {
     }
 
     /// The game's `ntdll.dll`, or `None` in a native game.
-    fn ntdll(&self, width: usize, names: &[&str]) -> Result<Option<Ntdll>> {
+    fn ntdll(&self, width: usize, names: &[&str]) -> Result<Option<Library>> {
         let modules = self.modules()?;
         let mut windows = modules
             .iter()
@@ -498,26 +580,97 @@ impl Session {
             !stubs.is_empty(),
             AccessError::Unsupported("unknown ntdll.dll system call code".into())
         );
-        Ok(Some(Ntdll {
+        Ok(Some(Library {
             base,
             width,
+            windows: true,
             calls,
             stubs,
         }))
+    }
+
+    /// The C library of a native game.
+    fn libc(&self) -> Result<Library> {
+        const CREATE: [&str; 2] = ["pthread_create", "pthread_detach"];
+        let names: Vec<_> = CREATE.iter().chain(&NATIVE_WAITS).copied().collect();
+        let mut found = vec![Vec::new(); names.len()];
+        let mut base = None;
+        for module in self.modules()? {
+            let name = module.name.as_str();
+            // Before glibc 2.34 threads had a library of their own.
+            if !["libc.so", "libc-2", "libpthread"]
+                .iter()
+                .any(|start| name.starts_with(start))
+            {
+                continue;
+            }
+            for (all, more) in
+                found
+                    .iter_mut()
+                    .zip(super::elf::functions(self, module.base, &names)?)
+            {
+                all.extend(more);
+            }
+            base.get_or_insert(module.base);
+        }
+        let mut waits = found.split_off(CREATE.len());
+        let calls: Vec<u64> = found.iter().filter_map(|f| f.last().copied()).collect();
+        let base = base.filter(|_| calls.len() == CREATE.len());
+        let base = base.context("Cannot find the thread functions of the game's C library")?;
+        let mut stubs: Vec<(u64, Vec<u8>)> = Vec::new();
+        for address in waits.drain(..).flatten() {
+            let mut code = self.read_bytes(address, 32)?;
+            if let Some(len) = movable_length(&code)
+                && stubs.iter().all(|(at, _)| at.abs_diff(address) >= 32)
+            {
+                code.truncate(len);
+                stubs.push((address, code));
+            }
+        }
+        ensure!(
+            !stubs.is_empty(),
+            AccessError::Unsupported("unknown code in the game's C library".into())
+        );
+        Ok(Library {
+            base,
+            width: 8,
+            windows: false,
+            calls,
+            stubs,
+        })
+    }
+
+    /// Run `entry` on a complete thread, which may use the C library or the
+    /// Windows API. A native one started by `createThread` may not.
+    pub(super) fn start_full_thread(&self, entry: u64, policy: WritePolicy) -> Result<()> {
+        self.require_code_patch(policy)?;
+        self.process.check()?;
+        self.reap_threads(policy);
+        let width = self.pointer_width()?;
+        let library = match self.ntdll(width, &["RtlCreateUserThread", "NtClose"])? {
+            Some(library) => library,
+            None if width == 8 => self.libc()?,
+            None => anyhow::bail!(AccessError::Unsupported(
+                "threads in a native 32-bit game".into()
+            )),
+        };
+        let started = self.start_borrowed_thread(entry, &library, policy)?;
+        self.lock_threads().push(started);
+        Ok(())
     }
 
     /// Let a game thread make `call`. After an error the call was not and will
     /// not be made, and `free` has been used on `block` if that is safe.
     fn borrow_thread(
         &self,
-        ntdll: &Ntdll,
+        library: &Library,
         block: u64,
         call: &Call,
         limit: Duration,
         policy: WritePolicy,
         free: &dyn Fn() -> Result<()>,
     ) -> Result<Borrowed> {
-        let hooked = windows_plan(block, ntdll.width, call, &ntdll.stubs).and_then(|plan| {
+        let hooked = windows_plan(block, library.width, call, &library.stubs).and_then(|plan| {
             self.write_bytes_with_policy(block, &plan.code, policy)?;
             let patch = || self.guarded_code_patch_with_policy(&plan.hooks, &[], policy);
             retry(STOP_TIMEOUT, patch)?;
@@ -592,28 +745,39 @@ impl Session {
         Ok(Borrowed { answered, drained })
     }
 
-    fn start_windows_thread(
+    fn start_borrowed_thread(
         &self,
         entry: u64,
-        ntdll: &Ntdll,
+        library: &Library,
         policy: WritePolicy,
     ) -> Result<StartedThread> {
+        let [create, close] = library.calls[..] else {
+            anyhow::bail!("Unknown thread functions");
+        };
         let size = WINDOWS_BLOCK;
         let prot = RemoteProt::ReadWriteExec;
-        let block = self.allocate_memory_with_policy(size, Some(ntdll.base), prot, policy)?;
+        let block = self.allocate_memory_with_policy(size, Some(library.base), prot, policy)?;
         let free = || {
             retry(STOP_TIMEOUT, || {
                 self.free_memory_with_policy(block, Some(size), policy)
             })
         };
-        let call = Call::CreateThread {
-            entry,
-            create: ntdll.calls[0],
-            close: ntdll.calls[1],
+        let call = if library.windows {
+            Call::CreateThread {
+                entry,
+                create,
+                close,
+            }
+        } else {
+            Call::CreatePthread {
+                entry,
+                create,
+                detach: close,
+            }
         };
         let borrowed = {
             let _one = self.borrowing.lock().unwrap_or_else(|p| p.into_inner());
-            self.borrow_thread(ntdll, block, &call, START_TIMEOUT, policy, &free)?
+            self.borrow_thread(library, block, &call, START_TIMEOUT, policy, &free)?
         };
         let started = StartedThread {
             entry,
@@ -638,7 +802,7 @@ impl Session {
             if borrowed.drained {
                 let _ = free();
             }
-            anyhow::bail!("Windows refused to create the thread ({status:08X})");
+            anyhow::bail!("The game could not create the thread ({status:08X})");
         }
         Ok(started)
     }

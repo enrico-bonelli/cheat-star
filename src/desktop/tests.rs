@@ -33,6 +33,10 @@ pub(crate) fn click_with(ctx: &Context, app: &mut App, text: &str, button: egui:
     modified_click(ctx, app, text, button, Modifiers::NONE);
 }
 
+pub(crate) fn click_primary(ctx: &Context, app: &mut App, pos: Pos2) {
+    click_at(ctx, app, pos, egui::PointerButton::Primary, Modifiers::NONE);
+}
+
 fn modified_click(
     ctx: &Context,
     app: &mut App,

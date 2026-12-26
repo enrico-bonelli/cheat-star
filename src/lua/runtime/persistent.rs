@@ -1139,6 +1139,7 @@ fn worker_main(
     let writes = Cell::new(WriteReport::default());
     let fatal = Rc::new(RefCell::new(None::<Fatal>));
     let aa_depth = Cell::new(0usize);
+    let aa_runs = Cell::new(false);
     let aa_owners = RefCell::new(BTreeMap::new());
     let stack = RefCell::new(Vec::new());
     let output = RefCell::new(Vec::new());
@@ -1159,6 +1160,7 @@ fn worker_main(
         fatal: &fatal,
         progress: &progress,
         aa_depth: &aa_depth,
+        aa_runs: &aa_runs,
         aa_owners: &aa_owners,
         stack: &stack,
         output: &output,

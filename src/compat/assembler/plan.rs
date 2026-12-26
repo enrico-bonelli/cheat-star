@@ -349,6 +349,7 @@ impl Parser<'_> {
             "assert"
                 | "aobscan"
                 | "aobscanmodule"
+                | "aobscanregion"
                 | "readmem"
                 | "alloc"
                 | "globalalloc"
@@ -379,7 +380,7 @@ impl Parser<'_> {
             return self.finding(phase, line, &op, "unsupported");
         }
         match op.as_str() {
-            "aobscan" | "aobscanmodule" if phase != Phase::Disable => {
+            "aobscan" | "aobscanmodule" | "aobscanregion" if phase != Phase::Disable => {
                 self.pattern_symbol(phase, line, &op, args)
             }
             "assert" | "readmem" => self.check(table, phase, line, &op, args),

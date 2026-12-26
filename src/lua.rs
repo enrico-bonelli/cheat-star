@@ -28,12 +28,25 @@ pub struct Diagnostic {
     pub error: String,
 }
 
+const DATES: [&str; 3] = ["date", "time", "difftime"];
+const DATE_FUNCTIONS: &str = "cheat-star date functions";
+
 fn vm() -> mlua::Result<Lua> {
     let lua = Lua::new_with(
-        StdLib::MATH | StdLib::STRING | StdLib::TABLE | StdLib::UTF8,
+        StdLib::MATH | StdLib::STRING | StdLib::TABLE | StdLib::UTF8 | StdLib::OS,
         LuaOptions::default(),
     )?;
     lua.set_memory_limit(MEMORY)?;
+    // Only the calendar is harmless. The rest of `os` can run programs and
+    // delete files, so no script may reach it.
+    let os: mlua::Table = lua.globals().raw_get("os")?;
+    let dates = lua.create_table()?;
+    for name in DATES {
+        dates.raw_set(name, os.raw_get::<mlua::Function>(name)?)?;
+    }
+    os.clear()?;
+    lua.globals().raw_set("os", mlua::Value::Nil)?;
+    lua.set_named_registry_value(DATE_FUNCTIONS, dates)?;
     Ok(lua)
 }
 

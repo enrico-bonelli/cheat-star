@@ -568,8 +568,10 @@ existing.Interval = 1
 existing.OnTimer = function() writeInteger(0x1020,98) end
 local prep = [=[
 {$lua}
-if syntaxcheck then checkOnly = 123 end
-assert(not pcall(writeInteger,0x1020,77))
+if syntaxcheck then
+  checkOnly = 123
+  assert(not pcall(writeInteger,0x1020,77) and not pcall(sleep,1))
+end
 assert(not pcall(createTimer,1,function() writeInteger(0x1020,77) end))
 assert(not pcall(function() existing.Enabled = true end))
 assert(not pcall(function() existing.OnTimer = nil end))
@@ -800,4 +802,61 @@ print(ok, calls, err)
     let output = run.unwrap().output;
     assert!(output[0].starts_with("false\t0\t"), "{output:?}");
     assert!(output[0].contains("read-only"), "{output:?}");
+}
+
+#[test]
+fn a_region_scan_stays_between_its_ends() {
+    let image = MemoryImage::parse(
+        br#"{"pointer_size":8,"segments":[{"address":"1000","protection":"XW",
+        "bytes":"90 48 8B 01 90 48 8B 02 90 48 8B 03 90 90 90 90"}]}"#,
+    )
+    .unwrap();
+    let run = |start: &str, end: &str| {
+        let script = format!(
+            "[ENABLE]\naobscanregion(found,{start},{end},48 8B ?? 90)\nregistersymbol(found)\nfound:\n db 90\n[DISABLE]\n"
+        );
+        let mut symbols = BTreeMap::new();
+        run_aa_script_image(&mut image.clone(), &script, true, &mut symbols)
+            .map(|_| symbols["found"])
+    };
+    assert_eq!(run("1000", "1010").unwrap(), 0x1001);
+    assert_eq!(run("1002", "1010").unwrap(), 0x1005);
+    // The match may reach beyond the end, but has to begin before it.
+    assert_eq!(run("1002", "1006").unwrap(), 0x1005);
+    assert!(run("1002", "1005").is_err());
+    assert_eq!(run("1006", "1010").unwrap(), 0x1009);
+    assert!(run("1010", "1000").is_err());
+}
+
+#[test]
+fn align_fills_up_to_the_next_multiple() {
+    let segment = vec!["90"; 0x40].join(" ");
+    let json = format!(
+        r#"{{"pointer_size":8,"segments":[{{"address":"1000","protection":"XW","bytes":"{segment}"}}]}}"#
+    );
+    let image = MemoryImage::parse(json.as_bytes()).unwrap();
+    let run = |code: &str| {
+        let script = format!(
+            "[ENABLE]\nlabel(data)\nregistersymbol(data)\n1001:\n{code}\ndata:\n db AA\n[DISABLE]\n"
+        );
+        let (mut image, mut symbols) = (image.clone(), BTreeMap::new());
+        run_aa_script_image(&mut image, &script, true, &mut symbols)
+            .map(|result| (symbols["data"], result.patches[0].bytes.clone()))
+    };
+    // The jump over the padding and the label see the same place.
+    let (data, bytes) = run(" jmp data\n align 10 CC").unwrap();
+    assert_eq!(data, 0x1010);
+    assert_eq!(bytes, [&[0xEB, 0x0D][..], &[0xCC; 13], &[0xAA]].concat());
+    assert_eq!(run(" align 4").unwrap().1, [0, 0, 0, 0xAA]);
+    // Nothing to fill.
+    assert_eq!(run(" align 1").unwrap().0, 0x1001);
+    for wrong in [
+        "align",
+        "align 0",
+        "align 10 100",
+        "align 10 0 0",
+        "align x",
+    ] {
+        assert!(run(wrong).is_err(), "{wrong}");
+    }
 }

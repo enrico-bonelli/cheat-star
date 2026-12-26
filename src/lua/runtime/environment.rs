@@ -134,6 +134,11 @@ pub(super) fn environment(
     version: Option<u32>,
     clock: mlua::AnyUserData,
 ) -> mlua::Result<(mlua::Table, mlua::Function)> {
+    if host.contains_key("mono")? {
+        let library = lua.load(include_str!("../mono.lua"));
+        let library = library.set_name("=Cheat Star mono").into_function()?;
+        host.set("monoLibrary", library)?;
+    }
     host.set("streams", lua.create_userdata(streams::Streams::default())?)?;
     lua.load(include_str!("../api.lua"))
         .set_name("=Cheat Star")

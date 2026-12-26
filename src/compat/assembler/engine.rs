@@ -71,6 +71,12 @@ pub trait AaBackend {
     fn write_bytes(&mut self, address: u64, data: &[u8]) -> Result<()>;
     fn resolve_symbol(&self, name: &str) -> Option<u64>;
 
+    /// Replace names that only the game itself knows, `Class:Method`, by
+    /// addresses. Runs after `{$lua}` blocks and `define`.
+    fn expand_names(&mut self, line: &str) -> Result<String> {
+        Ok(line.to_owned())
+    }
+
     /// Check whether this backend supports remote `alloc`/`globalalloc`/`dealloc`.
     fn check_remote_alloc(&self) -> Result<()> {
         Err(AccessError::Unsupported(
@@ -991,7 +997,13 @@ fn compile_plan_inner(
     newly_allocated: &mut Vec<(String, u64, usize)>,
 ) -> Result<CompiledPlan> {
     let bitness = backend.bitness()?;
-    let lines = pass1_preprocess(script, enable, backend)?;
+    let mut lines = pass1_preprocess(script, enable, backend)?;
+    for line in &mut lines {
+        if line.text.contains(':') {
+            let expanded = backend.expand_names(&line.text);
+            line.text = expanded.with_context(|| format!("Line {}", line.line))?;
+        }
+    }
 
     let mut spellings = BTreeMap::new();
     let mut local_symbols: BTreeMap<String, u64> = BTreeMap::new();
@@ -1208,6 +1220,23 @@ fn compile_plan_inner(
                     local_symbols.insert(parts[0].to_ascii_lowercase(), addr);
                     continue;
                 }
+                "aobscanregion" => {
+                    let parts = split_fields(args);
+                    ensure!(
+                        parts.len() == 4 && identifier(parts[0]) && !parts[3].is_empty(),
+                        "Line {line_no}: aobscanregion expects (name, start, end, pattern)"
+                    );
+                    let found = (|| {
+                        let start = resolve_address_expr(parts[1], &local_symbols, backend)?;
+                        let end = resolve_address_expr(parts[2], &local_symbols, backend)?;
+                        scan_region(backend, start, end, parts[3])
+                    })();
+                    let found = found
+                        .with_context(|| format!("Line {line_no}: aobscanregion '{}'", parts[0]))?;
+                    spellings.insert(parts[0].to_ascii_lowercase(), parts[0].to_owned());
+                    local_symbols.insert(parts[0].to_ascii_lowercase(), found);
+                    continue;
+                }
                 "assert" => {
                     let parts = split_fields(args);
                     ensure!(
@@ -1335,6 +1364,24 @@ fn compile_plan_inner(
         if let Some(width) = data_width {
             emit_data_line(width, tail, &mut current.items)
                 .with_context(|| format!("Line {line_no}: {head}"))?;
+        } else if head.eq_ignore_ascii_case("align") {
+            // `align 10 CC`: up to the next multiple of 16, filled with CC.
+            let mut numbers = tail.split_ascii_whitespace().map(|number| {
+                let value = eval_expr(number, &local_symbols, None).map(|(value, _)| value);
+                value.with_context(|| format!("Line {line_no}: align"))
+            });
+            let boundary = numbers.next().transpose()?.unwrap_or(0);
+            let fill = numbers.next().transpose()?.unwrap_or(0);
+            ensure!(
+                (1..=1 << 16).contains(&boundary)
+                    && (0..=0xFF).contains(&fill)
+                    && numbers.next().is_none(),
+                "Line {line_no}: align expects a size and an optional fill byte"
+            );
+            current.items.push(AsmItem::Align {
+                boundary: boundary as u64,
+                fill: fill as u8,
+            });
         } else {
             current.items.push(AsmItem::Instruction(text.to_owned()));
         }
@@ -1527,6 +1574,45 @@ fn compile_plan_inner(
         shared,
         threads,
     })
+}
+
+/// The first place from `start` up to `end` where `pattern` begins.
+fn scan_region(backend: &dyn AaBackend, start: u64, end: u64, pattern: &str) -> Result<u64> {
+    const CHUNK: u64 = 256 * 1024;
+    const PAGE: u64 = 4096;
+    let pattern = crate::scan::offline::pattern(pattern)?;
+    ensure!(start < end, "The end of the region must be after its start");
+    ensure!(end - start <= 1 << 30, "The region is larger than 1 GiB");
+    let mut at = start;
+    while at < end {
+        backend.check_progress()?;
+        // Matches may continue in the next part.
+        let read = |step: u64| {
+            let len = step.min(end - at) + pattern.len() as u64 - 1;
+            backend.read_bytes(at, len as usize)
+        };
+        let page = PAGE - at % PAGE;
+        let (step, bytes) = match read(CHUNK) {
+            Ok(bytes) => (CHUNK, bytes),
+            // Near a hole, or at the end of the memory behind the region.
+            Err(_) => match read(page) {
+                Ok(bytes) => (page, bytes),
+                Err(_) => {
+                    let len = page.min(end - at) as usize;
+                    (page, backend.read_bytes(at, len).unwrap_or_default())
+                }
+            },
+        };
+        let fits = |window: &[u8]| {
+            let mut pairs = window.iter().zip(&pattern);
+            pairs.all(|(byte, (value, mask))| byte & mask == *value)
+        };
+        if let Some(i) = bytes.windows(pattern.len()).position(fits) {
+            return Ok(at + i as u64);
+        }
+        at = at.saturating_add(step);
+    }
+    bail!("AOB pattern not found")
 }
 
 fn populate_external_symbols(
@@ -2054,6 +2140,9 @@ impl AaBackend for SessionBackend<'_> {
     }
     fn resolve_symbol(&self, name: &str) -> Option<u64> {
         self.symbols.get(&name.to_ascii_lowercase()).copied()
+    }
+    fn expand_names(&mut self, line: &str) -> Result<String> {
+        self.session.expand_mono_names(line, self.policy)
     }
     fn check_remote_alloc(&self) -> Result<()> {
         ensure!(

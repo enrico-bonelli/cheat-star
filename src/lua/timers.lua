@@ -91,7 +91,7 @@ end
 
 env.createTimer = create
 env.sleep = function(delay)
-  scope.allowMutation()
+  scope.allowWhenRun()
   local ms = interval(delay)
   if host and host.liveSleep then host.liveSleep(ms) end
   clock:sleep(ms)
