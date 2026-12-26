@@ -97,7 +97,7 @@ Dopo una scansione, la colonna **Attuale** rilegge una volta al secondo le righe
 
    Nella GUI, `writeToClipboard` copia testo negli appunti di sistema. A ogni chiamata di `readFromClipboard` si apre un campo vuoto. Usa **Incolla** o **Ctrl+V**, controlla il testo e premi **Condividi**. **Annulla** restituisce una stringa vuota.
 
-   Le spunte seguono anche le modifiche avviate da Lua e dai timer. Se un’attivazione fallisce, la VM chiude i nuovi cicli e i relativi timer. Le modifiche arbitrarie dello script possono persistere. Se vuoi eseguire i blocchi `[DISABLE]`, disattiva le voci prima di revocare **Consenti script**. La revoca chiude la VM senza eseguire altro codice della tabella e segnala le voci rimaste attive.
+   Le spunte seguono anche le modifiche avviate da Lua e dai timer. Se un’attivazione fallisce, la VM esegue `[DISABLE]` per ogni altra voce appena attivata, dalla più recente, poi ne chiude i timer. Se il `[DISABLE]` di una voce fallisce, la sua spunta resta. Le modifiche della voce fallita possono persistere. Prima di aprire un’altra tabella, cambiare progetto o processo, disconnetterti, passare alla sola lettura o chiudere la finestra, Cheat Star propone di disattivare le voci ancora attive. Se vuoi eseguire i blocchi `[DISABLE]`, disattiva le voci prima di revocare **Consenti script**. La revoca chiude la VM senza eseguire altro codice della tabella e segnala le voci rimaste attive.
 
 ### Scorciatoie e sessioni
 

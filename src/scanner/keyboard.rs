@@ -23,7 +23,7 @@ impl Scanner {
             self.hidden = false;
             self.focus_process = true;
         } else if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::D) {
-            self.select(None);
+            self.requested = Some(None);
         } else if !self.hidden && !self.picker_open {
             let first = pressed(Modifiers::NONE, Key::F5);
             if first || pressed(Modifiers::NONE, Key::F6) {

@@ -4,7 +4,7 @@ use crate::{
     Table,
     compat::identifier,
     record::{self, Packed, StringOptions},
-    scan::{DisplayMode, Kind, MemoryImage, Offline, OfflineTarget, Progress},
+    scan::{CaveOwner, DisplayMode, Kind, MemoryImage, Offline, OfflineTarget, Progress},
 };
 use anyhow::Result;
 use mlua::{Error, HookTriggers, Lua, VmState};
@@ -28,6 +28,7 @@ mod custom_aa;
 mod host;
 mod lookup;
 mod packed;
+mod patterns;
 mod persistent;
 mod profile;
 pub use profile::{LuaProfile, LuaProfiles, NativeApiProfile};
@@ -297,6 +298,7 @@ struct LuaAaBackend<'a, 'b> {
     syntaxcheck: bool,
     owners: &'a RefCell<BTreeMap<String, mlua::Table>>,
     disable_info: Option<mlua::Table>,
+    owner: CaveOwner,
     locals: BTreeMap<String, u64>,
     allocs: BTreeMap<String, (u64, usize)>,
     prepared: Option<PreparedSymbols>,
@@ -527,7 +529,11 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
             }
             return None;
         }
-        self.memory.named_allocation(&key)
+        self.memory.named_allocation(self.owner, &key)
+    }
+
+    fn shared_allocation(&self, name: &str) -> Option<(u64, usize)> {
+        self.memory.shared_allocation(name)
     }
 
     fn all_named_allocations(&self) -> Vec<(String, u64, usize)> {
@@ -535,15 +541,27 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
             return self
                 .allocs
                 .iter()
-                .filter(|&(_, &(addr, _))| self.memory.has_remote_allocation(addr))
+                .filter(|&(name, &(addr, _))| {
+                    self.memory.has_remote_allocation(addr)
+                        && self
+                            .memory
+                            .shared_allocation(name)
+                            .is_none_or(|(shared, _)| shared != addr)
+                })
                 .map(|(k, &(a, s))| (k.clone(), a, s))
                 .collect();
         }
-        self.memory.all_named_allocations()
+        self.memory.owned_allocations(self.owner)
     }
 
     fn record_named_allocation(&mut self, name: &str, address: u64, size: usize) {
-        self.memory.record_named_allocation(name, address, size);
+        self.memory
+            .record_named_allocation(self.owner, name, address, size);
+    }
+
+    fn record_shared_allocation(&mut self, name: &str, address: u64, size: usize) {
+        self.memory
+            .record_named_allocation(CaveOwner::Shared, name, address, size);
     }
 
     fn remove_named_allocation(&mut self, name: &str) -> Option<(u64, usize)> {
@@ -562,7 +580,8 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
                 let _ = tbl.raw_set(orig_key, mlua::Value::Nil);
             }
         }
-        self.memory.remove_named_allocation(&key).or(removed_local)
+        // Freeing the cave already dropped it from the session by address.
+        removed_local
     }
 
     fn was_named_allocation_freed(&self, name: &str) -> bool {
@@ -572,7 +591,7 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
         {
             return true;
         }
-        self.memory.was_named_allocation_freed(&key)
+        self.memory.was_named_allocation_freed(self.owner, &key)
     }
 
     fn apply_code_patches(

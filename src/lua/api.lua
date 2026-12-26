@@ -1,5 +1,5 @@
 -- Cheat Star's offline CE adapter. Private construction helpers never enter _ENV.
-local host, rows, version, lifecycle, timers, clock, addresses, types, addressList, dropdowns, virtual, search, custom, hotkeys, streams = ...
+local host, rows, version, lifecycle, timers, clock, addresses, types, addressList, dropdowns, virtual, search, custom, hotkeys, streams, library = ...
 local env = {
   _VERSION = _VERSION, assert = assert, error = error, ipairs = ipairs,
   pairs = pairs, next = next, select = select, tonumber = tonumber,
@@ -14,6 +14,8 @@ local env = {
   process = host.processName,
 }
 string.dump = nil
+-- The static audit builds this environment without running any script.
+if host.findString then library(host, math.tointeger) end
 local rawCollectGarbage = collectgarbage
 env.collectgarbage = function(opt, arg)
   host.check()
@@ -49,7 +51,14 @@ env.load = function(chunk, chunkname, mode, customEnv)
   return nil, err
 end
 if host.extendedStdlib then
-  env.setmetatable = setmetatable
+  -- Finalizers run with the watchdog disabled, so a loop in one never ends.
+  -- Lua only honours a __gc that is present when the metatable is set.
+  env.setmetatable = function(object, meta)
+    if type(meta) == 'table' and rawget(meta, '__gc') ~= nil then
+      error('__gc finalizers are not supported', 2)
+    end
+    return setmetatable(object, meta)
+  end
   env.getmetatable = getmetatable
   env.rawset = rawset
   env.rawlen = rawlen
@@ -970,7 +979,7 @@ local function execute(index, wanted)
     scope.own(current, function() host.localState(index, false) end)
   end
   if program.assembly then
-    local ok, info, err = host.execLuaAA(program.assembly, wanted, cycle.aaInfo)
+    local ok, info, err = host.execLuaAA(program.assembly, wanted, cycle.aaInfo, index)
     host.check()
     if not ok then error(err, 0) end
     cycle.aaInfo = wanted and info or nil
@@ -998,7 +1007,7 @@ local function execute(index, wanted)
       if type(result) ~= 'string' then
         error('Auto Assembler output from Lua must be a string', 0)
       end
-      local aaOk, _, aaErr = host.execLuaAA(result, wanted)
+      local aaOk, _, aaErr = host.execLuaAA(result, wanted, nil, index)
       host.check()
       if not aaOk then error(aaErr, 0) end
     end
@@ -1023,13 +1032,26 @@ local function notify(target, key, stage, ...)
   return result
 end
 
+-- Records the activation order, so a failed transition can be undone.
+local started, startOrder
+local function enable(index)
+  execute(index,true)
+  local cycle = cycles[index]
+  cycle.enabled = true
+  if started then startOrder[#startOrder+1] = {index=index, cycle=cycle} end
+end
+local function disable(index)
+  execute(index,false)
+  cycles[index].enabled = false
+end
+
 -- Only allowlisted children participate. Roll back a veto in reverse order.
 -- A fatal script error discards the entire private VM and image.
 local function executeTree(index, wanted, changed)
   local program, row = host.programs[index], rows[index+1]
   -- A parent remains enabled throughout both child traversals.
   if wanted then
-    execute(index,true)
+    enable(index)
     row.Active=true
   end
   if changed~=false and (wanted and program.activate or not wanted and program.deactivate) then
@@ -1049,7 +1071,7 @@ local function executeTree(index, wanted, changed)
             changed[j]=nil
           end
           if wanted then
-            execute(index,false)
+            disable(index)
             row.Active=false
           end
           return cause or ('Group transition vetoed by '..selector(child))
@@ -1059,7 +1081,7 @@ local function executeTree(index, wanted, changed)
       end
     end
   end
-  if not wanted then execute(index,false) end
+  if not wanted then disable(index) end
 end
 
 local function perform(index, wanted, callerID, callerIndex, changed)
@@ -1102,11 +1124,40 @@ end
 
 -- Only the outer transition commits new activation lifetimes. A post hook
 -- can still fail after Active became visible to nested script callbacks.
-local started, dirty
+local dirty
 if host.persistentLive then dirty = {} end
+-- Run [DISABLE] for every record this transition enabled, newest first. A
+-- record whose [DISABLE] fails stays active: its effects are still in place.
+-- Returns a description of those failures.
 local function rollbackStarts()
   if not started then return end
-  for index, entry in pairs(started) do
+  local starts, undo, failures = started, startOrder, {}
+  started, startOrder = nil, nil
+  local failure, failureErr = scope.failure, scope.failure_err
+  local caller, syntax, previous = env.memrec, env.syntaxcheck, current
+  depth, changes = depth+1, 0
+  for i = #undo, 1, -1 do
+    local index, cycle = undo[i].index, undo[i].cycle
+    local row = rows[index+1]
+    if row and cycle.enabled and cycles[index] == cycle then
+      scope.failure, scope.failure_err = nil, nil
+      busy[index], path[depth] = true, row.ID
+      current = {index=index, cycle=cycle, label='Disable'}
+      env.memrec, env.syntaxcheck = records[index], false
+      host.enter()
+      local ok, err = pcall(disable, index)
+      host.leave()
+      busy[index], path[depth] = nil, nil
+      if not ok or scope.failure then
+        row.Active, starts[index] = true, nil
+        failures[#failures+1] = selector(index)..' Disable: '..(scope.failure or tostring(err))
+      end
+    end
+  end
+  depth = depth-1
+  env.memrec, env.syntaxcheck, current = caller, syntax, previous
+  scope.failure, scope.failure_err = failure, failureErr
+  for index, entry in pairs(starts) do
     if cycles[index] == entry.cycle then
       local row = rows[index+1]
       if row then row.Active, row.Collapsed = false, entry.collapsed end
@@ -1114,7 +1165,7 @@ local function rollbackStarts()
       pcall(scope.close, entry.cycle)
     end
   end
-  started = nil
+  if #failures > 0 then return 'Rollback failed: '..join(failures, '; ') end
 end
 
 change = function(index, wanted, internal, changed)
@@ -1138,7 +1189,7 @@ change = function(index, wanted, internal, changed)
   if depth >= 16 or changes >= 256 then error('Record transition limit exceeded', 2) end
   if dirty then
     dirty[index] = true
-    if depth == 0 then started = {} end
+    if depth == 0 then started, startOrder = {}, {} end
   end
   depth, changes, busy[index] = depth+1, changes+1, true
   path[depth] = step
@@ -1158,15 +1209,22 @@ change = function(index, wanted, internal, changed)
   host.leave()
   -- Discard a failed or vetoed start and close a finished stop,
   -- while keeping the running cycle after a vetoed stop.
-  if not row.Active and cycle then
+  -- An enabled record that failed later is undone by the outer transition.
+  if not row.Active and cycle and not (started and cycle.enabled) then
     cycles[index] = nil
     pcall(scope.close, cycle)
   end
   path[depth], busy[index], depth = nil, nil, depth-1
   host.check(not ok and result)
   if depth == 0 and started then
-    if not ok or not result or scope.failure then rollbackStarts() end
-    started = nil
+    if not ok or not result or scope.failure then
+      local problem = rollbackStarts()
+      if problem then
+        local primary = scope.failure or (not ok and tostring(result)) or veto or 'Activation vetoed'
+        scope.failure, ok = primary..'\n'..problem, false
+      end
+    end
+    started, startOrder = nil, nil
   end
   if not ok or scope.failure then
     local frame = (closing and 'Cleanup ' or '')..selector(index)..' '..phase
@@ -1303,7 +1361,7 @@ if host.persistentLive then
       current = nil
       env.memrec, env.syntaxcheck = nil, false
       -- A watchdog abort may have skipped the normal transition epilogue.
-      rollbackStarts()
+      local problem = rollbackStarts()
       for idx, cyc in pairs(cycles) do
         if not rows[idx+1] or not rows[idx+1].Active then
           cycles[idx] = nil
@@ -1311,6 +1369,7 @@ if host.persistentLive then
         end
       end
       flushChanges()
+      return problem
     end,
   }
 end

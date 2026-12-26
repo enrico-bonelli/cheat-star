@@ -467,6 +467,14 @@ pub fn tr(s: &str) -> &str {
         "Select a table entry to view its address, type and live value." => {
             "Seleziona una voce per vedere indirizzo, tipo e valore attuale."
         }
+        "Scripts are still active" => "Ci sono script ancora attivi",
+        "Running [DISABLE]…" => "Esecuzione di [DISABLE]…",
+        "A script could not be disabled." => "Uno script non si è disattivato.",
+        "Disable them now to undo their changes. Otherwise the game keeps those changes and Cheat Star can no longer undo them." => {
+            "Disattivali ora per annullare le loro modifiche. Altrimenti restano nel gioco e Cheat Star non potrà più annullarle."
+        }
+        "Disable and continue" => "Disattiva e continua",
+        "Leave active" => "Lascia attivi",
         "Discard unsaved edits?" => "Scartare le modifiche non salvate?",
         "Cancel to save a copy first." => "Per salvare prima una copia, scegli Annulla.",
         "Cancel" => "Annulla",

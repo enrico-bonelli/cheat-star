@@ -528,3 +528,113 @@ pub(crate) fn pending_delivery_signal(status: libc::c_int) -> libc::c_int {
         0
     }
 }
+
+const CRASH_SLOTS: usize = 32;
+/// Crash handlers replaced by [`handle_crash`], indexed by signal number.
+static PREVIOUS: [std::sync::OnceLock<libc::sigaction>; CRASH_SLOTS] =
+    [const { std::sync::OnceLock::new() }; CRASH_SLOTS];
+
+/// Run `callback` when the process exits normally, including after a panic on
+/// the main thread.
+pub(crate) fn on_exit(callback: extern "C" fn()) {
+    // SAFETY: `callback` is a plain function valid for the whole process.
+    unsafe {
+        libc::atexit(callback);
+    }
+}
+
+fn current_action(signal: i32) -> Option<libc::sigaction> {
+    let mut old = MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: a null new action only queries; `old` is valid for writes.
+    let result = unsafe { libc::sigaction(signal, std::ptr::null(), old.as_mut_ptr()) };
+    // SAFETY: the kernel filled `old` when the call succeeded.
+    (result == 0).then(|| unsafe { old.assume_init() })
+}
+
+fn install(signal: i32, handler: usize, flags: i32) {
+    // SAFETY: all-zero is a valid `sigaction` (empty mask, default handler).
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = handler;
+    // Stack overflows can only be handled on the alternate stack.
+    action.sa_flags = libc::SA_RESTART | libc::SA_ONSTACK | flags;
+    // SAFETY: `action` is initialised. Callers pass an async-signal-safe
+    // function whose signature matches `flags`.
+    unsafe {
+        libc::sigaction(signal, &action, std::ptr::null_mut());
+    }
+}
+
+/// Install `handler` unless `signal` is ignored or already handled.
+pub(crate) fn handle_if_default(signal: i32, handler: extern "C" fn(i32)) {
+    if current_action(signal).is_some_and(|old| old.sa_sigaction == libc::SIG_DFL) {
+        install(signal, handler as *const () as usize, 0);
+    }
+}
+
+/// Detach every debugger thread when `signal` reports a crash, then hand it
+/// back to the previous action.
+pub(crate) fn handle_crash(signal: i32) {
+    if let (Some(old), Some(slot)) = (current_action(signal), PREVIOUS.get(signal as usize)) {
+        let _ = slot.set(old);
+        install(signal, crashed as *const () as usize, libc::SA_SIGINFO);
+    }
+}
+
+extern "C" fn crashed(signal: i32, info: *const libc::siginfo_t, _context: *const c_void) {
+    crate::exit::wait_disarmed();
+    if let Some(old) = PREVIOUS.get(signal as usize).and_then(|slot| slot.get()) {
+        // SAFETY: `old` was returned by the kernel for this signal.
+        unsafe {
+            libc::sigaction(signal, old, std::ptr::null_mut());
+        }
+    }
+    // SAFETY: the kernel passes a valid `siginfo_t` to an SA_SIGINFO handler.
+    let from_kernel = unsafe { (*info).si_code } > 0;
+    if !from_kernel {
+        // A real fault repeats on return, with its address intact for Rust's
+        // stack overflow report. A sent signal has to be sent again.
+        // SAFETY: `raise` is async-signal-safe and has no preconditions.
+        unsafe {
+            libc::raise(signal);
+        }
+    }
+}
+
+/// Terminate this process with the default action of `signal`.
+pub(crate) fn die_by(signal: i32) {
+    let mut set = MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: async-signal-safe calls. Unblocking `signal` on the calling
+    // thread guarantees delivery even if every other thread blocks it.
+    unsafe {
+        libc::sigemptyset(set.as_mut_ptr());
+        libc::sigaddset(set.as_mut_ptr(), signal);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, set.as_ptr(), std::ptr::null_mut());
+        libc::signal(signal, libc::SIG_DFL);
+        libc::kill(libc::getpid(), signal);
+    }
+}
+
+pub(crate) fn block_signals(signals: &[i32]) {
+    let mut set = MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: `sigemptyset` initialises `set` before any other use, and a null
+    // old-set pointer is allowed.
+    unsafe {
+        libc::sigemptyset(set.as_mut_ptr());
+        for &signal in signals {
+            libc::sigaddset(set.as_mut_ptr(), signal);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), std::ptr::null_mut());
+    }
+}
+
+/// Async-signal-safe sleep.
+pub(crate) fn signal_safe_sleep(duration: Duration) {
+    let request = libc::timespec {
+        tv_sec: duration.as_secs() as libc::time_t,
+        tv_nsec: libc::c_long::from(duration.subsec_nanos() as i32),
+    };
+    // SAFETY: `request` is a valid timespec; the remainder pointer may be null.
+    unsafe {
+        libc::nanosleep(&request, std::ptr::null_mut());
+    }
+}

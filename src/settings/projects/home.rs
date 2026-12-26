@@ -118,7 +118,7 @@ impl App {
         match action {
             Action::Browse => {
                 if let Some(path) = crate::desktop::picker().pick_file() {
-                    self.open(path);
+                    self.request(Pending::Open(path), &ctx);
                 }
             }
             Action::New => self.request(Pending::New, &ctx),
@@ -126,13 +126,16 @@ impl App {
                 self.home = None;
                 self.scanner.focus_value();
             }
-            Action::Example => self.example(),
+            Action::Example => self.request(Pending::Example, &ctx),
             Action::Workspace => self.home = None,
             Action::Manage => self.project_dialog = Some(Default::default()),
             Action::Library => self.open_library(),
             Action::Preferences => self.settings.open = true,
-            Action::Project(i) => self.change_project(Change::Switch(i)),
-            Action::Table(path, project) => self.open_in(path, project),
+            Action::Project(i) => self.request(Pending::Project(Change::Switch(i)), &ctx),
+            Action::Table(path, Some(project)) => {
+                self.request(Pending::OpenIn(path, project), &ctx)
+            }
+            Action::Table(path, None) => self.request(Pending::Open(path), &ctx),
         }
         ctx.request_repaint();
     }

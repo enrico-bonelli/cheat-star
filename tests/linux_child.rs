@@ -4639,3 +4639,51 @@ print('multislot-lua-ok')
     assert_eq!(t.send("CALL_BONUS 41"), "42");
     t.quit();
 }
+
+#[test]
+fn scripts_reusing_a_cave_name_free_only_their_own() {
+    use cheat_star::{compat::run_aa_record_session, scan::WritePolicy::CodePatch};
+
+    let t = Target::start();
+    let pid = t.child.id();
+    let session = Process::by_pid(pid)
+        .unwrap()
+        .attach_writable_with_policy(CodePatch)
+        .unwrap();
+    let mut syms = BTreeMap::new();
+    let script = "[ENABLE]\nglobalalloc(pool, 64)\nalloc(newmem, 4096)\nnewmem:\n  nop\n\
+                  [DISABLE]\ndealloc(newmem)\n";
+    let wildcard = script.replace("dealloc(newmem)", "dealloc(*)");
+    // Identical texts: only the record tells the first two apart.
+    let mut run = |key, script: &str, enable| {
+        run_aa_record_session(&session, key, script, enable, CodePatch, &mut syms).unwrap()
+    };
+    let mut caves = Vec::new();
+    let mut pools = Vec::new();
+    for (key, text) in [(1, script), (2, script), (3, &wildcard)] {
+        let result = run(key, text, true);
+        caves.push(result.allocations["newmem"].0);
+        pools.push(result.allocations["pool"].0);
+    }
+    assert!(
+        pools.iter().all(|&pool| pool == pools[0]),
+        "globalalloc is shared"
+    );
+    let mapped = || -> Vec<bool> { caves.iter().map(|&a| maps_contains_addr(pid, a)).collect() };
+    assert_eq!(mapped(), [true, true, true]);
+
+    assert_eq!(run(1, script, false).deallocated, ["newmem"]);
+    assert_eq!(mapped(), [false, true, true]);
+    assert_eq!(run(3, &wildcard, false).deallocated, ["newmem"]);
+    assert_eq!(mapped(), [false, true, false]);
+    // Turning a script off again must not reach for someone else's cave.
+    assert!(run(1, script, false).deallocated.is_empty());
+    assert_eq!(mapped(), [false, true, false]);
+    assert_eq!(run(2, script, false).deallocated, ["newmem"]);
+    assert_eq!(mapped(), [false, false, false]);
+    assert!(
+        maps_contains_addr(pid, pools[0]),
+        "no script owns a globalalloc"
+    );
+    t.quit();
+}

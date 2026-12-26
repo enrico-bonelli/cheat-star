@@ -4,7 +4,7 @@ use super::search::ScanHits;
 use crate::{
     Table,
     scan::{
-        AccessError, LiveBudget, MemoryImage, Offline, OfflineTarget, Progress, Request,
+        AccessError, CaveOwner, LiveBudget, MemoryImage, Offline, OfflineTarget, Progress, Request,
         Session as LiveSession, Watch, offline::Budget, protect_from_flags,
     },
 };
@@ -949,46 +949,48 @@ impl<'a> Backend<'a> {
         }
     }
 
-    pub(super) fn named_allocation(&self, name: &str) -> Option<(u64, usize)> {
+    fn session(&self) -> Option<&crate::scan::Session> {
         match self {
             Self::Image { .. } => None,
-            Self::Live { session, .. } => {
-                session.named_allocation(name).map(|a| (a.address, a.size))
-            }
+            Self::Live { session, .. } => Some(session),
         }
     }
 
-    pub(super) fn all_named_allocations(&self) -> Vec<(String, u64, usize)> {
-        match self {
-            Self::Image { .. } => Vec::new(),
-            Self::Live { session, .. } => session
-                .named_allocations()
+    pub(super) fn named_allocation(&self, owner: CaveOwner, name: &str) -> Option<(u64, usize)> {
+        let found = self.session()?.owned_allocation(owner, name)?;
+        Some((found.address, found.size))
+    }
+
+    pub(super) fn shared_allocation(&self, name: &str) -> Option<(u64, usize)> {
+        let found = self.session()?.shared_allocation(name)?;
+        Some((found.address, found.size))
+    }
+
+    pub(super) fn owned_allocations(&self, owner: CaveOwner) -> Vec<(String, u64, usize)> {
+        self.session().map_or_else(Vec::new, |session| {
+            session
+                .owned_allocations(owner)
                 .into_iter()
                 .map(|(k, a)| (k, a.address, a.size))
-                .collect(),
+                .collect()
+        })
+    }
+
+    pub(super) fn record_named_allocation(
+        &self,
+        owner: CaveOwner,
+        name: &str,
+        address: u64,
+        size: usize,
+    ) {
+        if let Some(session) = self.session() {
+            session.record_named_allocation(owner, name, address, size);
         }
     }
 
-    pub(super) fn record_named_allocation(&self, name: &str, address: u64, size: usize) {
-        if let Self::Live { session, .. } = self {
-            session.record_named_allocation(name, address, size);
-        }
-    }
-
-    pub(super) fn remove_named_allocation(&self, name: &str) -> Option<(u64, usize)> {
-        match self {
-            Self::Image { .. } => None,
-            Self::Live { session, .. } => session
-                .remove_named_allocation(name)
-                .map(|a| (a.address, a.size)),
-        }
-    }
-
-    pub(super) fn was_named_allocation_freed(&self, name: &str) -> bool {
-        match self {
-            Self::Image { .. } => false,
-            Self::Live { session, .. } => session.was_named_allocation_freed(name),
-        }
+    pub(super) fn was_named_allocation_freed(&self, owner: CaveOwner, name: &str) -> bool {
+        self.session()
+            .is_some_and(|session| session.was_named_allocation_freed(owner, name))
     }
 
     pub(super) fn guarded_code_patch(

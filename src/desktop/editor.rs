@@ -39,6 +39,7 @@ impl Editor {
             find_access: None,
             request_script_toggle: None,
             request_allow_scripts: false,
+            request_disallow_scripts: false,
             request_value_edit: None,
             request_value_freeze: None,
             reveal_added: false,
@@ -102,8 +103,10 @@ impl Editor {
                 ui.selectable_value(&mut self.show_lua, true, tr("Table Lua"));
             }
         });
-        if self.scripts.header_controls(ui) {
-            self.request_allow_scripts = true;
+        match self.scripts.header_controls(ui) {
+            scripts::HeaderAction::None => {}
+            scripts::HeaderAction::RequestConsent => self.request_allow_scripts = true,
+            scripts::HeaderAction::RequestDisallow => self.request_disallow_scripts = true,
         }
         ui.separator();
         ScrollArea::vertical()

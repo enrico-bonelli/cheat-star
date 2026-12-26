@@ -196,6 +196,9 @@ pub(super) struct Scanner {
     selection: Selection,
     focus_value: bool,
     pub transfer: Option<Transfer>,
+    /// Process chosen in the picker, or `None` inside to disconnect. The app
+    /// first settles any script still active in the current one.
+    pub requested: Option<Option<Process>>,
     kind: Kind,
     unknown: bool,
     pub(super) limit_mib: Option<usize>,
@@ -278,7 +281,7 @@ impl Scanner {
         self.request_edit.take()
     }
 
-    fn select(&mut self, process: Option<Process>) {
+    pub(super) fn select(&mut self, process: Option<Process>) {
         self.range = None;
         self.pointers.cancel_worker();
         self.last_check = None;
@@ -682,7 +685,7 @@ impl Scanner {
                 result.response.on_hover_text(format!("{label} · Ctrl+K"));
             });
             if selected.is_some() && self.selected != selected {
-                self.select(selected);
+                self.requested = Some(selected);
                 self.focus_value = true;
             }
             if self.selected.is_some() {
@@ -713,7 +716,7 @@ impl Scanner {
                     .add_enabled(self.job.is_none(), Button::new(tr("Disconnect")))
                     .clicked()
                 {
-                    self.select(None);
+                    self.requested = Some(None);
                 }
             }
         });

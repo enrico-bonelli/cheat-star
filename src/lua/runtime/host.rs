@@ -330,6 +330,124 @@ pub(super) fn install_common_host<'scope, 'b: 'scope>(
             _ => stop,
         })
     })?;
+    // String patterns run natively and can backtrack for hours, so they poll
+    // the same watchdog as the instruction hook. The first result is a script
+    // error for the Lua wrapper to raise at the caller's position. Arguments
+    // are checked here because wrapper instructions count towards the limit.
+    let failed = |lua: &Lua, fault| match fault {
+        patterns::Fault::Script(message) => Ok(mlua::MultiValue::from_iter([mlua::Value::String(
+            lua.create_string(message)?,
+        )])),
+        patterns::Fault::Stopped(err) => Err(err),
+    };
+    type Lookup = (mlua::Value, mlua::Value, mlua::Value, Option<mlua::Value>);
+    for (host_name, name) in [("findString", "find"), ("matchString", "match")] {
+        api.bind(
+            host_name,
+            move |lua, (src, pattern, init, plain): Lookup| {
+                let check = || check_fatal(ctx.fatal, ctx.progress);
+                check()?;
+                let find = name == "find";
+                let lookup = || {
+                    let src = patterns::text(lua, src, 1, name)?;
+                    let pattern = patterns::text(lua, pattern, 2, name)?;
+                    let (src, pattern) = (src.as_bytes(), pattern.as_bytes());
+                    let mut out = mlua::MultiValue::from_iter([mlua::Value::Nil]);
+                    let Some(from) = patterns::start(lua, init, src.len(), name)? else {
+                        out.push_back(mlua::Value::Nil);
+                        return Ok(out);
+                    };
+                    let plain = plain.is_some_and(|v| {
+                        !matches!(v, mlua::Value::Nil | mlua::Value::Boolean(false))
+                    });
+                    if find && (plain || patterns::is_plain(&pattern)) {
+                        match patterns::find_plain(&src, &pattern, from) {
+                            Some(at) => {
+                                out.push_back(mlua::Value::Integer(at as i64 + 1));
+                                out.push_back(mlua::Value::Integer((at + pattern.len()) as i64));
+                            }
+                            None => out.push_back(mlua::Value::Nil),
+                        }
+                        return Ok(out);
+                    }
+                    let (anchored, body) = match pattern.strip_prefix(b"^") {
+                        Some(rest) => (true, rest),
+                        None => (false, &pattern[..]),
+                    };
+                    match patterns::search(&src, body, from, anchored, None, &check)? {
+                        None => out.push_back(mlua::Value::Nil),
+                        Some(found) if find => {
+                            out.push_back(mlua::Value::Integer(found.start as i64 + 1));
+                            out.push_back(mlua::Value::Integer(found.end as i64));
+                            found.push(lua, &src, &mut out)?;
+                        }
+                        Some(found) => found.push_or_whole(lua, &src, &mut out)?,
+                    }
+                    Ok(out)
+                };
+                lookup().or_else(|fault| failed(lua, fault))
+            },
+        )?;
+    }
+    // One step of `gmatch`, or of `gsub` with a table or function: error,
+    // start, end, then the captures or the whole match.
+    api.bind(
+        "nextMatch",
+        move |lua,
+              (src, pattern, from, literal_caret, last): (
+            mlua::String,
+            mlua::String,
+            usize,
+            bool,
+            Option<usize>,
+        )| {
+            let (src, pattern) = (src.as_bytes(), pattern.as_bytes());
+            let check = || check_fatal(ctx.fatal, ctx.progress);
+            check()?;
+            let (anchored, body) = match pattern.strip_prefix(b"^") {
+                Some(rest) if !literal_caret => (true, rest),
+                _ => (false, &pattern[..]),
+            };
+            let step = || {
+                let mut out = mlua::MultiValue::from_iter([mlua::Value::Nil]);
+                if let Some(found) = patterns::search(&src, body, from, anchored, last, &check)? {
+                    out.push_back(mlua::Value::Integer(found.start as i64 + 1));
+                    out.push_back(mlua::Value::Integer(found.end as i64));
+                    found.push_or_whole(lua, &src, &mut out)?;
+                }
+                Ok(out)
+            };
+            step().or_else(|fault| failed(lua, fault))
+        },
+    )?;
+    api.bind(
+        "replacePattern",
+        move |lua,
+              (src, pattern, template, limit): (
+            mlua::String,
+            mlua::String,
+            mlua::String,
+            usize,
+        )| {
+            let check = || check_fatal(ctx.fatal, ctx.progress);
+            check()?;
+            match patterns::replace(
+                &src.as_bytes(),
+                &pattern.as_bytes(),
+                &template.as_bytes(),
+                limit,
+                crate::lua::MEMORY,
+                &check,
+            ) {
+                Ok((bytes, count)) => Ok(mlua::MultiValue::from_iter([
+                    mlua::Value::Nil,
+                    mlua::Value::String(lua.create_string(bytes)?),
+                    mlua::Value::Integer(count as i64),
+                ])),
+                Err(fault) => failed(lua, fault),
+            }
+        },
+    )?;
     api.bind("print", move |_, line: String| {
         let next_bytes = ctx.output_bytes.get() + line.len() + 1;
         let mut out = ctx.output.borrow_mut();
@@ -788,6 +906,7 @@ pub(super) fn install_common_host<'scope, 'b: 'scope>(
                     syntaxcheck: true,
                     owners: ctx.aa_owners,
                     disable_info: None,
+                    owner: CaveOwner::script(&script),
                     locals: BTreeMap::new(),
                     allocs: BTreeMap::new(),
                     prepared: None,
@@ -801,7 +920,8 @@ pub(super) fn install_common_host<'scope, 'b: 'scope>(
             move |lua: &Lua,
                   script: String,
                   enable: bool,
-                  disable_info: Option<mlua::Table>|
+                  disable_info: Option<mlua::Table>,
+                  owner: CaveOwner|
                   -> mlua::Result<(bool, Option<mlua::Table>, Option<String>)> {
                 check_fatal(ctx.fatal, ctx.progress)?;
                 if ctx.aa_depth.get() != 0 {
@@ -837,6 +957,7 @@ pub(super) fn install_common_host<'scope, 'b: 'scope>(
                     locals: LuaAaBackend::load_locals(disable_info.as_ref())?,
                     allocs: LuaAaBackend::load_allocs(disable_info.as_ref())?,
                     disable_info,
+                    owner,
                     prepared: None,
                 };
                 let outcome = crate::compat::run_aa_script(&mut aa_backend, &script, enable);
@@ -880,13 +1001,21 @@ pub(super) fn install_common_host<'scope, 'b: 'scope>(
         api.bind(
             "autoAssemble",
             move |lua, (script, enable, disable_info): (String, bool, Option<mlua::Table>)| {
-                run_aa_closure(lua, script, enable, disable_info)
+                let owner = CaveOwner::script(&script);
+                run_aa_closure(lua, script, enable, disable_info, owner)
             },
         )?;
         api.bind(
             "execLuaAA",
-            move |lua, (script, enable, info): (String, bool, Option<mlua::Table>)| {
-                run_aa_closure(lua, script, enable, info)
+            move |lua, (script, enable, info, index): (String, bool, Option<mlua::Table>, usize)| {
+                // Same key as the GUI, which may toggle this record without Lua.
+                // Records created by scripts have no entry to take one from.
+                let key = ctx
+                    .table
+                    .entries
+                    .get(index)
+                    .map_or(usize::MAX - index, crate::Entry::key);
+                run_aa_closure(lua, script, enable, info, CaveOwner::Record(key))
             },
         )?;
         api.bind(

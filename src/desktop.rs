@@ -128,9 +128,36 @@ fn filename(path: &Path) -> String {
 
 enum Pending {
     Open(PathBuf),
+    /// Open a table inside the project at this index.
+    OpenIn(PathBuf, usize),
     Project(settings::projects::Change),
     New,
+    Example,
     Close,
+    ReadOnly,
+    DisallowScripts,
+    /// Attach to another process, or disconnect.
+    Process(Option<cheat_star::scan::Process>),
+}
+
+impl Pending {
+    fn closes_table(&self) -> bool {
+        !matches!(
+            self,
+            Self::ReadOnly | Self::DisallowScripts | Self::Process(_)
+        )
+    }
+}
+
+/// What to do with active scripts before a [`Pending`] action.
+#[derive(Default)]
+enum ActiveScripts {
+    #[default]
+    Ask,
+    /// Run every `[DISABLE]`. Holds the record being turned off.
+    Stop(Option<usize>),
+    Failed(String),
+    Leave,
 }
 
 #[derive(Clone)]
@@ -163,6 +190,7 @@ struct App {
     scanner: scanner::Scanner,
     doc: Option<Editor>,
     pending: Option<Pending>,
+    active_scripts: ActiveScripts,
     consent: Option<QuickConsent>,
     after_write: Option<PendingAfterWrite>,
     draft: Option<watch::Draft>,
@@ -232,16 +260,123 @@ impl App {
     }
 
     fn request(&mut self, action: Pending, ctx: &Context) {
-        if self.doc.as_ref().is_some_and(|d| d.table.changed()) {
+        if self.must_ask(&action) {
+            self.active_scripts = ActiveScripts::Ask;
             self.pending = Some(action);
         } else {
             self.execute(action, ctx);
         }
     }
 
+    fn must_ask(&self, action: &Pending) -> bool {
+        self.doc.as_ref().is_some_and(|doc| {
+            doc.scripts.engaged() || action.closes_table() && doc.table.changed()
+        })
+    }
+
+    /// Resolve what still blocks the pending action: first scripts whose
+    /// `[DISABLE]` has not run, then unsaved edits.
+    fn draw_pending(&mut self, ctx: &Context) {
+        let Some(action) = &self.pending else {
+            return;
+        };
+        let engaged = self.doc.as_ref().is_some_and(|d| d.scripts.engaged());
+        if engaged && !matches!(self.active_scripts, ActiveScripts::Leave) {
+            self.draw_active_scripts(ctx);
+            return;
+        }
+        let unsaved = action.closes_table() && self.doc.as_ref().is_some_and(|d| d.table.changed());
+        let mut discard = !unsaved;
+        let mut cancel = false;
+        if unsaved {
+            let modal = egui::Modal::new("discard".into()).show(ctx, |ui| {
+                ui.heading(tr("Discard unsaved edits?"));
+                ui.label(tr("Cancel to save a copy first."));
+                ui.horizontal(|ui| {
+                    cancel = primary(ui, tr("Cancel")).clicked();
+                    discard = ui.button(tr("Discard edits")).clicked();
+                });
+            });
+            cancel |= modal.should_close();
+        }
+        if discard {
+            let action = self.pending.take().unwrap();
+            self.execute(action, ctx);
+        } else if cancel {
+            self.pending = None;
+        }
+    }
+
+    fn draw_active_scripts(&mut self, ctx: &Context) {
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        if let ActiveScripts::Stop(current) = &mut self.active_scripts {
+            match doc.scripts.stop_all(ctx, &doc.table, current) {
+                scripts::Stopping::Failed(reason) => {
+                    self.active_scripts = ActiveScripts::Failed(reason);
+                }
+                _ => ctx.request_repaint_after(std::time::Duration::from_millis(16)),
+            }
+        }
+        // A [DISABLE] block may show its own dialog.
+        if doc.scripts.modal_open() {
+            doc.scripts.draw_dialogs(ctx);
+            return;
+        }
+        let stopping = matches!(self.active_scripts, ActiveScripts::Stop(_));
+        let (mut cancel, mut stop, mut leave) = (false, false, false);
+        let modal = egui::Modal::new("active-scripts".into()).show(ctx, |ui| {
+            ui.set_max_width(460.);
+            ui.heading(tr("Scripts are still active"));
+            if stopping {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(tr("Running [DISABLE]…"));
+                });
+                cancel = ui.button(tr("Cancel")).clicked();
+                return;
+            }
+            if let ActiveScripts::Failed(reason) = &self.active_scripts {
+                ui.colored_label(egui::Color32::LIGHT_RED, tr("A script could not be disabled."));
+                egui::ScrollArea::vertical().max_height(120.).show(ui, |ui| {
+                    ui.label(i18n::diagnostic(reason));
+                });
+            }
+            ui.label(tr(
+                "Disable them now to undo their changes. Otherwise the game keeps those changes and Cheat Star can no longer undo them.",
+            ));
+            ui.horizontal(|ui| {
+                stop = primary(ui, tr("Disable and continue")).clicked();
+                leave = ui.button(tr("Leave active")).clicked();
+                cancel = ui.button(tr("Cancel")).clicked();
+            });
+        });
+        if stop {
+            self.active_scripts = ActiveScripts::Stop(None);
+            ctx.request_repaint();
+        } else if leave {
+            self.active_scripts = ActiveScripts::Leave;
+            ctx.request_repaint();
+        } else if cancel || modal.should_close() {
+            self.pending = None;
+        }
+    }
+
     fn execute(&mut self, action: Pending, ctx: &Context) {
         match action {
             Pending::Open(path) => self.open(path),
+            Pending::OpenIn(path, project) => self.open_in(path, Some(project)),
+            Pending::Example => self.example(),
+            Pending::ReadOnly => self
+                .scanner
+                .change_access(ctx, cheat_star::scan::AccessMode::ReadOnly),
+            Pending::DisallowScripts => {
+                if let Some(doc) = &mut self.doc {
+                    doc.scripts.set_allow_scripts(false);
+                }
+            }
+            Pending::Process(process) => self.scanner.select(process),
             Pending::Project(change) => self.change_project(change),
             Pending::New => {
                 self.home = None;
@@ -459,6 +594,8 @@ impl App {
         let writable = session.is_writable();
         let busy = self.scanner.busy();
         let mut request_scripts_consent = false;
+        let mut read_only = false;
+        let mut disallow_scripts = false;
         Panel::top("session-bar")
             .resizable(false)
             .frame(
@@ -516,12 +653,12 @@ impl App {
                             .on_hover_text(mode_hint)
                             .clicked()
                         {
-                            let next_mode = if writable {
-                                cheat_star::scan::AccessMode::ReadOnly
+                            if writable {
+                                read_only = true;
                             } else {
-                                cheat_star::scan::AccessMode::ReadWrite
-                            };
-                            self.scanner.change_access(ctx, next_mode);
+                                self.scanner
+                                    .change_access(ctx, cheat_star::scan::AccessMode::ReadWrite);
+                            }
                         }
                         if let Some(doc) = &mut self.doc {
                             doc.scripts.bind(Some(&session));
@@ -539,7 +676,11 @@ impl App {
                                 });
                             if resp.changed() {
                                 if writable {
-                                    doc.scripts.set_allow_scripts(allow);
+                                    if allow {
+                                        doc.scripts.set_allow_scripts(true);
+                                    } else {
+                                        disallow_scripts = true;
+                                    }
                                 } else {
                                     request_scripts_consent = true;
                                 }
@@ -548,6 +689,12 @@ impl App {
                     });
                 });
             });
+        if read_only {
+            self.request(Pending::ReadOnly, ctx);
+        }
+        if disallow_scripts {
+            self.request(Pending::DisallowScripts, ctx);
+        }
         if request_scripts_consent {
             self.request_consent(ConsentAction::Scripts { toggle_key: None });
         }
@@ -655,10 +802,10 @@ impl App {
         self.poll_consent_and_after_write(&ctx);
         if !self.closing
             && ctx.input(|i| i.viewport().close_requested())
-            && self.doc.as_ref().is_some_and(|d| d.table.changed())
+            && self.must_ask(&Pending::Close)
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.pending = Some(Pending::Close);
+            self.request(Pending::Close, &ctx);
         }
         let active = !self.scanner.range_open()
             && !self.scanner.pointers_open()
@@ -682,6 +829,7 @@ impl App {
             self.project_dialog = Some(Default::default());
         }
         let mut recent = None;
+        let mut example = false;
         let mut open = shortcut(Key::O);
         let mut new_doc = shortcut(Key::N);
         let mut save = shortcut(Key::S);
@@ -923,6 +1071,7 @@ impl App {
             }
             let mut pending_consent: Option<ConsentAction> = None;
             let mut add_requested = false;
+            let mut disallow_scripts = false;
             if let Some(doc) = &mut self.doc {
                 doc.watches.bind(self.scanner.session.as_ref());
                 doc.scripts.bind(self.scanner.session.as_ref());
@@ -969,6 +1118,7 @@ impl App {
                     pending_consent = Some(ConsentAction::FreezeTableValue { key });
                 }
                 add_requested = std::mem::take(&mut doc.add_requested);
+                disallow_scripts = std::mem::take(&mut doc.request_disallow_scripts);
             } else {
                 let ui = &mut panes.table.list;
                 ui.horizontal(|ui| {
@@ -990,7 +1140,7 @@ impl App {
                 ui.vertical_centered(|ui| {
                     ui.colored_label(MUTED, tr("Add scan results or drop a .CT file here."));
                     if ui.button(tr("Explore the example")).clicked() {
-                        self.example();
+                        example = true;
                     }
                 });
                 let ui = &mut panes.table.tools;
@@ -1006,6 +1156,9 @@ impl App {
             }
             if let Some(action) = pending_consent {
                 self.request_consent(action);
+            }
+            if disallow_scripts {
+                self.request(Pending::DisallowScripts, &ctx);
             }
         });
         if !self.settings.open
@@ -1096,24 +1249,13 @@ impl App {
         if self.pending.is_none() {
             self.draw_consent_modal(&ctx);
         }
-        if self.pending.is_some() {
-            let mut discard = false;
-            let mut cancel = false;
-            let modal = egui::Modal::new("discard".into()).show(&ctx, |ui| {
-                ui.heading(tr("Discard unsaved edits?"));
-                ui.label(tr("Cancel to save a copy first."));
-                ui.horizontal(|ui| {
-                    cancel = primary(ui, tr("Cancel")).clicked();
-                    discard = ui.button(tr("Discard edits")).clicked();
-                });
-            });
-            if discard {
-                let action = self.pending.take().unwrap();
-                self.execute(action, &ctx);
-            } else if cancel || modal.should_close() {
-                self.pending = None;
-            }
+        if let Some(process) = self.scanner.requested.take() {
+            self.request(Pending::Process(process), &ctx);
         }
+        if example {
+            self.request(Pending::Example, &ctx);
+        }
+        self.draw_pending(&ctx);
     }
 }
 
@@ -1153,6 +1295,7 @@ struct Editor {
     find_access: Option<(u64, Kind, cheat_star::scan::WatchAccess)>,
     request_script_toggle: Option<usize>,
     request_allow_scripts: bool,
+    request_disallow_scripts: bool,
     request_value_edit: Option<usize>,
     request_value_freeze: Option<usize>,
     reveal_added: bool,

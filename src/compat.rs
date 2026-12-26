@@ -5,8 +5,8 @@ mod lua;
 use crate::Table;
 pub use assembler::{
     AaBackend, AaCheck, AaPatch, AaResult, Phase, Registration, Script, check_aa_script,
-    check_aa_script_image, check_aa_script_session, engine, plan, run_aa_script,
-    run_aa_script_image, run_aa_script_session,
+    check_aa_script_image, check_aa_script_session, engine, plan, run_aa_record_session,
+    run_aa_script, run_aa_script_image, run_aa_script_session,
 };
 pub(crate) use assembler::{Block, identifier};
 pub use graph::{Link, Links};

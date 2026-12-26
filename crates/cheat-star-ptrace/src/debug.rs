@@ -698,6 +698,9 @@ mod imp {
         stop_flag: Arc<AtomicBool>,
         ready_tx: mpsc::SyncSender<Result<(), PtraceError>>,
     ) -> Result<(), PtraceError> {
+        // Dropped last, once every thread is detached.
+        let _armed = crate::exit::Armed::new();
+        let stopping = || stop_flag.load(Ordering::Acquire) || crate::exit::leaving();
         let mut tracked = match initial_attach_and_arm(pid, &configs, dr7) {
             Ok(t) => t,
             Err(e) => {
@@ -718,7 +721,7 @@ mod imp {
         let mut runtime_err: Option<PtraceError> = None;
         let mut idle_sleep = MIN_IDLE_POLL_SLEEP;
 
-        while !stop_flag.load(Ordering::Acquire) {
+        while !stopping() {
             if tracked.is_empty() {
                 break;
             }
@@ -726,7 +729,7 @@ mod imp {
             let tids: Vec<u32> = tracked.keys().copied().collect();
 
             for tid in tids {
-                if stop_flag.load(Ordering::Acquire) {
+                if stopping() {
                     break;
                 }
                 match waitpid_tid_nohang(tid) {
@@ -875,7 +878,7 @@ mod imp {
 
                         // If stop was requested mid-handling, leave this thread stopped
                         // with its pending signal preserved for `detach_all_cleanly`.
-                        if stop_flag.load(Ordering::Acquire) {
+                        if stopping() {
                             if let Some(info) = tracked.get_mut(&tid) {
                                 info.pending_signal = forward_sig;
                             }

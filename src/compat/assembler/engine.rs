@@ -10,8 +10,8 @@
 //!   checks, original-byte capture, and apply with best-effort rollback.
 use super::{Comments, Phase, identifier, marker, names_valid};
 use crate::scan::{
-    AccessError, GuardedPatch, MAX_REMOTE_SIZE, MAX_WRITE, MemoryImage, Progress, RemoteProt,
-    Session, WritePolicy,
+    AccessError, CaveOwner, GuardedPatch, MAX_REMOTE_SIZE, MAX_WRITE, MemoryImage, Progress,
+    RemoteProt, Session, WritePolicy,
     asm::{AsmItem, assemble_block_with_labels, eval_expr},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -102,7 +102,17 @@ pub trait AaBackend {
         None
     }
 
-    /// List all named allocations currently known to this backend (for `dealloc(*)`).
+    /// Look up a cave created by `globalalloc`, which later scripts reuse.
+    fn shared_allocation(&self, name: &str) -> Option<(u64, usize)> {
+        self.named_allocation(name)
+    }
+
+    /// Persist a `globalalloc` cave, which no single script owns.
+    fn record_shared_allocation(&mut self, name: &str, address: u64, size: usize) {
+        self.record_named_allocation(name, address, size);
+    }
+
+    /// List the private caves of the running script (for `dealloc(*)`).
     fn all_named_allocations(&self) -> Vec<(String, u64, usize)> {
         Vec::new()
     }
@@ -805,6 +815,8 @@ struct CompiledPlan {
     result: AaResult,
     newly_allocated: Vec<(String, u64, usize)>,
     pending_deallocs: Vec<(String, u64, usize)>,
+    /// Names in `newly_allocated` that came from `globalalloc`.
+    shared: BTreeSet<String>,
 }
 
 fn parse_alloc_size(text: &str) -> Result<usize> {
@@ -914,6 +926,7 @@ fn compile_plan_inner(
     let mut allocations: BTreeMap<String, (u64, usize)> = BTreeMap::new();
     let mut synth_spans: Vec<(u64, u64)> = Vec::new();
     let mut pending_deallocs: Vec<(String, u64, usize)> = Vec::new();
+    let mut shared: BTreeSet<String> = BTreeSet::new();
     let mut asserts: Vec<AssertCheck> = Vec::new();
     let mut blocks: Vec<OriginBlock> = Vec::new();
 
@@ -985,7 +998,8 @@ fn compile_plan_inner(
 
                     spellings.insert(key.clone(), orig_name.to_owned());
                     if is_global
-                        && let Some((existing_addr, existing_size)) = backend.named_allocation(&key)
+                        && let Some((existing_addr, existing_size)) =
+                            backend.shared_allocation(&key)
                     {
                         ensure!(
                             existing_size >= alloc_size,
@@ -1011,8 +1025,9 @@ fn compile_plan_inner(
                         allocated
                     };
                     local_symbols.insert(key.clone(), addr);
-                    allocations.insert(key, (addr, alloc_size));
+                    allocations.insert(key.clone(), (addr, alloc_size));
                     if is_global {
+                        shared.insert(key);
                         pending_registers.push(orig_name.to_owned());
                     }
                     continue;
@@ -1387,6 +1402,7 @@ fn compile_plan_inner(
         result,
         newly_allocated: std::mem::take(newly_allocated),
         pending_deallocs,
+        shared,
     })
 }
 
@@ -1559,6 +1575,7 @@ pub fn run_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) ->
         mut result,
         newly_allocated,
         pending_deallocs,
+        shared,
     } = compiled;
 
     let apply_outcome: Result<()> = (|| {
@@ -1616,7 +1633,11 @@ pub fn run_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) ->
 
     // 3. Record newly allocated caves on the backend so a future [DISABLE] can free them.
     for (name, addr, size) in &newly_allocated {
-        backend.record_named_allocation(name, *addr, *size);
+        if shared.contains(name) {
+            backend.record_shared_allocation(name, *addr, *size);
+        } else {
+            backend.record_named_allocation(name, *addr, *size);
+        }
     }
 
     // 4. Execute dealloc() AFTER hook bytes have been restored.
@@ -1787,6 +1808,7 @@ pub(crate) fn validate_image_record(
 }
 
 struct SessionBackend<'a> {
+    owner: CaveOwner,
     session: &'a Session,
     policy: WritePolicy,
     symbols: &'a BTreeMap<String, u64>,
@@ -1853,26 +1875,31 @@ impl AaBackend for SessionBackend<'_> {
     }
     fn named_allocation(&self, name: &str) -> Option<(u64, usize)> {
         self.session
-            .named_allocation(name)
+            .owned_allocation(self.owner, name)
+            .map(|a| (a.address, a.size))
+    }
+    fn shared_allocation(&self, name: &str) -> Option<(u64, usize)> {
+        self.session
+            .shared_allocation(name)
             .map(|a| (a.address, a.size))
     }
     fn all_named_allocations(&self) -> Vec<(String, u64, usize)> {
         self.session
-            .named_allocations()
+            .owned_allocations(self.owner)
             .into_iter()
             .map(|(k, a)| (k, a.address, a.size))
             .collect()
     }
     fn record_named_allocation(&mut self, name: &str, address: u64, size: usize) {
-        self.session.record_named_allocation(name, address, size);
-    }
-    fn remove_named_allocation(&mut self, name: &str) -> Option<(u64, usize)> {
         self.session
-            .remove_named_allocation(name)
-            .map(|a| (a.address, a.size))
+            .record_named_allocation(self.owner, name, address, size);
+    }
+    fn record_shared_allocation(&mut self, name: &str, address: u64, size: usize) {
+        self.session
+            .record_named_allocation(CaveOwner::Shared, name, address, size);
     }
     fn was_named_allocation_freed(&self, name: &str) -> bool {
-        self.session.was_named_allocation_freed(name)
+        self.session.was_named_allocation_freed(self.owner, name)
     }
     fn apply_code_patches(
         &mut self,
@@ -1948,6 +1975,7 @@ pub fn check_aa_script_session(
     symbols: &BTreeMap<String, u64>,
 ) -> AaCheck {
     let mut backend = SessionBackend {
+        owner: CaveOwner::script(script),
         session,
         policy,
         symbols,
@@ -1958,8 +1986,36 @@ pub fn check_aa_script_session(
 }
 
 /// Apply an Auto Assembler script against a live writable [`Session`].
+/// Its caves belong to this script text; use [`run_aa_record_session`] for a
+/// table record.
 pub fn run_aa_script_session(
     session: &Session,
+    script: &str,
+    enable: bool,
+    policy: WritePolicy,
+    symbols: &mut BTreeMap<String, u64>,
+) -> Result<AaResult> {
+    let owner = CaveOwner::script(script);
+    run_owned_script(session, owner, script, enable, policy, symbols)
+}
+
+/// Apply a table record's script. Caves belong to the record with this
+/// [`crate::Entry::key`], so records can reuse names such as `newmem`.
+pub fn run_aa_record_session(
+    session: &Session,
+    key: usize,
+    script: &str,
+    enable: bool,
+    policy: WritePolicy,
+    symbols: &mut BTreeMap<String, u64>,
+) -> Result<AaResult> {
+    let owner = CaveOwner::Record(key);
+    run_owned_script(session, owner, script, enable, policy, symbols)
+}
+
+fn run_owned_script(
+    session: &Session,
+    owner: CaveOwner,
     script: &str,
     enable: bool,
     policy: WritePolicy,
@@ -1971,6 +2027,7 @@ pub fn run_aa_script_session(
         .collect();
     let result = {
         let mut backend = SessionBackend {
+            owner,
             session,
             policy,
             symbols: &snapshot_syms,

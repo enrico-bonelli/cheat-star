@@ -175,5 +175,8 @@ pub(super) fn environment(
             lua.load(include_str!("../streams.lua"))
                 .set_name("=Cheat Star streams")
                 .into_function()?,
+            lua.load(include_str!("../library.lua"))
+                .set_name("=Cheat Star library")
+                .into_function()?,
         ))
 }

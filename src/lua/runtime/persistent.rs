@@ -314,6 +314,24 @@ pub struct LivePulseReport {
 const MAX_LIVE_PROMPTS_PER_CMD: usize = 64;
 const HOOK_INTERVAL: u32 = 1000;
 const HOOK_BUDGET: u32 = 10_000;
+/// Time allowed after a failed command to undo what it had already enabled.
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long shutdown waits for the worker. The caller may be the GUI thread.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Join `handle`, or leave the thread to finish alone once the grace expires.
+/// It still owns the backend and restores the target when it returns.
+fn join_within(handle: JoinHandle<()>, grace: Duration) -> bool {
+    let start = Instant::now();
+    while !handle.is_finished() {
+        if start.elapsed() >= grace {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let _ = handle.join();
+    true
+}
 
 struct RunCounters {
     remaining: Cell<u32>,
@@ -596,7 +614,7 @@ impl PersistentLiveLua {
                             bridge.cancel();
                         }
                         drop(cmd_tx);
-                        let _ = handle.join();
+                        join_within(handle, SHUTDOWN_GRACE);
                         // Prefer the worker's measured startup diagnostic if available.
                         if let Ok(Err(err)) = init_rx.try_recv() {
                             return Err(err);
@@ -744,10 +762,12 @@ impl PersistentLiveLua {
 
     /// Unblock any pending UI prompt, cancel in-flight Lua work, and join the
     /// worker thread cleanly so `Backend::Live::drop()` always runs teardown.
+    /// A worker stuck in a native call finishes in the background instead of
+    /// blocking the caller.
     pub fn shutdown(&self) {
         self.begin_shutdown();
         if let Some(handle) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
+            join_within(handle, SHUTDOWN_GRACE);
         }
     }
 
@@ -1355,7 +1375,7 @@ fn recover_after_command(
     counters: &RunCounters,
     shutdown_flag: &AtomicBool,
     had_error: bool,
-) {
+) -> Option<String> {
     if had_error {
         backend.resume_if_paused();
     }
@@ -1366,12 +1386,17 @@ fn recover_after_command(
     }
     // Give `clearFailure` a clean mini-budget so it can reset `busy`/cycles
     // even when the preceding command exhausted its instruction/wall-time cap.
-    if !shutdown_flag.load(SeqCst) {
-        counters.remaining.set(500);
-        progress.reset_deadline(Instant::now().checked_add(Duration::from_millis(250)));
-        let _ = clear_failure_fn.call::<()>(());
-        *fatal.borrow_mut() = None;
+    // After an abort it also runs the [DISABLE] of records already enabled.
+    if shutdown_flag.load(SeqCst) {
+        return None;
     }
+    counters.remaining.set(HOOK_BUDGET);
+    progress.reset_deadline(Instant::now().checked_add(RECOVERY_TIMEOUT));
+    let problem = clear_failure_fn
+        .call::<Option<String>>(())
+        .unwrap_or_else(|err| Some(err.to_string()));
+    *fatal.borrow_mut() = None;
+    problem
 }
 
 fn extract_error(
@@ -1481,7 +1506,7 @@ fn handle_execute_entry(
         timing,
         format_args!("{action} #{}@{index}", table.entries[index].id),
     );
-    recover_after_command(
+    let problem = recover_after_command(
         backend,
         clear_failure_fn,
         offline,
@@ -1492,6 +1517,10 @@ fn handle_execute_entry(
         shutdown_flag,
         err.is_some(),
     );
+    let err = match (err, problem) {
+        (Some(err), Some(problem)) => Some(anyhow!("{err:#}\n{problem}")),
+        (err, problem) => err.or_else(|| problem.map(|p| anyhow!(p))),
+    };
 
     let out = drain_output(output, output_bytes);
     let symbols = offline.borrow().symbols.clone();
@@ -1591,7 +1620,7 @@ fn handle_pulse_timers(
         }
         None => {}
     }
-    recover_after_command(
+    let problem = recover_after_command(
         backend,
         clear_failure_fn,
         offline,
@@ -1602,6 +1631,7 @@ fn handle_pulse_timers(
         shutdown_flag,
         !errors.is_empty(),
     );
+    errors.extend(problem);
 
     let out = drain_output(output, output_bytes);
     let active_timers = clock_ud.borrow::<clock::Clock>()?.active_timer_count();

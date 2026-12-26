@@ -738,7 +738,7 @@ Select a game in **Process** to attach immediately in read-only mode; the live s
 
   In the GUI, `writeToClipboard` copies text to the system clipboard. Each `readFromClipboard` call opens an empty field. Use **Paste** or **Ctrl+V**, review the text and click **Share**. **Cancel** returns an empty string.
 
-  Checkboxes follow changes made by Lua and timers. A failed activation releases the new activation cycles and their timers. Other script effects may persist. To run `[DISABLE]`, turn entries off before revoking **Allow scripts**. Revoking permission closes the VM without running more table code and flags entries that were still active.
+  Checkboxes follow changes made by Lua and timers. If an activation fails, the VM runs `[DISABLE]` for every other entry it had just enabled, newest first, then releases their timers. An entry whose `[DISABLE]` fails stays checked. Effects of the entry that failed may persist. Opening another table, switching project or process, disconnecting, switching to read-only and closing the window first offer to disable the entries that are still active. To run `[DISABLE]`, turn entries off before revoking **Allow scripts**. Revoking permission closes the VM without running more table code and flags entries that were still active.
 
 ## Value scanner
 

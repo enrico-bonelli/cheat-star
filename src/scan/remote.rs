@@ -9,7 +9,10 @@
 use super::{AccessError, AccessMode, Session, WritePolicy};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 /// Maximum remote allocation / protection / unmap size allowed per call (16 MiB).
 pub const MAX_REMOTE_SIZE: usize = 16 * 1024 * 1024;
@@ -25,6 +28,69 @@ pub(crate) struct RemoteAllocBudget {
     pub(crate) active: BTreeMap<u64, usize>,
     pub(crate) reserved_count: usize,
     pub(crate) reserved_bytes: usize,
+}
+
+/// Who may free a named cave. Scripts reuse names such as `newmem`, so a name
+/// alone never identifies an allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CaveOwner {
+    /// Created by `globalalloc` and visible to every script.
+    Shared,
+    /// A table record, whose `[ENABLE]` and `[DISABLE]` share one key.
+    Record(usize),
+    /// A script run without a record, identified by a hash of its text.
+    Script(u64),
+}
+
+impl CaveOwner {
+    pub(crate) fn script(text: &str) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        Self::Script(hasher.finish())
+    }
+}
+
+/// Live named caves, plus the names each owner already freed.
+#[derive(Default)]
+pub(crate) struct NamedAllocations {
+    active: BTreeMap<(CaveOwner, String), RemoteAllocation>,
+    freed: BTreeSet<(CaveOwner, String)>,
+}
+
+impl NamedAllocations {
+    /// A shared cave, or the only private one with this name.
+    fn unambiguous(&self, name: &str) -> Option<RemoteAllocation> {
+        if let Some(found) = self.active.get(&(CaveOwner::Shared, name.to_owned())) {
+            return Some(*found);
+        }
+        let mut found = self.active.iter().filter(|((_, key), _)| key == name);
+        match (found.next(), found.next()) {
+            (Some((_, &only)), None) => Some(only),
+            _ => None,
+        }
+    }
+
+    fn owned(&self, owner: CaveOwner, name: &str) -> Option<RemoteAllocation> {
+        let key = (owner, name.to_owned());
+        if let Some(found) = self.active.get(&key) {
+            return Some(*found);
+        }
+        if self.freed.contains(&key) {
+            return None;
+        }
+        match owner {
+            // Table records share only `globalalloc` caves, never another
+            // record's private `alloc(...)` cave.
+            CaveOwner::Record(_) => self
+                .active
+                .get(&(CaveOwner::Shared, name.to_owned()))
+                .copied(),
+            CaveOwner::Shared => None,
+            // Loose scripts may enable and disable with different texts.
+            CaveOwner::Script(_) => self.unambiguous(name),
+        }
+    }
 }
 
 struct AllocationReservation<'a> {
@@ -274,27 +340,18 @@ impl Session {
             .unwrap_or_else(|p| p.into_inner())
             .active
             .remove(&address);
-        let pruned: Vec<String> = {
-            let mut named = self
-                .named_allocations
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let keys: Vec<String> = named
-                .iter()
-                .filter(|&(_, alloc)| alloc.address == address)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for key in &keys {
-                named.remove(key);
-            }
-            keys
-        };
-        if !pruned.is_empty() {
-            self.freed_named_allocations
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .extend(pruned);
+        let mut named = self.lock_named();
+        let pruned: Vec<_> = named
+            .active
+            .iter()
+            .filter(|&(_, alloc)| alloc.address == address)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in pruned {
+            named.active.remove(&key);
+            named.freed.insert(key);
         }
+        drop(named);
         self.process.check()?;
         Ok(())
     }
@@ -464,56 +521,93 @@ impl Session {
         Ok(())
     }
 
-    /// Look up a session-tracked Auto Assembler named allocation (case-insensitive).
-    pub fn named_allocation(&self, name: &str) -> Option<RemoteAllocation> {
-        let key = name.trim().to_ascii_lowercase();
+    fn lock_named(&self) -> std::sync::MutexGuard<'_, NamedAllocations> {
         self.named_allocations
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&key)
+    }
+
+    /// Look up a named Auto Assembler allocation (case-insensitive). Returns
+    /// `None` when several scripts own a private cave with this name.
+    pub fn named_allocation(&self, name: &str) -> Option<RemoteAllocation> {
+        self.lock_named()
+            .unambiguous(&name.trim().to_ascii_lowercase())
+    }
+
+    /// The cave `owner` means by `name`: its own, else a shared one, else the
+    /// only one there is. `None` rather than a guess between other scripts.
+    pub(crate) fn owned_allocation(
+        &self,
+        owner: CaveOwner,
+        name: &str,
+    ) -> Option<RemoteAllocation> {
+        self.lock_named()
+            .owned(owner, &name.trim().to_ascii_lowercase())
+    }
+
+    /// Follow table records whose keys changed, as when a copy is saved.
+    #[cfg(feature = "gui")]
+    pub fn rekey_caves(&self, keys: &BTreeMap<usize, usize>) {
+        let rename = |(owner, name): (CaveOwner, String)| match owner {
+            CaveOwner::Record(old) => (
+                CaveOwner::Record(keys.get(&old).copied().unwrap_or(old)),
+                name,
+            ),
+            _ => (owner, name),
+        };
+        let mut named = self.lock_named();
+        named.active = std::mem::take(&mut named.active)
+            .into_iter()
+            .map(|(key, cave)| (rename(key), cave))
+            .collect();
+        named.freed = std::mem::take(&mut named.freed)
+            .into_iter()
+            .map(rename)
+            .collect();
+    }
+
+    /// The `globalalloc` cave called `name`.
+    pub(crate) fn shared_allocation(&self, name: &str) -> Option<RemoteAllocation> {
+        self.lock_named()
+            .active
+            .get(&(CaveOwner::Shared, name.trim().to_ascii_lowercase()))
             .copied()
     }
 
-    /// Record a named Auto Assembler allocation on this session so a subsequent
-    /// `[DISABLE]` / `dealloc(name)` call can resolve its address and size.
-    pub fn record_named_allocation(&self, name: &str, address: u64, size: usize) {
-        let key = name.trim().to_ascii_lowercase();
-        self.freed_named_allocations
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&key);
-        self.named_allocations
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(key, RemoteAllocation { address, size });
+    /// Record a named cave so its owner's `[DISABLE]` can find and free it.
+    pub(crate) fn record_named_allocation(
+        &self,
+        owner: CaveOwner,
+        name: &str,
+        address: u64,
+        size: usize,
+    ) {
+        let key = (owner, name.trim().to_ascii_lowercase());
+        let mut named = self.lock_named();
+        named.freed.remove(&key);
+        named.active.insert(key, RemoteAllocation { address, size });
     }
 
-    /// Remove and return a named Auto Assembler allocation from this session,
-    /// recording the name as previously freed so `[DISABLE]` retries after
-    /// `Busy` stay idempotent without silently ignoring typos.
-    pub fn remove_named_allocation(&self, name: &str) -> Option<RemoteAllocation> {
-        let key = name.trim().to_ascii_lowercase();
-        let removed = self
-            .named_allocations
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&key);
-        if removed.is_some() {
-            self.freed_named_allocations
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(key);
-        }
-        removed
+    /// Whether `owner`'s cave `name` was already freed. This keeps `[DISABLE]`
+    /// retries after `Busy` idempotent without silently ignoring typos.
+    pub(crate) fn was_named_allocation_freed(&self, owner: CaveOwner, name: &str) -> bool {
+        let name = name.trim().to_ascii_lowercase();
+        let named = self.lock_named();
+        named.freed.contains(&(owner, name.clone()))
+            || named.freed.contains(&(CaveOwner::Shared, name.clone()))
+            || matches!(owner, CaveOwner::Script(_))
+                && named.freed.iter().any(|(_, key)| *key == name)
+                && !named.active.keys().any(|(_, key)| *key == name)
     }
 
-    /// Return whether `name` was previously allocated and then freed on this session.
-    pub fn was_named_allocation_freed(&self, name: &str) -> bool {
-        let key = name.trim().to_ascii_lowercase();
-        self.freed_named_allocations
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(&key)
+    /// Private caves of `owner`, as freed by `dealloc(*)`.
+    pub(crate) fn owned_allocations(&self, owner: CaveOwner) -> Vec<(String, RemoteAllocation)> {
+        self.lock_named()
+            .active
+            .iter()
+            .filter(|((o, _), _)| *o == owner)
+            .map(|((_, name), &alloc)| (name.clone(), alloc))
+            .collect()
     }
 
     /// Return whether `address` is currently an active tracked remote allocation.
@@ -536,13 +630,13 @@ impl Session {
             .collect()
     }
 
-    /// Return all currently tracked named Auto Assembler allocations on this session.
+    /// Return all currently tracked named Auto Assembler allocations on this
+    /// session. A name appears once per script that owns a cave called so.
     pub fn named_allocations(&self) -> Vec<(String, RemoteAllocation)> {
-        self.named_allocations
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        self.lock_named()
+            .active
             .iter()
-            .map(|(k, &v)| (k.clone(), v))
+            .map(|((_, name), &alloc)| (name.clone(), alloc))
             .collect()
     }
 }
@@ -560,6 +654,38 @@ mod tests {
             err.downcast_ref::<AccessError>(),
             Some(&AccessError::Replaced)
         );
+    }
+
+    #[test]
+    fn record_cave_lookup_never_reaches_another_records_private_cave() {
+        let mut named = NamedAllocations::default();
+        let cave_a = RemoteAllocation {
+            address: 0x1000,
+            size: 4096,
+        };
+        let shared = RemoteAllocation {
+            address: 0x2000,
+            size: 4096,
+        };
+        named
+            .active
+            .insert((CaveOwner::Record(1), "newmem".into()), cave_a);
+        named
+            .active
+            .insert((CaveOwner::Shared, "sharedmem".into()), shared);
+
+        // Record 1 sees its own private cave and the shared cave.
+        assert_eq!(named.owned(CaveOwner::Record(1), "newmem"), Some(cave_a));
+        assert_eq!(named.owned(CaveOwner::Record(1), "sharedmem"), Some(shared));
+
+        // Record 2 must NEVER resolve Record 1's private cave, even when unambiguous.
+        assert_eq!(named.owned(CaveOwner::Record(2), "newmem"), None);
+        // Record 2 CAN resolve a shared `globalalloc` cave.
+        assert_eq!(named.owned(CaveOwner::Record(2), "sharedmem"), Some(shared));
+
+        // Loose CLI/Lua scripts with different enable/disable text hashes still
+        // resolve an unambiguous cave.
+        assert_eq!(named.owned(CaveOwner::Script(42), "newmem"), Some(cave_a));
     }
 
     #[test]

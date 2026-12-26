@@ -136,7 +136,6 @@ impl Process {
             read_maps: Default::default(),
             remote_allocations: Default::default(),
             named_allocations: Default::default(),
-            freed_named_allocations: Default::default(),
         })
     }
 }
@@ -162,6 +161,7 @@ pub use freeze::{FreezeStatus, Freezer};
 pub use launch::{Launched, enable_subreaper, is_subreaper, reap_adopted};
 pub use modules::{Module, ModuleFormat};
 pub use pointers::{PointerPath, PointerScanOptions, PointerScanResult};
+pub(crate) use remote::CaveOwner;
 pub use remote::{
     GuardedPatch, MAX_REMOTE_ALLOCATIONS, MAX_REMOTE_SIZE, MAX_TOTAL_REMOTE_BYTES,
     RemoteAllocation, RemoteProt,
@@ -523,9 +523,7 @@ pub struct Session {
     watch_maps: std::sync::Mutex<Option<std::sync::Arc<resolve::WatchMaps>>>,
     read_maps: std::sync::Mutex<Option<(std::time::Instant, Vec<Range<u64>>)>>,
     remote_allocations: std::sync::Mutex<remote::RemoteAllocBudget>,
-    named_allocations:
-        std::sync::Mutex<std::collections::BTreeMap<String, remote::RemoteAllocation>>,
-    freed_named_allocations: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    named_allocations: std::sync::Mutex<remote::NamedAllocations>,
 }
 impl Session {
     pub fn process(&self) -> &Process {

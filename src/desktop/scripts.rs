@@ -10,7 +10,7 @@ use crate::desktop::{i18n::tr, settings::LuaTimeout};
 use anyhow::{Context as _, Result, ensure};
 use cheat_star::{
     Entry, EntryOptions, Table,
-    compat::{Script, run_aa_script_session},
+    compat::{Script, run_aa_record_session},
     lua::{
         LivePulseReport, PersistentLiveLua, UiAnswer, UiBridge, UiPrompt, UiPromptReceiver,
         UiRequest, ui_channel,
@@ -257,6 +257,9 @@ pub(super) struct ScriptRunner {
     writable: bool,
     allow_scripts: bool,
     active: BTreeSet<usize>,
+    /// Activation order, so everything can be turned off newest first. May
+    /// still list records that are no longer active.
+    order: Vec<usize>,
     errors: BTreeMap<usize, String>,
     symbols: BTreeMap<String, u64>,
     pending: Option<PendingScriptJob>,
@@ -271,6 +274,22 @@ pub(super) struct ScriptRunner {
     lua_timeout: LuaTimeout,
     last_timer_pulse: Option<Instant>,
     pending_pulse: Option<mpsc::Receiver<Result<LivePulseReport>>>,
+}
+
+/// Action requested by the Inspector `"Allow scripts"` toggle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HeaderAction {
+    None,
+    RequestConsent,
+    RequestDisallow,
+}
+
+/// Progress of turning every active record off.
+#[derive(Debug, PartialEq)]
+pub(super) enum Stopping {
+    Running,
+    Done,
+    Failed(String),
 }
 
 impl Drop for ScriptRunner {
@@ -329,7 +348,6 @@ impl ScriptRunner {
                 || self.writable
                 || self.allow_scripts
                 || !self.active.is_empty()
-                || !self.errors.is_empty()
                 || !self.symbols.is_empty()
                 || self.pending.is_some()
                 || self.live_vm.is_some()
@@ -337,13 +355,19 @@ impl ScriptRunner {
                 || self.ui_rx.is_some());
         if !self.session.ptr_eq(&next) || dangling_reset {
             self.shutdown_vm();
+            // An exited game took the effects of its scripts with it.
+            let effects_remain =
+                !self.active.is_empty() && self.process.as_ref().is_some_and(|p| p.check().is_ok());
             self.session = next;
             self.process = session.map(|s| s.process().clone());
             self.writable = session.is_some_and(|s| s.is_writable());
             self.allow_scripts = false;
-            self.active.clear();
             self.errors.clear();
             self.lua_log.clear();
+            if effects_remain {
+                self.abandon_active();
+            }
+            self.active.clear();
         }
     }
 
@@ -379,15 +403,61 @@ impl ScriptRunner {
             self.shutdown_vm();
             self.errors.clear();
             self.lua_log.clear();
-            for key in std::mem::take(&mut self.active) {
-                self.errors.insert(
-                    key,
-                    tr("Session ended without running [DISABLE]. Script effects may remain.")
-                        .into(),
-                );
-            }
+            self.abandon_active();
         }
         self.allow_scripts = next;
+    }
+
+    fn abandon_active(&mut self) {
+        for key in std::mem::take(&mut self.active) {
+            self.errors.insert(
+                key,
+                tr("Session ended without running [DISABLE]. Script effects may remain.").into(),
+            );
+        }
+    }
+
+    /// Whether leaving now would skip a `[DISABLE]`.
+    pub(super) fn engaged(&self) -> bool {
+        self.connected() && (!self.active.is_empty() || self.pending.is_some())
+    }
+
+    fn activated(&mut self, key: usize, at: usize) {
+        self.active.insert(key);
+        self.order.retain(|&k| k != key);
+        self.order.insert(at.min(self.order.len()), key);
+    }
+
+    /// Turn active records off, one job at a time. Call every frame with the
+    /// same `current` until it returns something other than `Running`.
+    pub(super) fn stop_all(
+        &mut self,
+        ctx: &Context,
+        table: &Table,
+        current: &mut Option<usize>,
+    ) -> Stopping {
+        if self.pending.is_some() {
+            return Stopping::Running;
+        }
+        if let Some(key) = current.take()
+            && self.active.contains(&key)
+        {
+            let reason = self.errors.get(&key).cloned();
+            return Stopping::Failed(reason.unwrap_or_default());
+        }
+        let newest = self.order.iter().rev().find(|k| self.active.contains(k));
+        let Some(key) = newest.or(self.active.last()).copied() else {
+            return Stopping::Done;
+        };
+        let result = match table.entries.iter().position(|e| e.key() == key) {
+            Some(index) => self.toggle(ctx, table, index),
+            None => Err("Invalid entry"),
+        };
+        if let Err(reason) = result {
+            return Stopping::Failed(tr(reason).into());
+        }
+        *current = Some(key);
+        Stopping::Running
     }
 
     pub(super) fn can_execute(&self) -> bool {
@@ -479,8 +549,16 @@ impl ScriptRunner {
             .copied()
             .zip(table.entries.iter().map(Entry::key))
             .collect();
+        if let Some(session) = self.session.upgrade() {
+            session.rekey_caves(&key_map);
+        }
         self.active = self
             .active
+            .iter()
+            .filter_map(|k| key_map.get(k).copied())
+            .collect();
+        self.order = self
+            .order
             .iter()
             .filter_map(|k| key_map.get(k).copied())
             .collect();
@@ -719,6 +797,7 @@ impl ScriptRunner {
     /// callers can refresh watches and visible memory.
     pub(super) fn poll(&mut self, ctx: &Context, table: &Table, collapsed: &mut [bool]) -> bool {
         let mut changed = false;
+        let ran_job = self.pending.is_some();
         let had_work = self.pending.is_some() || self.pending_pulse.is_some();
         self.poll_ui_prompts(ctx);
 
@@ -815,7 +894,16 @@ impl ScriptRunner {
                         continue;
                     }
                     if active {
-                        self.active.insert(key);
+                        // A record enabled by a script was ready before it.
+                        let last = self.order.len();
+                        self.activated(
+                            key,
+                            if ran_job {
+                                last.saturating_sub(1)
+                            } else {
+                                last
+                            },
+                        );
                     } else {
                         self.active.remove(&key);
                     }
@@ -1119,7 +1207,7 @@ impl ScriptRunner {
         for raw_key in outcome.committed_keys {
             let key = translate(raw_key);
             if outcome.enable {
-                self.active.insert(key);
+                self.activated(key, usize::MAX);
             } else {
                 self.active.remove(&key);
             }
@@ -1136,14 +1224,15 @@ impl ScriptRunner {
     }
 
     /// Inspector header opt-in toggle (`"Allow scripts"` / `"Consenti script"`).
-    /// Returns `true` when the user clicked the toggle while the session is read-only
-    /// (requiring a quick-consent confirmation before switching to read-write).
-    pub(super) fn header_controls(&mut self, ui: &mut Ui) -> bool {
+    /// Returns [`HeaderAction::RequestConsent`] when toggled on a read-only
+    /// session, or [`HeaderAction::RequestDisallow`] when turning scripts off
+    /// so the app can settle any still-active scripts first.
+    pub(super) fn header_controls(&mut self, ui: &mut Ui) -> HeaderAction {
         if !self.connected() {
-            return false;
+            return HeaderAction::None;
         }
         let writable = self.writable();
-        let mut request_consent = false;
+        let mut action = HeaderAction::None;
         ui.horizontal_wrapped(|ui| {
             let mut allow = self.allow_scripts && writable;
             let checkbox_enabled = self.pending.is_none() || self.active_modal.is_some();
@@ -1160,9 +1249,13 @@ impl ScriptRunner {
                 .on_disabled_hover_text(tr("Script execution in progress"));
             if resp.changed() {
                 if writable {
-                    self.set_allow_scripts(allow);
+                    if allow {
+                        self.set_allow_scripts(true);
+                    } else {
+                        action = HeaderAction::RequestDisallow;
+                    }
                 } else {
-                    request_consent = true;
+                    action = HeaderAction::RequestConsent;
                 }
             }
             if !writable {
@@ -1183,7 +1276,7 @@ impl ScriptRunner {
                 }
             }
         });
-        request_consent
+        action
     }
 
     /// Inspector live Lua output log and timer error banner.
@@ -1609,7 +1702,14 @@ fn run_live_step(
     if !Script::has_lua(script) && !table_has_lua {
         let before_keys: BTreeSet<String> =
             symbols.keys().map(|k| k.to_ascii_lowercase()).collect();
-        run_aa_script_session(session, script, enable, WritePolicy::CodePatch, symbols)?;
+        run_aa_record_session(
+            session,
+            step.key,
+            script,
+            enable,
+            WritePolicy::CodePatch,
+            symbols,
+        )?;
         if let Some(live_vm) = vm.as_ref() {
             let after_keys: BTreeSet<String> =
                 symbols.keys().map(|k| k.to_ascii_lowercase()).collect();
@@ -1840,6 +1940,208 @@ print('C on')
         assert!(runner.is_active(c));
         assert_eq!(runner.error(c), None);
         assert_eq!(runner.lua_log, ["B on", "C on", "C on"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn app_with_active_scripts(
+        scripts: &[&str],
+    ) -> (
+        cheat_star::scan::Launched,
+        Arc<Session>,
+        Context,
+        crate::desktop::App,
+    ) {
+        use crate::desktop::{Editor, tests::frame};
+        let child =
+            cheat_star::scan::Launched::spawn(std::process::Command::new("sleep").arg("20"))
+                .unwrap();
+        let session = Arc::new(
+            child
+                .attach_writable_with_policy(WritePolicy::CodePatch)
+                .unwrap(),
+        );
+        let entries: String = scripts
+            .iter()
+            .enumerate()
+            .map(|(i, script)| {
+                format!(
+                    "<CheatEntry><ID>{i}</ID><Description>\"S{i}\"</Description>\
+                     <VariableType>Auto Assembler Script</VariableType>\
+                     <AssemblerScript><![CDATA[{script}]]></AssemblerScript></CheatEntry>"
+                )
+            })
+            .collect();
+        let xml = format!("<CheatTable><CheatEntries>{entries}</CheatEntries></CheatTable>");
+        let ctx = Context::default();
+        let mut app = crate::desktop::App::default();
+        app.scanner.session = Some(Arc::clone(&session));
+        app.doc = Some(Editor::new(Table::parse(xml).unwrap(), None));
+        frame(&ctx, &mut app, vec![]);
+        app.doc.as_mut().unwrap().scripts.set_allow_scripts(true);
+        for index in 0..scripts.len() {
+            let doc = app.doc.as_mut().unwrap();
+            doc.scripts.toggle(&ctx, &doc.table, index).unwrap();
+            frames_until(&ctx, &mut app, |app| {
+                !app.doc.as_ref().unwrap().scripts.busy()
+            });
+            let doc = app.doc.as_ref().unwrap();
+            let key = doc.table.entries[index].key();
+            assert!(doc.scripts.is_active(key), "{:?}", doc.scripts.error(key));
+        }
+        (child, session, ctx, app)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn frames_until(
+        ctx: &Context,
+        app: &mut crate::desktop::App,
+        done: impl Fn(&crate::desktop::App) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(app) {
+            assert!(Instant::now() < deadline, "the app did not settle");
+            crate::desktop::tests::frame(ctx, app, vec![]);
+            thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    const CAVE: &str = "[ENABLE]\nalloc(newmem, 64)\nnewmem:\n  nop\n[DISABLE]\ndealloc(newmem)\n";
+    const STUCK: &str = "[ENABLE]\nalloc(newmem, 64)\n[DISABLE]\ndealloc(typo)\n";
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn leaving_a_table_offers_to_disable_active_scripts() {
+        use crate::desktop::{Pending, tests::*};
+        let (_child, session, ctx, mut app) = app_with_active_scripts(&[CAVE, CAVE]);
+        assert_eq!(session.remote_allocations().len(), 2);
+
+        app.request(Pending::New, &ctx);
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        for text in [
+            "Scripts are still active",
+            "Disable and continue",
+            "Leave active",
+        ] {
+            assert!(label(&out, text).is_some(), "{text}");
+        }
+        click(&ctx, &mut app, "Cancel");
+        assert!(app.pending.is_none());
+        assert_eq!(app.doc.as_ref().unwrap().table.entries.len(), 2);
+        assert_eq!(session.remote_allocations().len(), 2);
+
+        app.request(Pending::New, &ctx);
+        click(&ctx, &mut app, "Disable and continue");
+        frames_until(&ctx, &mut app, |app| app.pending.is_none());
+        assert!(session.remote_allocations().is_empty());
+        assert!(app.doc.as_ref().unwrap().table.entries.is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn every_way_out_asks_about_active_scripts() {
+        use crate::desktop::{Pending, settings::projects::Change};
+        let (_child, _session, ctx, mut app) = app_with_active_scripts(&[CAVE]);
+        for action in [
+            Pending::Open("other.CT".into()),
+            Pending::OpenIn("other.CT".into(), 0),
+            Pending::Project(Change::Leave),
+            Pending::New,
+            Pending::Example,
+            Pending::Close,
+            Pending::ReadOnly,
+            Pending::DisallowScripts,
+            Pending::Process(None),
+        ] {
+            app.request(action, &ctx);
+            assert!(app.pending.take().is_some());
+        }
+        assert!(app.scanner.session.is_some());
+        assert!(app.doc.as_ref().unwrap().scripts.engaged());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn unchecking_allow_scripts_prompts_and_disables_before_turning_off() {
+        use crate::desktop::tests::*;
+        let (_child, session, ctx, mut app) = app_with_active_scripts(&[CAVE]);
+        assert!(app.doc.as_ref().unwrap().scripts.allow_scripts());
+        assert_eq!(session.remote_allocations().len(), 1);
+
+        // Unchecking "Allow scripts" must prompt rather than abandoning active scripts.
+        click(&ctx, &mut app, "Allow scripts");
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "Scripts are still active").is_some());
+        assert!(app.doc.as_ref().unwrap().scripts.allow_scripts());
+        assert_eq!(session.remote_allocations().len(), 1);
+
+        click(&ctx, &mut app, "Disable and continue");
+        frames_until(&ctx, &mut app, |app| app.pending.is_none());
+        frame(&ctx, &mut app, vec![]);
+        assert!(session.remote_allocations().is_empty());
+        assert!(!app.doc.as_ref().unwrap().scripts.allow_scripts());
+        assert!(!app.doc.as_ref().unwrap().scripts.engaged());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn failed_disable_is_reported_and_leaving_keeps_a_note() {
+        use crate::desktop::{Pending, tests::*};
+        let (_child, session, ctx, mut app) = app_with_active_scripts(&[STUCK]);
+        app.request(Pending::Process(None), &ctx);
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, "Disable and continue");
+        frames_until(&ctx, &mut app, |app| {
+            matches!(app.active_scripts, crate::desktop::ActiveScripts::Failed(_))
+        });
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "A script could not be disabled.").is_some());
+        assert!(app.scanner.session.is_some(), "still connected");
+
+        click(&ctx, &mut app, "Leave active");
+        frames_until(&ctx, &mut app, |app| app.pending.is_none());
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.scanner.session.is_none());
+        let doc = app.doc.as_ref().unwrap();
+        let note = doc.scripts.error(doc.table.entries[0].key()).unwrap();
+        assert!(note.contains("without running [DISABLE]"), "{note}");
+        assert_eq!(session.remote_allocations().len(), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn stop_all_runs_newest_first_and_follows_saved_copies() {
+        let lua = |name: &str| {
+            format!("{{$lua}}\n[ENABLE]\nprint('{name} on')\n[DISABLE]\nprint('{name} off')\n")
+        };
+        let (_child, session, ctx, mut app) =
+            app_with_active_scripts(&[&lua("A"), CAVE, &lua("C")]);
+        let doc = app.doc.as_mut().unwrap();
+        // Saving a copy parses the table again and gives every record a new key.
+        let old: Vec<usize> = doc.table.entries.iter().map(Entry::key).collect();
+        let padded = doc
+            .table
+            .to_xml()
+            .unwrap()
+            .replace("<CheatTable>", "<CheatTable >");
+        doc.table = Table::parse(padded).unwrap();
+        doc.scripts.rekey(&old, &doc.table);
+        let mut current = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline);
+            match doc.scripts.stop_all(&ctx, &doc.table, &mut current) {
+                Stopping::Done => break,
+                Stopping::Failed(reason) => panic!("{reason}"),
+                Stopping::Running => {}
+            }
+            doc.scripts.poll(&ctx, &doc.table, &mut [false; 3]);
+            thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(doc.scripts.lua_log, ["A on", "C on", "C off", "A off"]);
+        assert!(session.remote_allocations().is_empty());
     }
 
     #[test]

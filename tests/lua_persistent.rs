@@ -1032,7 +1032,7 @@ mod lifecycle {
     }
 
     #[test]
-    fn body_failure_discards_nested_activation_without_running_user_cleanup() {
+    fn body_failure_runs_disable_of_nested_activation() {
         let (_child, vm) = start(scripts(
             "",
             &[
@@ -1040,15 +1040,12 @@ mod lifecycle {
                     "getAddressList().getMemoryRecordByID(2).Active=true; error('failed')",
                     "",
                 ),
-                (
-                    "createTimer(5000, function() end)",
-                    "print('unexpected cleanup')",
-                ),
+                ("createTimer(5000, function() end)", "print('cleanup')"),
             ],
         ));
         let report = vm.execute_entry(0, true, &BTreeMap::new()).unwrap();
         assert!(report.error.unwrap().contains("failed"));
-        assert!(report.output.is_empty());
+        assert_eq!(report.output, ["cleanup"]);
         assert_eq!(report.active_timers, 0);
         assert_eq!(
             vm.take_entry_changes(),
@@ -1056,6 +1053,136 @@ mod lifecycle {
         );
         toggle(&vm, 1, true);
         assert_eq!(vm.active_timers(), 1);
+    }
+
+    #[test]
+    fn failed_parent_undoes_dependencies_newest_first_but_keeps_older_ones() {
+        let on = |id| format!("getAddressList().getMemoryRecordByID({id}).Active=true");
+        for failure in ["error('failed')", "while true do end"] {
+            let parent = format!("{};{};{};{failure}", on(2), on(3), on(4));
+            let (_child, vm) = start(scripts(
+                "",
+                &[
+                    (&parent, "print('parent off')"),
+                    ("print('B on')", "print('B off')"),
+                    ("print('C on')", "print('C off')"),
+                    ("print('D on')", "print('D off')"),
+                ],
+            ));
+            toggle(&vm, 1, true);
+            vm.take_entry_changes();
+            let report = vm.execute_entry(0, true, &BTreeMap::new()).unwrap();
+            assert!(report.error.is_some());
+            // B was active before. The parent never finished its [ENABLE].
+            assert_eq!(
+                report.output,
+                ["C on", "D on", "D off", "C off"],
+                "{failure}"
+            );
+            let changes = vm.take_entry_changes();
+            assert_eq!(
+                changes,
+                BTreeMap::from([(0, false), (2, false), (3, false)])
+            );
+            toggle(&vm, 1, false);
+        }
+    }
+
+    #[test]
+    fn dependency_that_cannot_be_disabled_stays_active() {
+        let (_child, vm) = start(scripts(
+            "",
+            &[
+                (
+                    "getAddressList().getMemoryRecordByID(2).Active=true; error('failed')",
+                    "",
+                ),
+                ("", "if not fixed then error('stuck') end"),
+                ("fixed = true", ""),
+            ],
+        ));
+        let report = vm.execute_entry(0, true, &BTreeMap::new()).unwrap();
+        let error = report.error.unwrap();
+        assert!(error.contains("failed"), "{error}");
+        assert!(
+            error.contains("Rollback failed") && error.contains("stuck"),
+            "{error}"
+        );
+        assert_eq!(
+            vm.take_entry_changes(),
+            BTreeMap::from([(0, false), (1, true)])
+        );
+        // The user can still turn it off once the cause is gone.
+        toggle(&vm, 2, true);
+        toggle(&vm, 1, false);
+        assert!(!vm.take_entry_changes()[&1]);
+    }
+
+    #[test]
+    fn native_library_loops_obey_the_timeout() {
+        let bodies = [
+            (
+                "('a'):rep(3000):find(('a-'):rep(12)..'b')",
+                "wall time limit",
+            ),
+            (
+                "('a'):rep(3000):gsub(('a-'):rep(12)..'b', print)",
+                "wall time limit",
+            ),
+            (
+                "for _ in ('a'):rep(3000):gmatch(('a-'):rep(12)..'b') do end",
+                "wall time limit",
+            ),
+            (
+                "setmetatable({}, {__gc=function() while true do end end})",
+                "__gc",
+            ),
+            (
+                "table.move({}, 1, math.maxinteger-1, 2)",
+                "too many elements",
+            ),
+            ("assert((''):rep(math.maxinteger) == '')", ""),
+        ];
+        for (body, expected) in bodies {
+            let (_child, vm) = start(scripts("", &[(body, "")]));
+            vm.set_command_timeout(Duration::from_millis(200)).unwrap();
+            let begin = Instant::now();
+            let report = vm.execute_entry(0, true, &BTreeMap::new()).unwrap();
+            assert!(begin.elapsed() < Duration::from_secs(3), "{body}");
+            let error = report.error.unwrap_or_default();
+            assert!(error.to_lowercase().contains(expected), "{body}: {error}");
+            assert_eq!(error.is_empty(), expected.is_empty(), "{body}: {error}");
+        }
+    }
+
+    #[test]
+    fn replaced_string_functions_keep_their_contract() {
+        let body = r#"
+            assert(select('#', ('abc'):find('x')) == 1)
+            local a, b, c = ('key=val'):find('(%w+)=', 1); assert(a == 1 and b == 4 and c == 'key')
+            assert(('a.b'):find('.', 1, true) == 2 and ('abc'):find('b', -2) == 2)
+            assert(('abc'):find('', 10) == nil and ('abc'):find('', 4) == 4)
+            assert(('  x '):match('^%s*(.-)%s*$') == 'x' and ('abc'):match('()b') == 2)
+            local out = {}
+            for k, v in ('a=1,b=2'):gmatch('(%w)=(%w)') do out[#out+1] = k..v end
+            assert(table.concat(out, ' ') == 'a1 b2')
+            out = {}; for w in ('abc'):gmatch('') do out[#out+1] = w end; assert(#out == 4)
+            assert(('hello'):gsub('l', {l='L'}) == 'heLLo')
+            assert(('hello'):gsub('(h)(e)', '%2%1') == 'ehllo')
+            assert(select(2, ('aaa'):gsub('a', 'b', 2)) == 2)
+            assert(('abc'):gsub('%w', function(c) if c == 'b' then return 7 end end) == 'a7c')
+            assert(('abc'):gsub('', '-') == '-a-b-c-' and ('aa'):gsub('^a', 'b') == 'ba')
+            assert(string.find(12345, 34) == 3 and ('ab'):rep(2, ',') == 'ab,ab')
+            local ok, err = pcall(function() return ('a'):find('[a') end)
+            assert(not ok and tostring(err):find("malformed pattern (missing ']')", 1, true), err)
+            ok, err = pcall(string.gsub, 'a', 'a', function() return {} end)
+            assert(not ok and tostring(err):find('invalid replacement value (a table)', 1, true), err)
+            ok, err = pcall(string.gsub, 'a', 'a', function() error({code=5}) end)
+            assert(not ok and err.code == 5)
+            assert(#table.move({1,2,3}, 1, 3, 2) == 4)
+        "#;
+        let (_child, vm) = start(scripts("", &[(body, "")]));
+        toggle(&vm, 0, true);
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! resolution via `iced_x86::BlockEncoder`.
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use iced_x86::{
-    BlockEncoder, BlockEncoderOptions, Code, Instruction, InstructionBlock, MemoryOperand, Register,
+    BlockEncoder, BlockEncoderOptions, Code, Instruction, InstructionBlock, MemoryOperand, OpKind,
+    Register,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -718,6 +719,16 @@ fn fits_i32(v: i64) -> bool {
 
 fn fits_u32_or_i32(v: i64) -> bool {
     (i32::MIN as i64..=u32::MAX as i64).contains(&v)
+}
+
+/// Read an immediate as the operand width does, so `FFFFFFFF` is -1 for a dword
+/// and takes the sign-extended imm8 form.
+fn sign_extended(v: i64, bits: u32) -> i64 {
+    match bits {
+        16 if fits_u16_or_i16(v) => i64::from(v as i16),
+        32 if fits_u32_or_i32(v) => i64::from(v as i32),
+        _ => v,
+    }
 }
 
 fn iced_err(e: iced_x86::IcedError) -> anyhow::Error {
@@ -1614,6 +1625,7 @@ fn build_alu(
                 Instruction::with2(c.rm8_imm8, *dst, (*imm as u8) as u32).map_err(iced_err)
             }
             RegClass::Gpr16 => {
+                let imm = &sign_extended(*imm, 16);
                 if fits_i8(*imm) {
                     Instruction::with2(c.rm16_imm8, *dst, *imm as i32).map_err(iced_err)
                 } else {
@@ -1622,6 +1634,7 @@ fn build_alu(
                 }
             }
             RegClass::Gpr32 => {
+                let imm = &sign_extended(*imm, 32);
                 if fits_i8(*imm) {
                     Instruction::with2(c.rm32_imm8, *dst, *imm as i32).map_err(iced_err)
                 } else {
@@ -1653,6 +1666,7 @@ fn build_alu(
                         .map_err(iced_err)
                 }
                 SizeHint::Word => {
+                    let imm = &sign_extended(*imm, 16);
                     if fits_i8(*imm) {
                         Instruction::with2(c.rm16_imm8, mem(spec)?, *imm as i32).map_err(iced_err)
                     } else {
@@ -1662,6 +1676,7 @@ fn build_alu(
                     }
                 }
                 SizeHint::Dword => {
+                    let imm = &sign_extended(*imm, 32);
                     if fits_i8(*imm) {
                         Instruction::with2(c.rm32_imm8, mem(spec)?, *imm as i32).map_err(iced_err)
                     } else {
@@ -1938,6 +1953,7 @@ fn build_imul(
                 RegClass::Gpr64 => (Code::Imul_r64_rm64_imm8, Code::Imul_r64_rm64_imm32),
                 _ => bail!("Three-operand 'imul' requires 16/32/64-bit register"),
             };
+            let imm = &sign_extended(*imm, reg_bits(*dc)?);
             let use_i8 = fits_i8(*imm);
             let code = if use_i8 { c_i8 } else { c_full };
             if !use_i8 {
@@ -2285,6 +2301,100 @@ fn build_sse(
     }
 }
 
+/// Switch to the shorter opcode Cheat Engine picks when one exists. In-place
+/// patches rely on exact lengths: one extra byte overwrites the next instruction.
+fn use_short_form(insn: &mut Instruction, bitness: u32) -> Result<()> {
+    let first = if insn.op0_kind() == OpKind::Register {
+        insn.op0_register()
+    } else {
+        Register::None
+    };
+    let absolute = bitness == 32
+        && (insn.op0_kind() == OpKind::Memory || insn.op1_kind() == OpKind::Memory)
+        && insn.memory_base() == Register::None
+        && insn.memory_index() == Register::None;
+    let stored = if insn.op1_kind() == OpKind::Register {
+        insn.op1_register()
+    } else {
+        Register::None
+    };
+    let code = match insn.code() {
+        // 40..4F are REX prefixes in 64-bit code.
+        Code::Inc_rm16 if bitness == 32 && first != Register::None => Code::Inc_r16,
+        Code::Inc_rm32 if bitness == 32 && first != Register::None => Code::Inc_r32,
+        Code::Dec_rm16 if bitness == 32 && first != Register::None => Code::Dec_r16,
+        Code::Dec_rm32 if bitness == 32 && first != Register::None => Code::Dec_r32,
+        Code::Mov_r8_rm8 if absolute && first == Register::AL => Code::Mov_AL_moffs8,
+        Code::Mov_r16_rm16 if absolute && first == Register::AX => Code::Mov_AX_moffs16,
+        Code::Mov_r32_rm32 if absolute && first == Register::EAX => Code::Mov_EAX_moffs32,
+        Code::Mov_rm8_r8 if absolute && stored == Register::AL => Code::Mov_moffs8_AL,
+        Code::Mov_rm16_r16 if absolute && stored == Register::AX => Code::Mov_moffs16_AX,
+        Code::Mov_rm32_r32 if absolute && stored == Register::EAX => Code::Mov_moffs32_EAX,
+        Code::Add_rm8_imm8 if first == Register::AL => Code::Add_AL_imm8,
+        Code::Add_rm16_imm16 if first == Register::AX => Code::Add_AX_imm16,
+        Code::Add_rm32_imm32 if first == Register::EAX => Code::Add_EAX_imm32,
+        Code::Add_rm64_imm32 if first == Register::RAX => Code::Add_RAX_imm32,
+        Code::Or_rm8_imm8 if first == Register::AL => Code::Or_AL_imm8,
+        Code::Or_rm16_imm16 if first == Register::AX => Code::Or_AX_imm16,
+        Code::Or_rm32_imm32 if first == Register::EAX => Code::Or_EAX_imm32,
+        Code::Or_rm64_imm32 if first == Register::RAX => Code::Or_RAX_imm32,
+        Code::Adc_rm8_imm8 if first == Register::AL => Code::Adc_AL_imm8,
+        Code::Adc_rm16_imm16 if first == Register::AX => Code::Adc_AX_imm16,
+        Code::Adc_rm32_imm32 if first == Register::EAX => Code::Adc_EAX_imm32,
+        Code::Adc_rm64_imm32 if first == Register::RAX => Code::Adc_RAX_imm32,
+        Code::Sbb_rm8_imm8 if first == Register::AL => Code::Sbb_AL_imm8,
+        Code::Sbb_rm16_imm16 if first == Register::AX => Code::Sbb_AX_imm16,
+        Code::Sbb_rm32_imm32 if first == Register::EAX => Code::Sbb_EAX_imm32,
+        Code::Sbb_rm64_imm32 if first == Register::RAX => Code::Sbb_RAX_imm32,
+        Code::And_rm8_imm8 if first == Register::AL => Code::And_AL_imm8,
+        Code::And_rm16_imm16 if first == Register::AX => Code::And_AX_imm16,
+        Code::And_rm32_imm32 if first == Register::EAX => Code::And_EAX_imm32,
+        Code::And_rm64_imm32 if first == Register::RAX => Code::And_RAX_imm32,
+        Code::Sub_rm8_imm8 if first == Register::AL => Code::Sub_AL_imm8,
+        Code::Sub_rm16_imm16 if first == Register::AX => Code::Sub_AX_imm16,
+        Code::Sub_rm32_imm32 if first == Register::EAX => Code::Sub_EAX_imm32,
+        Code::Sub_rm64_imm32 if first == Register::RAX => Code::Sub_RAX_imm32,
+        Code::Xor_rm8_imm8 if first == Register::AL => Code::Xor_AL_imm8,
+        Code::Xor_rm16_imm16 if first == Register::AX => Code::Xor_AX_imm16,
+        Code::Xor_rm32_imm32 if first == Register::EAX => Code::Xor_EAX_imm32,
+        Code::Xor_rm64_imm32 if first == Register::RAX => Code::Xor_RAX_imm32,
+        Code::Cmp_rm8_imm8 if first == Register::AL => Code::Cmp_AL_imm8,
+        Code::Cmp_rm16_imm16 if first == Register::AX => Code::Cmp_AX_imm16,
+        Code::Cmp_rm32_imm32 if first == Register::EAX => Code::Cmp_EAX_imm32,
+        Code::Cmp_rm64_imm32 if first == Register::RAX => Code::Cmp_RAX_imm32,
+        Code::Test_rm8_imm8 if first == Register::AL => Code::Test_AL_imm8,
+        Code::Test_rm16_imm16 if first == Register::AX => Code::Test_AX_imm16,
+        Code::Test_rm32_imm32 if first == Register::EAX => Code::Test_EAX_imm32,
+        Code::Test_rm64_imm32 if first == Register::RAX => Code::Test_RAX_imm32,
+        code @ (Code::Xchg_rm16_r16 | Code::Xchg_rm32_r32 | Code::Xchg_rm64_r64)
+            if first != Register::None =>
+        {
+            let (short, acc) = match code {
+                Code::Xchg_rm16_r16 => (Code::Xchg_r16_AX, Register::AX),
+                Code::Xchg_rm32_r32 => (Code::Xchg_r32_EAX, Register::EAX),
+                _ => (Code::Xchg_r64_RAX, Register::RAX),
+            };
+            let other = if stored == acc {
+                first
+            } else if first == acc {
+                stored
+            } else {
+                return Ok(());
+            };
+            // Opcode 90 is a true NOP in 64-bit code: it would not clear the
+            // upper half of RAX as `xchg eax,eax` does.
+            if bitness == 64 && code == Code::Xchg_rm32_r32 && other == acc {
+                return Ok(());
+            }
+            *insn = Instruction::with2(short, other, acc).map_err(iced_err)?;
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    insn.set_code(code);
+    Ok(())
+}
+
 fn encode_single_insn(insn: &Instruction, ip: u64, bitness: u32) -> Result<Vec<u8>> {
     let block = InstructionBlock::new(std::slice::from_ref(insn), ip);
     let encoded =
@@ -2325,6 +2435,7 @@ fn parse_and_encode_line(
     );
     let encode = |len| {
         let mut insn = build_instruction(mnemonic, &ops, ip, bitness, len)?;
+        use_short_form(&mut insn, bitness)?;
         // A newly parsed instruction has no previous address. Leaving iced's
         // default IP of zero would relocate references to zero as self-branches.
         insn.set_ip(ip);
@@ -2534,6 +2645,51 @@ mod tests {
         assert!(decoded[0].valid, "invalid decode for '{text}': {decoded:?}");
         assert_eq!(decoded[0].bytes, bytes);
         (bytes, decoded[0].text.clone())
+    }
+
+    #[test]
+    fn short_opcodes_keep_in_place_patch_lengths() {
+        let syms = BTreeMap::new();
+        for (bits, text, expected) in [
+            (32, "inc eax", "40"),
+            (32, "dec edi", "4F"),
+            (32, "inc cx", "66 41"),
+            (32, "inc dword ptr [eax]", "FF 00"),
+            (32, "inc al", "FE C0"),
+            (64, "inc eax", "FF C0"),
+            (64, "dec rcx", "48 FF C9"),
+            (32, "mov eax,[00401234]", "A1 34 12 40 00"),
+            (32, "mov [00401234],eax", "A3 34 12 40 00"),
+            (32, "mov al,[00401234]", "A0 34 12 40 00"),
+            (32, "mov [00401234],al", "A2 34 12 40 00"),
+            (32, "mov ax,[00401234]", "66 A1 34 12 40 00"),
+            (32, "mov ecx,[00401234]", "8B 0D 34 12 40 00"),
+            (32, "mov eax,[ebx]", "8B 03"),
+            (64, "cmp eax,1000", "3D 00 10 00 00"),
+            (64, "add rax,1000", "48 05 00 10 00 00"),
+            (64, "sub ax,1000", "66 2D 00 10"),
+            (64, "cmp al,10", "3C 10"),
+            (64, "cmp eax,10", "83 F8 10"),
+            (64, "cmp ecx,1000", "81 F9 00 10 00 00"),
+            (64, "add ecx,FFFFFFFF", "83 C1 FF"),
+            (64, "cmp dword ptr [rax],FFFFFFFF", "83 38 FF"),
+            (64, "cmp word ptr [rax],FFFF", "66 83 38 FF"),
+            (64, "and eax,FFFFFFF0", "83 E0 F0"),
+            (64, "imul eax,ecx,FFFFFFFF", "6B C1 FF"),
+            (64, "test al,1", "A8 01"),
+            (64, "test eax,1", "A9 01 00 00 00"),
+            (64, "test rax,1", "48 A9 01 00 00 00"),
+            (64, "test cl,1", "F6 C1 01"),
+            (64, "xchg eax,ecx", "91"),
+            (64, "xchg ecx,eax", "91"),
+            (64, "xchg rax,r8", "49 90"),
+            // Not 90: that is a NOP and would leave the upper half of RAX.
+            (64, "xchg eax,eax", "87 C0"),
+        ] {
+            let bytes = roundtrip(0x40_1000, bits, text, &syms).0;
+            let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02X}")).collect();
+            assert_eq!(hex.join(" "), expected, "{text} ({bits}-bit)");
+        }
     }
 
     #[test]

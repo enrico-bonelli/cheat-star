@@ -13,6 +13,8 @@ pub mod lock;
 pub mod remote;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod exit;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod sys;
 
 pub use debug::{
