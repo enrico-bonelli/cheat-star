@@ -621,7 +621,8 @@ impl<'a> Backend<'a> {
                     Some(ScanHits::Live(m)) => Some(m),
                     Some(ScanHits::Offline(_)) => anyhow::bail!("Mismatched scan backend"),
                 };
-                let matches = session.query_capped(request, prev, progress, remaining)?;
+                let matches =
+                    progress.search(|| session.query_capped(request, prev, progress, remaining))?;
                 budget
                     .borrow_mut()
                     .charge_retained(matches.retained_bytes())?;
@@ -657,7 +658,8 @@ impl<'a> Backend<'a> {
             } => {
                 progress.check()?;
                 budget.borrow_mut().charge_run()?;
-                let found = session.aob_scan_unique_request(request, progress)?;
+                let found =
+                    progress.search(|| session.aob_scan_unique_request(request, progress))?;
                 progress.check()?;
                 Ok(found)
             }
@@ -707,8 +709,9 @@ impl<'a> Backend<'a> {
                 progress.check()?;
                 budget.borrow_mut().charge_run()?;
                 let remaining = budget.borrow().remaining_bytes();
-                let matches = session
-                    .aob_scan_module_capped(module, pattern, protection, progress, remaining)?;
+                let matches = progress.search(|| {
+                    session.aob_scan_module_capped(module, pattern, protection, progress, remaining)
+                })?;
                 budget
                     .borrow_mut()
                     .charge_retained(matches.retained_bytes())?;
@@ -763,8 +766,9 @@ impl<'a> Backend<'a> {
             } => {
                 progress.check()?;
                 budget.borrow_mut().charge_run()?;
-                let found =
-                    session.aob_scan_module_unique(module, pattern, protection, progress)?;
+                let found = progress.search(|| {
+                    session.aob_scan_module_unique(module, pattern, protection, progress)
+                })?;
                 progress.check()?;
                 Ok(found)
             }
@@ -904,10 +908,10 @@ impl<'a> Backend<'a> {
             } => {
                 progress.check()?;
                 budget.borrow_mut().charge_run()?;
-                let found = match module {
-                    Some(m) => session.aob_scan_module_first(m, pattern, "", progress)?,
-                    None => session.aob_scan_first(pattern, 0..u64::MAX, "", progress)?,
-                };
+                let found = progress.search(|| match module {
+                    Some(m) => session.aob_scan_module_first(m, pattern, "", progress),
+                    None => session.aob_scan_first(pattern, 0..u64::MAX, "", progress),
+                })?;
                 progress.check()?;
                 found
             }

@@ -731,6 +731,8 @@ local attachList, getListProperty, setListProperty, copyList, stringList =
 if host.width then search(env, host, proxy, method, stringList) end
 local toInteger = math.tointeger
 local change, readValue, writeCustom, current, invoke
+-- Rows whose shown value comes from a script.
+local shown = {}
 local cycles = {}
 -- Callback registration can defer a write until after AA validation returns.
 local scope = lifecycle(function()
@@ -905,6 +907,10 @@ local function makeRecord(row, index, nested)
     elseif k == 'OnActivate' or k == 'OnDeactivate' or k == 'OnValueChanged' then
       if value ~= nil and type(value) ~= 'function' then error('Expected callback or nil', 2) end
       scope.assign(row, k, value, k == 'OnValueChanged' and function() lastValue = nil end or nil)
+    elseif k == 'OnGetDisplayValue' then
+      if value ~= nil and type(value) ~= 'function' then error('Expected callback or nil', 2) end
+      scope.assign(row, k, value)
+      shown[index] = value and row or nil
     elseif not setListProperty(row, k, value) then
       error('Read-only Cheat Star record', 2)
     end
@@ -1374,6 +1380,37 @@ if host.persistentLive then
       return errors
     end,
     publishForms = forms.publish,
+    -- Texts by table slot, or nil when no row has a callback. A callback that
+    -- fails or returns false leaves the usual value of its row.
+    displayValues = function()
+      if not next(shown) then return nil end
+      scope.failure, scope.failure_err = nil, nil
+      local list, texts = {}, {}
+      for index, row in pairs(shown) do
+        if row.OnGetDisplayValue and rows[index+1] == row then list[#list+1] = index
+        else shown[index] = nil end
+      end
+      for _, index in ipairs(list) do
+        local row = rows[index+1]
+        local callback = row and row.OnGetDisplayValue
+        if callback then
+          local usual = '<script>'
+          if not row.Script then
+            local ok, value = pcall(readValue, index, row)
+            usual = ok and value or '??'
+          end
+          local ok, text = pcall(invoke, scope.owner(row, 'OnGetDisplayValue'), function()
+            local use, text = callback(records[index], usual)
+            return use and text
+          end, nil, 'OnGetDisplayValue')
+          host.check(not ok and text)
+          if ok and (type(text) == 'string' or type(text) == 'number') then
+            texts[index] = tostring(text)
+          end
+        end
+      end
+      return next(shown) and texts or nil
+    end,
     clearFailure = function()
       scope.failure, scope.failure_err = nil, nil
       resetTimers()

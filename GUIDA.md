@@ -7,14 +7,14 @@
 Per avviare la versione portatile, apri un terminale nella cartella del pacchetto. Se hai scaricato entrambi gli archivi e `SHA256SUMS`, verifica i file con `sha256sum -c SHA256SUMS`.
 
 ```sh
-chmod +x Cheat_Star-0.9.1-x86_64.AppImage
-./Cheat_Star-0.9.1-x86_64.AppImage --appimage-extract-and-run
+chmod +x Cheat_Star-0.9.2-x86_64.AppImage
+./Cheat_Star-0.9.2-x86_64.AppImage --appimage-extract-and-run
 ```
 
 Con FUSE puoi anche eseguire il file direttamente. Per aggiungere **Cheat Star** al menu delle applicazioni usa il comando seguente. Installa una copia locale che funziona anche se sposti l’AppImage.
 
 ```sh
-./Cheat_Star-0.9.1-x86_64.AppImage --appimage-extract-and-run --install-desktop
+./Cheat_Star-0.9.2-x86_64.AppImage --appimage-extract-and-run --install-desktop
 ```
 
 Ripeti il comando per aggiornare la copia. Per rimuoverla sostituisci `--install-desktop` con `--uninstall-desktop`. Le preferenze e le tabelle restano sul disco.
@@ -83,9 +83,9 @@ Dopo una scansione, la colonna **Attuale** rilegge una volta al secondo le righe
 
    Quando uno script autorizzato registra un simbolo, la GUI monitora in sola lettura le righe che lo usano, fino al limite complessivo di 256 voci. Tipo e offset provengono dalla tabella. Le associazioni manuali hanno la precedenza. Se cambia l’indirizzo, la GUI aggiorna i valori senza riavviare il monitoraggio interrotto dall’utente. Quando il simbolo viene rimosso o la sessione termina, le relative voci automatiche smettono di essere monitorate.
 
-   In **Dettagli**, **Copia errore** copia il messaggio completo. Se la VM interrompe un comando, il messaggio distingue tempo scaduto, limite di istruzioni e annullamento. Indica la fase (inizializzazione, `[ENABLE]`, `[DISABLE]` o timer) e, per le voci, `#ID@indice` con indice a partire da zero. Il limite predefinito è di 5 secondi per comando. Il tempo trascorso include le attese nei dialoghi. Il tempo conteggiato le esclude e include `sleep`.
+   In **Dettagli**, **Copia errore** copia il messaggio completo. Se la VM interrompe un comando, il messaggio distingue tempo scaduto, limite di istruzioni e annullamento. Indica la fase (inizializzazione, `[ENABLE]`, `[DISABLE]` o timer) e, per le voci, `#ID@indice` con indice a partire da zero. Il limite predefinito è di 5 secondi per comando. Il tempo trascorso include le attese nei dialoghi. Il tempo conteggiato le esclude e include `sleep`. Nella finestra esclude anche fino a 60 secondi di ricerche in memoria come `AOBScan`, che in un gioco grande sono lente.
 
-   In **Preferenze → Tempo limite Lua** puoi scegliere da 1 a 60 secondi. **Predefinito** ripristina i 5 secondi. La preferenza è globale e viene salvata. Vale per l’inizializzazione della VM, i comandi e i cicli dei timer. La modifica si applica ai comandi successivi senza riavviare la VM. I comandi in corso o già in coda conservano il limite precedente. Il limite di istruzioni rimane invariato.
+   In **Preferenze → Tempo limite Lua** puoi scegliere da 1 a 60 secondi. **Predefinito** ripristina i 5 secondi. La preferenza è globale e viene salvata. Vale per l’inizializzazione della VM, i comandi e i cicli dei timer. La modifica si applica ai comandi successivi senza riavviare la VM. I comandi in corso o già in coda conservano il limite precedente. Il limite di istruzioni rimane invariato: 100 milioni per comando.
 
    Il riepilogo divide il tempo conteggiato tra preparazione ed esecuzione. Il tempo passato in `sleep` è già incluso nell’esecuzione. La VM misura la durata effettiva anche se interrompe l’attesa e conta le chiamate per distinguere una pausa lunga da più pause brevi. Il numero di istruzioni è una stima a intervalli di 1.000 e include il codice Lua interno. I contatori ripartono da zero a ogni comando e a ogni ciclo di elaborazione dei timer.
 

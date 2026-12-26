@@ -1573,7 +1573,7 @@ impl Table {
             plan.install(&lua, &host, &env).map_err(Error::external)?;
             let hook_fatal = fatal.clone();
             let hook_progress = progress.clone();
-            let budget = Cell::new(2000_u32);
+            let budget = Cell::new(persistent::HOOK_BUDGET);
             lua.set_hook(
                 HookTriggers::new().every_nth_instruction(1000),
                 move |_, _| {

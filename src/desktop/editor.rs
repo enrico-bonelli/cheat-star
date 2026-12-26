@@ -604,6 +604,11 @@ impl Editor {
                 .and_then(|dd| dd.format_value(raw))
                 .unwrap_or_else(|| raw.clone())
         });
+        let displayed_current = (script_err.is_none() && !script_running)
+            .then(|| self.scripts.shown_value(entry_key))
+            .flatten()
+            .map(|text| text.replace(['\r', '\n'], " "))
+            .or(displayed_current);
         let kind = if has_script {
             "Script"
         } else {

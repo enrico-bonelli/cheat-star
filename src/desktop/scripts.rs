@@ -739,6 +739,12 @@ impl ScriptRunner {
         self.active_modal.is_some()
     }
 
+    /// Text that a running script shows in this row instead of its value.
+    pub(super) fn shown_value(&self, key: usize) -> Option<String> {
+        let (slot, _) = self.vm_key_to_index.get(&key)?;
+        self.live_vm.as_ref()?.display_value(*slot)
+    }
+
     pub(super) fn active_timers(&self) -> usize {
         self.live_vm.as_ref().map_or(0, |vm| vm.active_timers())
     }
@@ -3326,6 +3332,7 @@ INIT_COUNT = (INIT_COUNT or 0) + 1
 [ENABLE]
 assert(INIT_COUNT == 1)
 S = {{ n = 1 }}
+memrec.OnGetDisplayValue = function() return true, 'Shown 42' end
 function bump(x) S.n = S.n + x; return S.n end
 t = createTimer()
 t.Interval = 25
@@ -3396,6 +3403,8 @@ print('B=' .. tostring(v))
             frame(&ctx, &mut app, vec![]);
             thread::sleep(Duration::from_millis(15));
         }
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "Shown 42").is_some());
         let ticked: i32 = send("READ").parse().unwrap();
         assert!(
             ticked >= 12,

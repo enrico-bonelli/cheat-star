@@ -1484,6 +1484,98 @@ mod lifecycle {
     }
 
     #[test]
+    fn scripts_choose_the_text_shown_in_a_row() {
+        let on = "
+            local n = 0
+            local function row(id) return getAddressList().getMemoryRecordByID(id) end
+            row(1).OnGetDisplayValue = function(r, usual) n = n + 1 return true, r.ID..usual..n end
+            row(2).OnGetDisplayValue = function() return false, 'unused' end
+            row(3).OnGetDisplayValue = function() error('broken') end
+            assert(not pcall(function() row(3).OnGetDisplayValue = 5 end))";
+        let hang = "memrec.OnGetDisplayValue = function() while true do end end";
+        let (_child, vm) = start(scripts("", &[(on, ""), ("", ""), ("", ""), (hang, "")]));
+        let (wake, woken) = std::sync::mpsc::channel();
+        vm.enable_auto_timers(Duration::from_millis(5), move || {
+            let _ = wake.send(());
+        })
+        .unwrap();
+        let next = || woken.recv_timeout(Duration::from_secs(10)).unwrap();
+        toggle(&vm, 0, true);
+        next();
+        let first = vm.display_value(0).unwrap();
+        assert!(first.starts_with("1<script>"), "{first}");
+        assert_eq!((vm.display_value(1), vm.display_value(2)), (None, None));
+        // It keeps following the script without any command.
+        next();
+        assert_ne!(vm.display_value(0).unwrap(), first);
+        // Turning the entry off releases its callbacks.
+        toggle(&vm, 0, false);
+        while vm.display_value(0).is_some() {
+            next();
+        }
+        // A callback that hangs is stopped, and the VM still works.
+        toggle(&vm, 3, true);
+        toggle(&vm, 3, false);
+    }
+
+    #[test]
+    fn a_search_can_return_more_rows_than_a_menu() {
+        let search = "
+            local list = AOBScan('5A 5A 5A 5A', '', 1, '8')
+            assert(list.Count > 16384 and list.Count < 262144, list.Count)
+            assert(readBytes(list[list.Count-1], 1) == 0x5A)
+            list.destroy()";
+        let table = scripts("", &[(search, "")]);
+        let code = "import sys\nb = b'Z' * (1 << 20)\nprint('ok', flush=True)\nsys.stdin.read()";
+        let mut command = Command::new("python3");
+        command.args(["-ISc", code]);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = Launched::spawn(&mut command).unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.child_mut().stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        let session = Arc::new(child.attach().unwrap());
+        let limit = Duration::from_secs(5);
+        let vm = PersistentLiveLua::start(table, session, WritePolicy::PrivateData, limit, None)
+            .unwrap();
+        toggle(&vm, 0, true);
+    }
+
+    #[test]
+    fn memory_searches_do_not_spend_the_time_limit() {
+        let search = "for _ = 1, 12 do AOBScan('4C 75 61 ?? 13 37 C0 DE FE ED') end";
+        let table = scripts("", &[(search, ""), ("while true do end", "")]);
+        // `dd` keeps one block of this size in memory.
+        let args = ["if=/dev/zero", "of=/dev/null", "bs=256M"].map(Into::into);
+        let child = Launched::command("dd", &args).unwrap();
+        let session = Arc::new(child.attach().unwrap());
+        let started = Instant::now();
+        let big = |s: &Session| {
+            let regions = s.readable_regions().unwrap();
+            regions
+                .iter()
+                .any(|r| r.span.end - r.span.start >= 256 << 20)
+        };
+        while !big(&session) {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+        let limit = Duration::from_millis(250);
+        let vm = PersistentLiveLua::start(table, session, WritePolicy::PrivateData, limit, None)
+            .unwrap();
+        let begin = Instant::now();
+        assert_eq!(toggle(&vm, 0, true), Vec::<String>::new());
+        assert!(begin.elapsed() > limit, "{:?}", begin.elapsed());
+        // Newest first.
+        let profile = vm.profiles().snapshots().remove(0);
+        assert!(profile.search_ms > 250., "{profile:?}");
+        assert_eq!(profile.ui_wait_ms, 0.);
+        let stuck = vm.execute_entry(1, true, &BTreeMap::new()).unwrap();
+        assert!(stuck.error.unwrap().contains("time limit"));
+    }
+
+    #[test]
     fn diagnostic_instruction_limit_and_next_command() {
         let (_child, vm) = start(scripts(
             "",
@@ -1499,7 +1591,7 @@ mod lifecycle {
             "{err}"
         );
         assert!(
-            err.contains("instructions ~10000000 · instruction limit 10000000"),
+            err.contains("instructions ~100000000 · instruction limit 100000000"),
             "{err}"
         );
         assert_eq!(

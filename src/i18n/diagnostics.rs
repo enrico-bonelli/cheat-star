@@ -142,6 +142,7 @@ pub fn lua_diagnostic(message: &str) -> String {
         (" · elapsed ", " · tempo trascorso "),
         (" · limit ", " · limite "),
         (" · UI wait ", " · attesa dialoghi "),
+        (" · memory search ", " · ricerca in memoria "),
         (" · counted ", " · tempo conteggiato "),
         (" · preparation ", " · preparazione "),
         (" · CPU user ", " · CPU utente "),

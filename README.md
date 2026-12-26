@@ -66,15 +66,15 @@ Cheat Star lets you inspect, edit, and run Cheat Engine XML tables (`.CT`) nativ
 Download the latest `Cheat_Star-*-x86_64.AppImage` (linked against Debian 12 `GLIBC_2.36` ceiling) and run:
 
 ```sh
-chmod +x Cheat_Star-0.9.1-x86_64.AppImage
-./Cheat_Star-0.9.1-x86_64.AppImage
+chmod +x Cheat_Star-0.9.2-x86_64.AppImage
+./Cheat_Star-0.9.2-x86_64.AppImage
 ```
 
 Optional desktop menu integration:
 
 ```sh
-./Cheat_Star-0.9.1-x86_64.AppImage --install-desktop
-./Cheat_Star-0.9.1-x86_64.AppImage --uninstall-desktop
+./Cheat_Star-0.9.2-x86_64.AppImage --install-desktop
+./Cheat_Star-0.9.2-x86_64.AppImage --uninstall-desktop
 ```
 
 See [RELEASE.md](RELEASE.md) for checksum verification and clean-room build details.

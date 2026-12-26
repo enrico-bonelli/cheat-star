@@ -119,11 +119,13 @@ impl ProfilePanel {
                     profile.execution_cpu_kernel_ms,
                 ));
                 ui.label(format!(
-                    "{} {:.3} ms · {} {:.3} ms",
+                    "{} {:.3} ms · {} {:.3} ms · {} {:.3} ms",
                     tr("Preparation"),
                     profile.preparation_ms,
                     tr("Dialog wait"),
-                    profile.ui_wait_ms
+                    profile.ui_wait_ms,
+                    tr("Memory search"),
+                    profile.search_ms
                 ));
                 if !profile.apis.is_empty() {
                     ui.small(tr(

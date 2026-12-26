@@ -321,6 +321,9 @@ pub struct Progress {
     external_cancel: Option<std::sync::Arc<AtomicBool>>,
     deadline: std::sync::Mutex<Option<std::time::Instant>>,
     has_deadline: AtomicBool,
+    /// Nanoseconds added to the deadline by [`Self::search`].
+    searched: AtomicU64,
+    search_allowance: std::time::Duration,
 }
 
 impl Progress {
@@ -350,6 +353,33 @@ impl Progress {
         *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = deadline;
         self.has_deadline.store(deadline.is_some(), SeqCst);
         self.cancelled.store(false, SeqCst);
+        self.searched.store(0, Relaxed);
+    }
+    /// Let memory searches run up to this long, per command, on top of the
+    /// deadline. They take seconds in a big game, whatever the script does.
+    pub(crate) fn allow_searches(mut self, extra: std::time::Duration) -> Self {
+        self.search_allowance = extra;
+        self
+    }
+    pub(crate) fn search<T>(&self, search: impl FnOnce() -> T) -> T {
+        let left = self.search_allowance.saturating_sub(self.searched());
+        let Some(saved) = self.deadline().filter(|_| !left.is_zero()) else {
+            return search();
+        };
+        let move_to = |extra| {
+            let next = saved.checked_add(extra).unwrap_or(saved);
+            *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+        };
+        let start = std::time::Instant::now();
+        move_to(left);
+        let result = search();
+        let spent = start.elapsed().min(left);
+        move_to(spent);
+        self.searched.fetch_add(spent.as_nanos() as u64, Relaxed);
+        result
+    }
+    pub(crate) fn searched(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.searched.load(Relaxed))
     }
     pub(crate) fn pause_deadline(&self) -> (std::time::Instant, Option<std::time::Instant>) {
         use std::sync::atomic::Ordering::SeqCst;

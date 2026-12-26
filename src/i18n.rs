@@ -158,6 +158,7 @@ pub fn tr(s: &str) -> &str {
         "CPU user" => "CPU utente",
         "Execution wall time" => "Tempo reale di esecuzione",
         "Preparation" => "Preparazione",
+        "Memory search" => "Ricerca in memoria",
         "Dialog wait" => "Attesa dialoghi",
         "Total" => "Totale",
         "Mean" => "Media",

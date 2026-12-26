@@ -117,6 +117,8 @@ pub struct LuaProfile {
     pub execution_cpu_user_ms: Option<f64>,
     pub execution_cpu_kernel_ms: Option<f64>,
     pub ui_wait_ms: f64,
+    /// Memory searches, as far as they did not count towards the time limit.
+    pub search_ms: f64,
     pub sleep_ms: f64,
     pub sleep_calls: u64,
     pub estimated_instructions: u32,

@@ -50,7 +50,7 @@ env.AOBScan = function(pattern, ...)
   local hits=host.scan({option=1,kind=8,low=pat,high='',start=0,stop=-1,
     flags=input(flags),mode=number(mode or 0),param=input(param),hex=true})
   if hits:count()==0 then return nil end
-  return stringList(hits:text())
+  return stringList(hits:text(), true)
 end
 
 env.AOBScanUnique = function(pattern, ...)
@@ -64,7 +64,7 @@ env.AOBScanModule = function(module, pattern, protection)
   if type(pattern)~='string' then error('Expected AOB pattern string', 2) end
   local hits=host.aobModule(module, pattern, input(protection))
   if hits:count()==0 then return nil end
-  return stringList(hits:text())
+  return stringList(hits:text(), true)
 end
 
 env.AOBScanModuleUnique = function(module, pattern, protection)

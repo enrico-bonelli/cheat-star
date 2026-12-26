@@ -380,7 +380,7 @@ os.execv(sys.argv[2], [sys.argv[2], "--session", "--pid", str(child.pid), "--all
     let status = session.call(json!({"op":"status"}));
     assert_eq!(status["context"], "linux");
     assert_eq!(status["writable"], true);
-    let first = session.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let first = session.first_score();
     let addr = first["rows"][0]["address"].as_u64().unwrap();
     session.call(json!({"op":"add","row":0,"name":"Score"}));
     let wrote = session.call(json!({"op":"write","entry":0,"value":"5555"}));
@@ -514,8 +514,7 @@ fn cli_freeze_requires_writable_session_and_freezes_and_unfreezes_entries() {
     let ro_status = ro.call(json!({"op":"status"}));
     assert_eq!(ro_status["writable"], false);
     assert_eq!(ro_status["frozen"], 0);
-    let first = ro.call(json!({"op":"first","kind":"I32","value":"713942875"}));
-    assert!(first["count"].as_u64().unwrap() >= 1);
+    ro.first_score();
     assert_eq!(
         ro.call(json!({"op":"add","row":0,"name":"Score"}))["entry"],
         0
@@ -556,7 +555,7 @@ fn cli_freeze_requires_writable_session_and_freezes_and_unfreezes_entries() {
     assert_eq!(st0["frozen"], 0);
     let child_pid = st0["pid"].as_u64().unwrap() as u32;
 
-    let first = rw.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let first = rw.first_score();
     let addr = first["rows"][0]["address"].as_u64().unwrap();
     assert_eq!(
         rw.call(json!({"op":"add","row":0,"name":"Score"}))["entry"],
@@ -620,7 +619,7 @@ fn cli_freeze_requires_writable_session_and_freezes_and_unfreezes_entries() {
     ]);
     let mut q = Interactive::start(quit_cmd);
     let q_pid = q.call(json!({"op":"status"}))["pid"].as_u64().unwrap() as u32;
-    q.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    q.first_score();
     q.call(json!({"op":"add","row":0,"name":"Score"}));
     assert_eq!(
         q.call(json!({"op":"freeze","entry":0,"value":"999"}))["frozen"],
@@ -660,7 +659,7 @@ fn cli_launch_reconnect_to_same_pid_preserves_launched_child() {
     let st1 = session.call(json!({"op":"status"}));
     assert_eq!(st1["context"], "linux", "{st1}");
     assert_eq!(st1["pid"], child_pid, "{st1}");
-    let first = session.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let first = session.first_score();
     assert!(first["count"].as_u64().unwrap() >= 1, "{first}");
 
     // Ownership is preserved so quit still cleanly reaps the child.
@@ -692,7 +691,7 @@ fn cli_status_exposes_freeze_fatal_and_per_entry_freeze_errors() {
     assert_eq!(st0["freeze_errors"], json!({}), "{st0}");
 
     // Locate score (I32 = 713942875) and u64 (18000000000000000003) in the live fixture.
-    let score_scan = session.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let score_scan = session.first_score();
     let score_addr = score_scan["rows"][0]["address"].as_u64().unwrap();
     let ptr_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let ptr_addr = loop {
@@ -1091,7 +1090,7 @@ fn cli_session_run_lua_mutates_watched_entry_and_reaps_child() {
     assert_eq!(st["writable"], true);
     let child_pid = st["pid"].as_u64().unwrap() as u32;
 
-    let first = session.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let first = session.first_score();
     let score_addr = first["rows"][0]["address"].as_u64().unwrap();
 
     std::fs::write(
@@ -1169,7 +1168,7 @@ print('init-ok')
     assert_eq!(ro_st["context"], "linux");
     assert_eq!(ro_st["writable"], false);
     let ro_pid = ro_st["pid"].as_u64().unwrap() as u32;
-    let ro_first = ro.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let ro_first = ro.first_score();
     let ro_score = ro_first["rows"][0]["address"].as_u64().unwrap();
     let ro_ct = dir.path().join("session_ro_lua.CT");
     std::fs::write(
@@ -1258,7 +1257,7 @@ fn cli_session_run_lua_read_only_aa_write_returns_read_only_code_without_simulat
     let st = ro.call(json!({"op":"status"}));
     assert_eq!(st["writable"], false);
     let pid = st["pid"].as_u64().unwrap() as u32;
-    let first = ro.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let first = ro.first_score();
     let score = first["rows"][0]["address"].as_u64().unwrap();
 
     let ct_path = dir.path().join("aa_ro.CT");
@@ -1862,7 +1861,7 @@ fn cli_alloc_dealloc_code_cave_and_watchpoint_commands() {
     let ro_dealloc = ro.call(json!({"op":"dealloc","address":0x1000,"allow_code_patch":true}));
     assert_eq!(ro_dealloc["code"], "read_only", "{ro_dealloc}");
 
-    let score_scan = ro.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let score_scan = ro.first_score();
     let ro_score = score_scan["rows"][0]["address"].as_u64().unwrap();
     let ws = ro.call(json!({"op":"watch_start","address":ro_score,"kind":"write","size":4}));
     assert_eq!(ws["active"], true, "{ws}");
@@ -1953,7 +1952,7 @@ fn cli_alloc_dealloc_code_cave_and_watchpoint_commands() {
     assert_eq!(dis_reply["deallocated"], json!(["cave"]), "{dis_reply}");
 
     // Mutual exclusion: alloc returns code "busy" while watch_start is active.
-    let score_scan = rw.call(json!({"op":"first","kind":"I32","value":"713942875"}));
+    let score_scan = rw.first_score();
     let rw_score = score_scan["rows"][0]["address"].as_u64().unwrap();
     let ws = rw.call(json!({"op":"watch_start","address":rw_score,"kind":"write","size":4}));
     assert_eq!(ws["active"], true, "{ws}");

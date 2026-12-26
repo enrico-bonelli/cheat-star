@@ -5,9 +5,6 @@ local insert, remove, concat = table.insert, table.remove, table.concat
 local integer = math.tointeger
 local maxLines, maxBytes = 16384, 1024*1024
 
-local function checkSize(n, bytes)
-  if n > maxLines or bytes > maxBytes then error('Drop-down list limit exceeded', 3) end
-end
 local function number(v)
   if type(v) ~= 'number' or not integer(v) then error('Expected integer', 3) end
   return integer(v)
@@ -17,7 +14,14 @@ local function line(s)
   return s
 end
 
-local function newList(text, owned)
+-- The results of a search in a big game need more room than a menu.
+local function newList(text, owned, results)
+  local maxLines, maxBytes = results and 262144 or maxLines, results and 8*1024*1024 or maxBytes
+  local function checkSize(n, bytes)
+    if n > maxLines or bytes > maxBytes then
+      error((results and 'Search result' or 'Drop-down')..' list limit exceeded', 3)
+    end
+  end
   local lines, data, bytes = {}, {}, 0
   local api = {Count=0, LineBreak='\n'}
   local function check()
@@ -213,4 +217,4 @@ end
 local autoAttachList = newList('', false)
 env.getAutoAttachList = function() return autoAttachList end
 env.createStringList = function() return newList(nil, true) end
-return attach, get, set, copy, function(text) return newList(text, true) end
+return attach, get, set, copy, function(text, results) return newList(text, true, results) end

@@ -367,6 +367,10 @@ fn expected(script: &str, layout: &Layout) -> Vec<Expected> {
             }
             if let Some((op, args)) = split_directive(text) {
                 if op.eq_ignore_ascii_case("assert") {
+                    // In `[DISABLE]` it describes the code already changed.
+                    if !enable {
+                        continue;
+                    }
                     let parts = split_fields(args);
                     if let [address, bytes] = parts[..]
                         && let Ok(address) = resolve_address_expr(address, &none, &reader)
@@ -1765,6 +1769,19 @@ game.exe+1112: C3              - ret
         // Nothing says what was there.
         let silent = "[ENABLE]\ngame.exe+1100:\n nop 5\n[DISABLE]\n";
         assert_eq!(repair(&gone, silent).outcome, Outcome::Unknown);
+    }
+
+    #[test]
+    fn assertions_about_the_changed_code_are_not_the_original() {
+        let script = "[ENABLE]\nassert(game.exe+1100,01 37)\ngame.exe+1100:\n db 90 90\n\
+            [DISABLE]\nassert(game.exe+1100,90 90)\ngame.exe+1100:\n db 01 37\n";
+        let game = program(&[(0x1100, &[0x01, 0x37])]);
+        let check = VersionCheck::new(&game, std::iter::once(script)).unwrap();
+        assert_eq!(check.mismatches(script), []);
+        assert_eq!(repair(&game, script).outcome, Outcome::Fits);
+        let other = program(&[(0x1100, &[0x01, 0x38])]);
+        let check = VersionCheck::new(&other, std::iter::once(script)).unwrap();
+        assert_eq!(check.mismatches(script).len(), 1);
     }
 
     #[test]

@@ -332,7 +332,16 @@ pub struct LivePulseReport {
 
 const MAX_LIVE_PROMPTS_PER_CMD: usize = 64;
 const HOOK_INTERVAL: u32 = 1000;
-const HOOK_BUDGET: u32 = 10_000;
+/// A scan of a big game can hand a script tens of thousands of candidates.
+/// The time limit is what stops a script that hangs.
+pub(super) const HOOK_BUDGET: u32 = 100_000;
+/// Memory searches do not count towards the time limit up to this total.
+const SEARCH_ALLOWANCE: Duration = Duration::from_secs(60);
+/// How often the texts of `OnGetDisplayValue` are asked for.
+const DISPLAY_INTERVAL: Duration = Duration::from_millis(500);
+/// Longest time these callbacks may take together.
+const DISPLAY_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_DISPLAY_CHARS: usize = 256;
 /// Time allowed after a failed command to undo what it had already enabled.
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long shutdown waits for the worker. The caller may be the GUI thread.
@@ -413,6 +422,7 @@ impl<'a> RunTiming<'a> {
                     .saturating_sub(self.timeout)
             })
             .unwrap_or_default();
+        let search = progress.searched().min(paused);
         let wall = elapsed.saturating_sub(self.preparation);
         let (sleep_calls, sleep) = self.counters.sleep.get();
         let outcome = match reason {
@@ -433,7 +443,8 @@ impl<'a> RunTiming<'a> {
             execution_cpu_user_ms: split.map(|c| ms(c.user)),
             execution_cpu_kernel_ms: split.map(|c| ms(c.kernel)),
             preparation_ms: ms(self.preparation),
-            ui_wait_ms: ms(paused),
+            ui_wait_ms: ms(paused.saturating_sub(search)),
+            search_ms: ms(search),
             sleep_calls,
             sleep_ms: ms(sleep),
             estimated_instructions: (HOOK_BUDGET - self.counters.remaining.get()) * HOOK_INTERVAL,
@@ -459,16 +470,21 @@ impl LuaProfile {
             self.timeout_ms as u64
         );
         if self.ui_wait_ms > 0. {
+            text.push_str(&format!(" · UI wait {} ms", self.ui_wait_ms as u64));
+        }
+        if self.search_ms > 0. {
+            text.push_str(&format!(" · memory search {} ms", self.search_ms as u64));
+        }
+        if self.ui_wait_ms + self.search_ms > 0. {
             text.push_str(&format!(
-                " · UI wait {} ms · counted {} ms",
-                self.ui_wait_ms as u64,
-                (self.elapsed_ms - self.ui_wait_ms) as u64
+                " · counted {} ms",
+                (self.elapsed_ms - self.ui_wait_ms - self.search_ms) as u64
             ));
         }
         text.push_str(&format!(
             " · preparation {} ms · execution {} ms · sleep {} ms · sleep calls {calls} · instructions {estimate}",
             self.preparation_ms as u64,
-            (self.execution_wall_ms-self.ui_wait_ms) as u64,
+            (self.execution_wall_ms - self.ui_wait_ms - self.search_ms) as u64,
             self.sleep_ms as u64,
         ));
         if matches!(reason, Fatal::InstructionLimit) {
@@ -500,6 +516,8 @@ fn terminal_reason(fatal: &RefCell<Option<Fatal>>, progress: &Progress) -> Optio
 
 type NotifyCallback = Box<dyn FnOnce() + Send>;
 type WakeCallback = Box<dyn Fn() + Send>;
+/// Texts that scripts show in place of a value, by original table slot.
+type DisplayValues = Arc<Mutex<BTreeMap<usize, String>>>;
 
 const MAX_AUTO_TIMER_REPORTS: usize = 64;
 
@@ -544,6 +562,7 @@ pub struct PersistentLiveLua {
     entry_changes: Arc<Mutex<BTreeMap<usize, bool>>>,
     auto_timer_reports: Arc<Mutex<Vec<LivePulseReport>>>,
     auto_pulsing: Arc<AtomicBool>,
+    display_values: DisplayValues,
     shutdown_flag: Arc<AtomicBool>,
     ui_bridge: Option<Arc<dyn UiBridge>>,
     init_output: Vec<String>,
@@ -606,6 +625,8 @@ impl PersistentLiveLua {
         let entry_changes = Arc::new(Mutex::new(BTreeMap::new()));
         let auto_timer_reports = Arc::new(Mutex::new(Vec::new()));
         let auto_pulsing = Arc::new(AtomicBool::new(false));
+        let display_values = DisplayValues::default();
+        let worker_displays = Arc::clone(&display_values);
         let worker_changes = Arc::clone(&entry_changes);
         let worker_auto_reports = Arc::clone(&auto_timer_reports);
         let worker_auto_pulsing = Arc::clone(&auto_pulsing);
@@ -634,6 +655,7 @@ impl PersistentLiveLua {
                     worker_changes,
                     worker_auto_reports,
                     worker_auto_pulsing,
+                    worker_displays,
                     worker_shutdown,
                     worker_profiles,
                     init_tx,
@@ -683,6 +705,7 @@ impl PersistentLiveLua {
             entry_changes,
             auto_timer_reports,
             auto_pulsing,
+            display_values,
             shutdown_flag,
             ui_bridge,
             init_output: init.output,
@@ -752,6 +775,14 @@ impl PersistentLiveLua {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         )
+    }
+
+    /// Text that a script shows in a row through `OnGetDisplayValue`. Kept up to
+    /// date while [`Self::enable_auto_timers`] is on.
+    pub fn display_value(&self, index: usize) -> Option<String> {
+        let texts = self.display_values.lock();
+        let texts = texts.unwrap_or_else(|e| e.into_inner());
+        texts.get(&index).cloned()
     }
 
     /// True while an autonomous timer pulse is mid-flight or has unread reports.
@@ -1087,6 +1118,7 @@ fn worker_main(
     entry_changes: Arc<Mutex<BTreeMap<usize, bool>>>,
     auto_timer_reports: Arc<Mutex<Vec<LivePulseReport>>>,
     auto_pulsing: Arc<AtomicBool>,
+    display_values: DisplayValues,
     shutdown_flag: Arc<AtomicBool>,
     profiles: LuaProfiles,
     init_tx: mpsc::Sender<Result<InitOutcome>>,
@@ -1100,10 +1132,10 @@ fn worker_main(
             return;
         }
     };
-    let progress = Rc::new(Progress::with_deadline_and_cancel(
-        deadline,
-        Arc::clone(&shutdown_flag),
-    ));
+    let progress = Rc::new(
+        Progress::with_deadline_and_cancel(deadline, Arc::clone(&shutdown_flag))
+            .allow_searches(SEARCH_ALLOWANCE),
+    );
 
     let live_budget = Rc::new(RefCell::new(crate::scan::LiveBudget::default()));
     let backend = Backend::live_with_policy(
@@ -1415,6 +1447,7 @@ fn worker_main(
         let pump_fn: mlua::Function = live_ops.get("pumpTimers")?;
         let clear_failure_fn: mlua::Function = live_ops.get("clearFailure")?;
         let publish_fn: mlua::Function = live_ops.get("publishForms")?;
+        let display_fn: mlua::Function = live_ops.get("displayValues")?;
         let publish = || {
             if let Err(err) = publish_fn.call::<()>(()) {
                 output.borrow_mut().push(format!("[window error] {err}"));
@@ -1453,7 +1486,56 @@ fn worker_main(
         // Command loop: shares the same VM, globals, symbols, AddressList, and timers.
         let mut timeout = timeout;
         let mut auto_timers: Option<(Duration, WakeCallback)> = None;
+        // When to ask for the shown texts again. None while no row has any.
+        let mut next_display: Option<Instant> = Some(Instant::now());
         loop {
+            if let Some((_, wake)) = &auto_timers
+                && next_display.is_some_and(|at| at <= Instant::now())
+                && !shutdown_flag.load(SeqCst)
+            {
+                let texts = reset_command_budgets(
+                    &writes,
+                    &copied,
+                    &ui_prompts,
+                    &live_budget,
+                    &fatal,
+                    &progress,
+                    &counters,
+                    &shutdown_flag,
+                    timeout.min(DISPLAY_TIMEOUT),
+                )
+                .ok()
+                .and_then(|_| {
+                    let result = display_fn.call::<Option<BTreeMap<usize, String>>>(());
+                    // Callbacks that hang are asked again after the next command.
+                    let failed = result.is_err() || terminal_reason(&fatal, &progress).is_some();
+                    recover_after_command(
+                        &backend,
+                        &clear_failure_fn,
+                        &offline,
+                        &stack,
+                        &fatal,
+                        &progress,
+                        &counters,
+                        &shutdown_flag,
+                        failed,
+                    );
+                    result.ok().flatten().filter(|_| !failed)
+                });
+                next_display = texts.is_some().then(|| Instant::now() + DISPLAY_INTERVAL);
+                let mut texts = texts.unwrap_or_default();
+                for text in texts.values_mut() {
+                    if let Some((end, _)) = text.char_indices().nth(MAX_DISPLAY_CHARS) {
+                        text.truncate(end);
+                    }
+                }
+                let mut current = display_values.lock().unwrap_or_else(|e| e.into_inner());
+                if *current != texts {
+                    *current = texts;
+                    drop(current);
+                    wake();
+                }
+            }
             if shutdown_flag.load(SeqCst) {
                 break;
             }
@@ -1463,6 +1545,14 @@ fn worker_main(
                 match cmd_rx.recv_timeout(*interval) {
                     Ok(cmd) => Some(cmd),
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else if auto_timers.is_some()
+                && let Some(at) = next_display
+            {
+                match cmd_rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                    Ok(cmd) => Some(cmd),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             } else {
@@ -1569,6 +1659,7 @@ fn worker_main(
                         &external_symbols,
                     );
                     publish();
+                    next_display = Some(Instant::now());
                     let _ = reply.send(res);
                     if let Some(cb) = notify {
                         cb();
