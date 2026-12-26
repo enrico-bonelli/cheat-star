@@ -1,13 +1,18 @@
 //! Numeric scans with aligned or overlapping windows. Dense candidates use one bit per
 //! slot after filtering, rather than a separate address and value per slot.
-use super::{Filter, Hit, MAX_HITS, Progress, Sample, Snapshot, blocks};
+use super::{BLOCK, Filter, Hit, Kind, MAX_HITS, Progress, Sample, Snapshot, blocks_shard};
 use anyhow::{Result, ensure};
 use std::{
     ops::Range,
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
 };
 
 const PAGE: usize = 4096;
+const PARALLEL_THRESHOLD: u64 = 8 * 1024 * 1024;
+const MAX_SCAN_THREADS: usize = 8;
 
 #[derive(Clone, Debug)]
 pub(super) struct Page {
@@ -29,39 +34,92 @@ impl Page {
     }
 }
 
-/// Each page owns at most PAGE starting positions. Overlapping windows share
-/// the trailing bytes with the next page, but never share a start address.
-pub(super) fn first(
+struct ShardOutcome {
+    hits: Vec<Hit>,
+    pages: Vec<Page>,
+    count: usize,
+    retained: u64,
+    skipped_bytes: u64,
+}
+
+/// Split `ranges` into up to `parts` roughly equal-byte shards. When
+/// `split_inside` is true (aligned scans), large contiguous ranges are cut on
+/// `BLOCK` boundaries so values never straddle shards; when false (unaligned),
+/// cuts only occur between distinct mappings.
+fn partition_ranges(
+    ranges: &[Range<u64>],
+    parts: usize,
+    split_inside: bool,
+) -> Vec<Vec<Range<u64>>> {
+    let total: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+    if parts <= 1 || total == 0 {
+        return vec![ranges.to_vec()];
+    }
+    let target = (total / parts as u64).max(BLOCK as u64);
+    let mut shards: Vec<Vec<Range<u64>>> = Vec::with_capacity(parts);
+    let mut current: Vec<Range<u64>> = Vec::new();
+    let mut current_bytes = 0u64;
+
+    for range in ranges {
+        let mut start = range.start;
+        while start < range.end {
+            let rem_in_range = range.end - start;
+            if split_inside && shards.len() + 1 < parts && current_bytes + rem_in_range > target {
+                let want = target.saturating_sub(current_bytes);
+                let cut_len = want.next_multiple_of(BLOCK as u64).min(rem_in_range);
+                let mid = start + cut_len;
+                if mid > start {
+                    current.push(start..mid);
+                    current_bytes += mid - start;
+                    start = mid;
+                }
+                if current_bytes >= target && !current.is_empty() {
+                    shards.push(std::mem::take(&mut current));
+                    current_bytes = 0;
+                }
+            } else {
+                current.push(start..range.end);
+                current_bytes += rem_in_range;
+                start = range.end;
+                if shards.len() + 1 < parts && current_bytes >= target {
+                    shards.push(std::mem::take(&mut current));
+                    current_bytes = 0;
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        shards.push(current);
+    }
+    shards
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_shard(
     file: &impl super::Source,
     ranges: &[Range<u64>],
     filter: &Filter,
+    kind: Kind,
+    width: usize,
+    stride: usize,
+    unknown: bool,
+    pattern: Option<&Arc<[u8]>>,
+    zeros: &Arc<[u8]>,
+    zero_matches: bool,
     progress: &Progress,
     limit_mib: usize,
-    out: &mut Snapshot,
-) -> Result<()> {
-    let width = out.width;
-    let stride = out.stride;
-    let unknown = matches!(filter, Filter::Unknown(_));
-    let pattern: Option<Arc<[u8]>> = filter.exact_pattern().map(Arc::from);
-    if unknown {
-        ensure!(
-            (1..=4096).contains(&limit_mib),
-            "Snapshot limit must be 1–4096 MiB"
-        );
-        let bytes = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
-        let required = bytes.div_ceil(1024 * 1024);
-        ensure!(
-            required <= limit_mib as u64,
-            "Unknown scan covers {required} MiB. Increase the {limit_mib} MiB limit or try an exact value."
-        );
-        out.pages
-            .try_reserve(bytes.div_ceil(PAGE as u64) as usize)?;
-    }
-    let zeros: Arc<[u8]> = Arc::from(vec![0u8; PAGE + width - stride]);
-    let zero_matches = filter.accepts(out.kind, &zeros[..width], &zeros[..width]);
+    shared_retained: &AtomicU64,
+    budget_exceeded: &AtomicBool,
+) -> Result<ShardOutcome> {
+    let mut hits = Vec::new();
+    let mut pages = Vec::new();
+    let mut total_count = 0usize;
     let mut retained = 0u64;
     let mut joined = Vec::new();
-    out.skipped_bytes = blocks(file, ranges, progress, |base, buffer, contiguous| {
+    let skipped_bytes = blocks_shard(file, ranges, progress, |base, buffer, contiguous| {
+        if budget_exceeded.load(Relaxed) {
+            check_range_budget(shared_retained.load(Relaxed), limit_mib)?;
+        }
         // Keep only bytes that could start a value ending in the next read.
         // On a gap or new mapping restart at the next naturally aligned address.
         if !contiguous {
@@ -109,18 +167,18 @@ pub(super) fn first(
             let mut record = |i: usize, word: &[u8]| {
                 mask[i / 64] |= 1u64 << (i % 64);
                 matches += 1;
-                if out.count + matches <= MAX_HITS {
+                if total_count + matches <= MAX_HITS {
                     let value = Sample::new(word);
-                    out.hits.push(Hit {
+                    hits.push(Hit {
                         address: at + (i * stride) as u64,
                         previous: value.clone(),
                         value,
                     });
                 }
             };
-            if unknown || (zero_page && out.count >= MAX_HITS) {
+            if unknown || (zero_page && total_count >= MAX_HITS) {
                 matches = count;
-            } else if let Some(target) = &pattern {
+            } else if let Some(target) = pattern {
                 // Specialize exact comparisons in the hot loop for each width.
                 macro_rules! words {
                     ($n:literal) => {{
@@ -149,7 +207,7 @@ pub(super) fn first(
                 }
             } else {
                 for (i, word) in data.windows(width).step_by(stride).enumerate() {
-                    if filter.accepts(out.kind, word, word) {
+                    if filter.accepts(kind, word, word) {
                         record(i, word);
                     }
                 }
@@ -157,24 +215,27 @@ pub(super) fn first(
             if matches == 0 {
                 continue;
             }
-            retained += (count * stride) as u64;
+            let delta = (count * stride) as u64;
+            retained += delta;
+            let global_retained = shared_retained.fetch_add(delta, Relaxed) + delta;
             if matches!(filter, Filter::Exact(_)) {
                 ensure!(
-                    retained <= 4096u64 * 1024 * 1024,
+                    global_retained <= 4096u64 * 1024 * 1024,
                     "Matches span more than 4 GiB of pages. Choose a less common value."
                 );
-            } else if !unknown {
-                check_range_budget(retained, limit_mib)?;
+            } else if !unknown && let Err(err) = check_range_budget(global_retained, limit_mib) {
+                budget_exceeded.store(true, Relaxed);
+                return Err(err);
             }
             let active = (matches < count).then(|| Arc::from(&mask[..count.div_ceil(64)]));
-            let previous = if let Some(pattern) = &pattern {
+            let previous = if let Some(pattern) = pattern {
                 pattern.clone()
             } else if zero_page {
                 zeros.clone()
             } else {
                 Arc::from(data)
             };
-            out.pages.push(Page {
+            pages.push(Page {
                 start: at,
                 len: data.len(),
                 data: previous,
@@ -182,7 +243,7 @@ pub(super) fn first(
                 active,
                 count: matches,
             });
-            out.count += matches;
+            total_count += matches;
         }
         let consumed = slots * stride;
         if carry == 0 {
@@ -193,6 +254,150 @@ pub(super) fn first(
         }
         Ok(())
     })?;
+    Ok(ShardOutcome {
+        hits,
+        pages,
+        count: total_count,
+        retained,
+        skipped_bytes,
+    })
+}
+
+/// Each page owns at most PAGE starting positions. Overlapping windows share
+/// the trailing bytes with the next page, but never share a start address.
+pub(super) fn first(
+    file: &impl super::Source,
+    ranges: &[Range<u64>],
+    filter: &Filter,
+    progress: &Progress,
+    limit_mib: usize,
+    out: &mut Snapshot,
+) -> Result<()> {
+    let width = out.width;
+    let stride = out.stride;
+    let unknown = matches!(filter, Filter::Unknown(_));
+    let pattern: Option<Arc<[u8]>> = filter.exact_pattern().map(Arc::from);
+    let total_bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+    if unknown {
+        ensure!(
+            (1..=4096).contains(&limit_mib),
+            "Snapshot limit must be 1–4096 MiB"
+        );
+        let required = total_bytes.div_ceil(1024 * 1024);
+        ensure!(
+            required <= limit_mib as u64,
+            "Unknown scan covers {required} MiB. Increase the {limit_mib} MiB limit or try an exact value."
+        );
+        out.pages
+            .try_reserve(total_bytes.div_ceil(PAGE as u64) as usize)?;
+    }
+    progress.total.store(total_bytes, Relaxed);
+    let zeros: Arc<[u8]> = Arc::from(vec![0u8; PAGE + width - stride]);
+    let zero_matches = filter.accepts(out.kind, &zeros[..width], &zeros[..width]);
+
+    let threads = if !unknown && total_bytes >= PARALLEL_THRESHOLD {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, MAX_SCAN_THREADS)
+    } else {
+        1
+    };
+    let shards = partition_ranges(ranges, threads, stride == width);
+    let shared_retained = AtomicU64::new(0);
+    let budget_exceeded = AtomicBool::new(false);
+
+    let outcomes: Vec<ShardOutcome> = if shards.len() <= 1 {
+        vec![scan_shard(
+            file,
+            ranges,
+            filter,
+            out.kind,
+            width,
+            stride,
+            unknown,
+            pattern.as_ref(),
+            &zeros,
+            zero_matches,
+            progress,
+            limit_mib,
+            &shared_retained,
+            &budget_exceeded,
+        )?]
+    } else {
+        let kind = out.kind;
+        let pattern_ref = pattern.as_ref();
+        let zeros_ref = &zeros;
+        let shared_ref = &shared_retained;
+        let exceeded_ref = &budget_exceeded;
+        std::thread::scope(|scope| -> Result<Vec<ShardOutcome>> {
+            let handles: Vec<_> = shards
+                .iter()
+                .map(|shard| {
+                    scope.spawn(move || {
+                        scan_shard(
+                            file,
+                            shard,
+                            filter,
+                            kind,
+                            width,
+                            stride,
+                            unknown,
+                            pattern_ref,
+                            zeros_ref,
+                            zero_matches,
+                            progress,
+                            limit_mib,
+                            shared_ref,
+                            exceeded_ref,
+                        )
+                    })
+                })
+                .collect();
+            let mut merged = Vec::with_capacity(handles.len());
+            let mut first_err = None;
+            for handle in handles {
+                match handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Scanner worker thread panicked"))?
+                {
+                    Ok(outcome) => merged.push(outcome),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            Ok(merged)
+        })?
+    };
+
+    let mut total_retained = 0u64;
+    let mut total_skipped = 0u64;
+    for shard in outcomes {
+        total_retained = total_retained.saturating_add(shard.retained);
+        total_skipped = total_skipped.saturating_add(shard.skipped_bytes);
+        if matches!(filter, Filter::Exact(_)) {
+            ensure!(
+                total_retained <= 4096u64 * 1024 * 1024,
+                "Matches span more than 4 GiB of pages. Choose a less common value."
+            );
+        } else if !unknown {
+            check_range_budget(total_retained, limit_mib)?;
+        }
+        if out.count < MAX_HITS && !shard.hits.is_empty() {
+            let take = (MAX_HITS - out.count).min(shard.hits.len());
+            out.hits.extend(shard.hits.into_iter().take(take));
+        }
+        out.pages.extend(shard.pages);
+        out.count += shard.count;
+    }
+    ensure!(total_skipped < total_bytes, "No region could be read");
+    out.skipped_bytes = total_skipped;
     finish(out, unknown);
     Ok(())
 }

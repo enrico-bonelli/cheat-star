@@ -619,6 +619,27 @@ impl Session {
             .contains_key(&address)
     }
 
+    /// Return whether `[address, end)` is fully contained inside an active
+    /// remote allocation (code/data cave) created by this session.
+    pub(crate) fn in_remote_allocation(&self, address: u64, end: u64) -> bool {
+        if address == 0 || end <= address {
+            return false;
+        }
+        let guard = self
+            .remote_allocations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard
+            .active
+            .range(..=address)
+            .next_back()
+            .is_some_and(|(&start, &size)| {
+                start
+                    .checked_add(size as u64)
+                    .is_some_and(|alloc_end| end <= alloc_end)
+            })
+    }
+
     /// Return all currently tracked remote allocations owned by this session.
     pub fn remote_allocations(&self) -> Vec<RemoteAllocation> {
         self.remote_allocations

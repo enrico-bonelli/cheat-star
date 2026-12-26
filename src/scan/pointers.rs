@@ -121,6 +121,7 @@ impl PointerPath {
                 .rev()
                 .map(|off| format!("{off:X}"))
                 .collect(),
+            packed: None,
         }
     }
 }
@@ -378,6 +379,156 @@ fn index_edges(
     })
 }
 
+/// Backward target-directed frontier scan used when a process has more total
+/// pointers than `options.max_edges` (e.g. a 1+ GiB heap). Instead of stopping
+/// after the first `max_edges` pointers in address order, each hop scans all
+/// mappings keeping only pointers whose values land within `max_offset` of the
+/// current frontier, so chains anywhere in memory are found with bounded RAM.
+fn index_edges_frontier(
+    source: &impl Source,
+    space: &ScanSpace<'_>,
+    target: u64,
+    options: &PointerScanOptions,
+    progress: &Progress,
+) -> Result<EdgeIndex> {
+    let ScanSpace {
+        scan_ranges,
+        static_spans,
+        width,
+        ..
+    } = *space;
+    let stride = if options.unaligned { 1 } else { width as u64 };
+    let mut static_edges: Vec<(u64, u64)> = Vec::new();
+    let mut dynamic_edges: Vec<(u64, u64)> = Vec::new();
+    let mut seen_dynamic_locs = std::collections::HashSet::new();
+    let mut frontier = vec![target];
+    let mut truncated_edges = false;
+    let mut buffer = vec![0u8; CHUNK_BYTES];
+    let mut tail = [0u8; 8];
+    let mut joined = [0u8; 16];
+
+    'hops: for hop in 0..options.max_depth {
+        if frontier.is_empty() {
+            break;
+        }
+        let intervals = merge_ranges(
+            frontier
+                .iter()
+                .map(|&t| t.saturating_sub(options.max_offset)..t.saturating_add(1))
+                .collect(),
+        );
+        let (Some(first_iv), Some(last_iv)) = (intervals.first(), intervals.last()) else {
+            break;
+        };
+        let min_val = first_iv.start;
+        let max_val = last_iv.end;
+        let last_hop = hop + 1 == options.max_depth;
+        let mut next_frontier = Vec::new();
+
+        for range in scan_ranges {
+            let mut at = range.start;
+            let mut tail_len = 0usize;
+            let Some(mut next_loc) = align_up(range.start, stride) else {
+                continue;
+            };
+            while at < range.end {
+                progress.check()?;
+                let len = (range.end - at).min(CHUNK_BYTES as u64) as usize;
+                let step = match source.chunk(&mut buffer[..len], at) {
+                    Ok(0) => anyhow::bail!(AccessError::Closed),
+                    Ok(n) => {
+                        let data = &buffer[..n];
+                        let win_start = at - tail_len as u64;
+                        let win_end = at + n as u64;
+                        let width_u64 = width as u64;
+
+                        while next_loc <= win_end && win_end - next_loc >= width_u64 {
+                            let off = (next_loc - win_start) as usize;
+                            let value = if off >= tail_len {
+                                decode_ptr(&data[off - tail_len..off - tail_len + width], width)
+                            } else {
+                                let from_tail = tail_len - off;
+                                joined[..from_tail].copy_from_slice(&tail[off..tail_len]);
+                                let from_data = width - from_tail;
+                                joined[from_tail..width].copy_from_slice(&data[..from_data]);
+                                decode_ptr(&joined[..width], width)
+                            };
+
+                            if value >= min_val
+                                && value < max_val
+                                && contains_addr(&intervals, value)
+                            {
+                                let is_static =
+                                    find_static(static_spans, next_loc, width).is_some();
+                                if !last_hop || is_static || !options.static_only {
+                                    if static_edges.len() + dynamic_edges.len() >= options.max_edges
+                                    {
+                                        truncated_edges = true;
+                                        break 'hops;
+                                    }
+                                    if is_static {
+                                        static_edges.push((value, next_loc));
+                                    } else {
+                                        dynamic_edges.push((value, next_loc));
+                                        if !last_hop && seen_dynamic_locs.insert(next_loc) {
+                                            next_frontier.push(next_loc);
+                                        }
+                                    }
+                                }
+                            }
+
+                            match next_loc.checked_add(stride) {
+                                Some(next) => next_loc = next,
+                                None => break,
+                            }
+                        }
+
+                        let keep = (width - 1).min(tail_len + n);
+                        if keep > 0 {
+                            if n >= keep {
+                                tail[..keep].copy_from_slice(&data[n - keep..n]);
+                            } else {
+                                let from_tail = keep - n;
+                                tail.copy_within(tail_len - from_tail..tail_len, 0);
+                                tail[from_tail..keep].copy_from_slice(data);
+                            }
+                        }
+                        tail_len = keep;
+                        n
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if matches!(e.raw_os_error(), Some(5 | 14)) => {
+                        let skip = len.min(4096 - (at as usize & 4095));
+                        tail_len = 0;
+                        let resume = at.saturating_add(skip as u64);
+                        if let Some(aligned) = align_up(resume, stride) {
+                            next_loc = next_loc.max(aligned);
+                        } else {
+                            break;
+                        }
+                        skip
+                    }
+                    Err(e) => return Err(access::classify_at(e.into(), at)),
+                };
+                at += step as u64;
+            }
+        }
+        frontier = next_frontier;
+    }
+
+    progress.check()?;
+    static_edges.sort_unstable();
+    static_edges.dedup();
+    progress.check()?;
+    dynamic_edges.sort_unstable();
+    dynamic_edges.dedup();
+    Ok(EdgeIndex {
+        static_edges,
+        dynamic_edges,
+        truncated_edges,
+    })
+}
+
 // Field order defines the global ranking. Keep only the best max_results
 // candidates in a max-heap and allocate module names only for the final paths.
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
@@ -518,7 +669,10 @@ fn scan_pointers_with(
         AccessError::Missing(target)
     );
 
-    let index = index_edges(source, space, options, progress)?;
+    let mut index = index_edges(source, space, options, progress)?;
+    if index.truncated_edges {
+        index = index_edges_frontier(source, space, target, options, progress)?;
+    }
     let edges_indexed = index.static_edges.len() + index.dynamic_edges.len();
 
     let mut ctx = SearchCtx {
@@ -1282,5 +1436,63 @@ mod tests {
             .unwrap();
         assert_eq!(trunc.edges_indexed, 1);
         assert!(trunc.truncated_edges);
+    }
+
+    #[test]
+    fn frontier_fallback_finds_chain_beyond_max_edges_noise() {
+        // Fill a low heap with 64 noise pointers (exceeding max_edges=16), while
+        // the real depth-2 chain (`game.exe+8` -> `0x3000` -> `0x4010`) sits
+        // at higher addresses after the noise.
+        let mut noise = Vec::with_capacity(64 * 8);
+        for _ in 0..64 {
+            noise.extend_from_slice(&0x1000u64.to_le_bytes());
+        }
+        let hex = |bs: &[u8]| {
+            bs.iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut heap_mid = vec![0u8; 32];
+        heap_mid[0x10..0x18].copy_from_slice(&0x4000u64.to_le_bytes());
+        let mut static_mod = vec![0u8; 32];
+        static_mod[0x08..0x10].copy_from_slice(&0x3000u64.to_le_bytes());
+        let target_seg = vec![0x2Au8; 32];
+        let json = format!(
+            r#"{{"pointer_size":8,"modules":[{{"name":"game.exe","base":"5000","size":"20"}}],"segments":[
+                {{"address":"1000","protection":"W","bytes":"{}"}},
+                {{"address":"3000","protection":"W","bytes":"{}"}},
+                {{"address":"4000","protection":"W","bytes":"{}"}},
+                {{"address":"5000","protection":"W","bytes":"{}"}}
+            ]}}"#,
+            hex(&noise),
+            hex(&heap_mid),
+            hex(&target_seg),
+            hex(&static_mod),
+        );
+        let img = MemoryImage::parse(json.as_bytes()).unwrap();
+        let result = img
+            .scan_pointers(
+                0x4018,
+                &PointerScanOptions {
+                    max_depth: 2,
+                    max_offset: 0x40,
+                    static_only: true,
+                    max_edges: 16,
+                    ..Default::default()
+                },
+                &Progress::default(),
+            )
+            .unwrap();
+        assert!(!result.truncated_edges);
+        assert!(
+            result.paths.iter().any(|p| {
+                p.module.as_deref() == Some("game.exe")
+                    && p.base_offset == 0x08
+                    && p.offsets == [0x10, 0x18]
+            }),
+            "expected chain not found in {:?}",
+            result.paths
+        );
     }
 }

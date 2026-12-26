@@ -69,7 +69,7 @@ ARCH=x86_64 VERSION="$version" "$tools/appimagetool-x86_64.AppImage" \
     --appimage-extract-and-run -n --runtime-file "$tools/runtime-x86_64" "$app" "$work/$image"
 # Only project sources, synthetic test data, packaging inputs, documentation and the fictional demo.
 {
-    printf '%s\0' Cargo.toml Cargo.lock crates/cheat-star-ptrace/Cargo.toml README.md GUIDE.md GUIDA.md ROADMAP.md pianificazione.md COMPATIBILITY.md RELEASE.md LICENSE .gitignore examples/tour.CT examples/tour.json src/lua/api.lua src/lua/lifecycle.lua src/lua/custom.lua src/lua/streams.lua src/lua/virtual.lua src/lua/timers.lua src/lua/hotkeys.lua src/lua/addresses.lua src/lua/types.lua src/lua/list.lua src/lua/dropdowns.lua src/lua/search.lua \
+    printf '%s\0' Cargo.toml Cargo.lock crates/cheat-star-ptrace/Cargo.toml README.md GUIDE.md GUIDA.md ROADMAP.md pianificazione.md COMPATIBILITY.md RELEASE.md LICENSE .gitignore examples/tour.CT examples/tour.json src/lua/api.lua src/lua/lifecycle.lua src/lua/library.lua src/lua/custom.lua src/lua/streams.lua src/lua/virtual.lua src/lua/timers.lua src/lua/hotkeys.lua src/lua/addresses.lua src/lua/types.lua src/lua/list.lua src/lua/dropdowns.lua src/lua/search.lua \
         packaging/{AppRun,desktop-integration,build.sh,verify.sh,check.sh,desktop-check.sh,x11-check.sh,x11-keys.py,portal-check.sh,chooser.py,windows-check.sh,matrix.py,inputs.txt,notices.py,roadmap.py,cheat-star.{desktop,svg,png}}
     printf '%s\0' tests/fixtures/lifecycle.xml tests/fixtures/local-data.xml tests/fixtures/bytes.xml tests/fixtures/bytes.json tests/fixtures/group.xml tests/fixtures/{score.c,cooperative.xml,layout.xml,records.xml}
     find src tests examples -type f -name '*.rs' -print0

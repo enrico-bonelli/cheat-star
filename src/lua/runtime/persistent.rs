@@ -480,9 +480,16 @@ fn terminal_reason(fatal: &RefCell<Option<Fatal>>, progress: &Progress) -> Optio
 }
 
 type NotifyCallback = Box<dyn FnOnce() + Send>;
+type WakeCallback = Box<dyn Fn() + Send>;
+
+const MAX_AUTO_TIMER_REPORTS: usize = 64;
 
 enum WorkerCmd {
     SetTimeout(Duration),
+    EnableAutoTimers {
+        interval: Duration,
+        wake: WakeCallback,
+    },
     ExecuteEntry {
         index: usize,
         enable: bool,
@@ -514,6 +521,8 @@ pub struct PersistentLiveLua {
     handle: Mutex<Option<JoinHandle<()>>>,
     active_timers: Arc<AtomicUsize>,
     entry_changes: Arc<Mutex<BTreeMap<usize, bool>>>,
+    auto_timer_reports: Arc<Mutex<Vec<LivePulseReport>>>,
+    auto_pulsing: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
     ui_bridge: Option<Arc<dyn UiBridge>>,
     init_output: Vec<String>,
@@ -574,7 +583,11 @@ impl PersistentLiveLua {
         let shutdown_flag = cancel_flag.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
 
         let entry_changes = Arc::new(Mutex::new(BTreeMap::new()));
+        let auto_timer_reports = Arc::new(Mutex::new(Vec::new()));
+        let auto_pulsing = Arc::new(AtomicBool::new(false));
         let worker_changes = Arc::clone(&entry_changes);
+        let worker_auto_reports = Arc::clone(&auto_timer_reports);
+        let worker_auto_pulsing = Arc::clone(&auto_pulsing);
         let worker_timers = Arc::clone(&active_timers);
         let worker_shutdown = Arc::clone(&shutdown_flag);
         let worker_ui = ui_bridge.clone();
@@ -590,6 +603,8 @@ impl PersistentLiveLua {
                     worker_ui,
                     Arc::clone(&worker_timers),
                     worker_changes,
+                    worker_auto_reports,
+                    worker_auto_pulsing,
                     worker_shutdown,
                     worker_profiles,
                     init_tx,
@@ -634,6 +649,8 @@ impl PersistentLiveLua {
             handle: Mutex::new(Some(handle)),
             active_timers,
             entry_changes,
+            auto_timer_reports,
+            auto_pulsing,
             shutdown_flag,
             ui_bridge,
             init_output: init.output,
@@ -678,6 +695,41 @@ impl PersistentLiveLua {
             "Invalid Lua command timeout"
         );
         self.send_cmd(WorkerCmd::SetTimeout(timeout))
+    }
+
+    /// Enable autonomous timer pumping directly on the VM worker thread so
+    /// real-time Lua timers keep firing even when a GUI window is minimized or
+    /// occluded on X11/Wayland. `wake` is called whenever a pulse produces
+    /// updates so visible UIs repaint promptly.
+    pub fn enable_auto_timers(
+        &self,
+        interval: Duration,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<()> {
+        self.send_cmd(WorkerCmd::EnableAutoTimers {
+            interval: interval.max(Duration::from_millis(5)),
+            wake: Box::new(wake),
+        })
+    }
+
+    /// Drain reports produced by autonomous worker-thread timer pulses.
+    pub fn take_auto_timer_reports(&self) -> Vec<LivePulseReport> {
+        std::mem::take(
+            &mut *self
+                .auto_timer_reports
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// True while an autonomous timer pulse is mid-flight or has unread reports.
+    pub fn auto_pulse_pending(&self) -> bool {
+        self.auto_pulsing.load(SeqCst)
+            || !self
+                .auto_timer_reports
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
     }
 
     /// Execute `[ENABLE]` or `[DISABLE]` for `table.entries[index]` synchronously.
@@ -839,8 +891,110 @@ fn prepare_entry_program(
 
     if let Some(source) = entry.script.as_deref() {
         let (blocks, mixed) = Script::lua_blocks(source)?;
+        let shared_only: Vec<super::Block<'_>> = blocks
+            .iter()
+            .copied()
+            .filter(|b| b.phase == Phase::Shared)
+            .collect();
+        let enable_only: Vec<super::Block<'_>> = blocks
+            .iter()
+            .copied()
+            .filter(|b| b.phase == Phase::Enable)
+            .collect();
+        let disable_only: Vec<super::Block<'_>> = blocks
+            .iter()
+            .copied()
+            .filter(|b| b.phase == Phase::Disable)
+            .collect();
         if mixed || blocks.is_empty() {
             actions.set("assembly", source)?;
+        } else if super::should_merge_shared(lua, &shared_only, &enable_only, &disable_only) {
+            let shared_blocks: Vec<(usize, super::Block<'_>)> = blocks
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, b)| b.phase == Phase::Shared)
+                .collect();
+            let enable_blocks: Vec<(usize, super::Block<'_>)> = blocks
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, b)| b.phase == Phase::Enable)
+                .collect();
+            let disable_blocks: Vec<(usize, super::Block<'_>)> = blocks
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, b)| b.phase == Phase::Disable)
+                .collect();
+            let push_separate = |seq: &mlua::Table,
+                                 phase: Phase,
+                                 later: &[(usize, super::Block<'_>)]|
+             -> Result<()> {
+                for &(n, block) in later {
+                    let f = compile(lua, block).map_err(|e| {
+                        anyhow!("{phase:?} block at line {}: {e}", block.first_line)
+                    })?;
+                    ensure!(f.set_environment(env.clone())?, "Missing Lua environment");
+                    let part = lua.create_table()?;
+                    part.set("index", n)?;
+                    part.set("line", block.first_line)?;
+                    part.set(
+                        "label",
+                        format!("{phase:?} block at line {}", block.first_line),
+                    )?;
+                    part.set("run", f)?;
+                    seq.push(part)?;
+                }
+                Ok(())
+            };
+            let push_combined = |seq: &mlua::Table,
+                                 phase: Phase,
+                                 phase_blocks: &[(usize, super::Block<'_>)],
+                                 chunk_count: usize|
+             -> Result<()> {
+                let mut all_blocks: Vec<super::Block<'_>> =
+                    shared_blocks.iter().map(|(_, b)| *b).collect();
+                all_blocks.extend(phase_blocks.iter().map(|(_, b)| *b));
+                let (first_idx, label_phase, label_line) = phase_blocks
+                    .first()
+                    .map(|(i, b)| (*i, phase, b.first_line))
+                    .unwrap_or_else(|| {
+                        (
+                            shared_blocks[0].0,
+                            Phase::Shared,
+                            shared_blocks[0].1.first_line,
+                        )
+                    });
+                let (start_line, combined) = super::join_lua_blocks(&all_blocks);
+                let f = super::compile_named(lua, &combined, format!("={label_phase:?}"))
+                    .map_err(|e| anyhow!("{label_phase:?} block at line {label_line}: {e}"))?;
+                ensure!(f.set_environment(env.clone())?, "Missing Lua environment");
+                let part = lua.create_table()?;
+                part.set("index", first_idx)?;
+                part.set("line", start_line)?;
+                part.set("chunks", chunk_count)?;
+                part.set(
+                    "label",
+                    format!("{label_phase:?} block at line {label_line}"),
+                )?;
+                part.set("run", f)?;
+                seq.push(part)?;
+                Ok(())
+            };
+            let lead = super::leading_blocks(&enable_only);
+            push_combined(
+                &enable_seq,
+                Phase::Enable,
+                &enable_blocks[..lead],
+                shared_blocks.len() + lead,
+            )?;
+            push_separate(&enable_seq, Phase::Enable, &enable_blocks[lead..])?;
+            if !disable_blocks.is_empty() {
+                let lead = super::leading_blocks(&disable_only);
+                push_combined(&disable_seq, Phase::Disable, &disable_blocks[..lead], lead)?;
+                push_separate(&disable_seq, Phase::Disable, &disable_blocks[lead..])?;
+            }
         } else {
             let prepare = |b: super::Block<'_>| -> Result<mlua::Function> {
                 let f = compile(lua, b)
@@ -899,6 +1053,8 @@ fn worker_main(
     ui_bridge: Option<Arc<dyn UiBridge>>,
     active_timers: Arc<AtomicUsize>,
     entry_changes: Arc<Mutex<BTreeMap<usize, bool>>>,
+    auto_timer_reports: Arc<Mutex<Vec<LivePulseReport>>>,
+    auto_pulsing: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
     profiles: LuaProfiles,
     init_tx: mpsc::Sender<Result<InitOutcome>>,
@@ -1238,13 +1394,74 @@ fn worker_main(
 
         // Command loop: shares the same VM, globals, symbols, AddressList, and timers.
         let mut timeout = timeout;
-        while let Ok(cmd) = cmd_rx.recv() {
+        let mut auto_timers: Option<(Duration, WakeCallback)> = None;
+        loop {
             if shutdown_flag.load(SeqCst) {
                 break;
             }
+            let cmd = if let Some((interval, _)) = &auto_timers
+                && active_timers.load(Relaxed) > 0
+            {
+                match cmd_rx.recv_timeout(*interval) {
+                    Ok(cmd) => Some(cmd),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match cmd_rx.recv() {
+                    Ok(cmd) => Some(cmd),
+                    Err(_) => break,
+                }
+            };
+            if shutdown_flag.load(SeqCst) {
+                break;
+            }
+            let Some(cmd) = cmd else {
+                auto_pulsing.store(true, SeqCst);
+                let res = handle_pulse_timers(
+                    &backend,
+                    &pump_fn,
+                    &clear_failure_fn,
+                    &clock_ud,
+                    &offline,
+                    &stack,
+                    &writes,
+                    &copied,
+                    &ui_prompts,
+                    &live_budget,
+                    &fatal,
+                    &progress,
+                    &counters,
+                    &output,
+                    &output_bytes,
+                    &shutdown_flag,
+                    timeout,
+                );
+                if let Ok(report) = res {
+                    let interesting =
+                        report.fired > 0 || !report.output.is_empty() || !report.errors.is_empty();
+                    if interesting {
+                        let mut queue =
+                            auto_timer_reports.lock().unwrap_or_else(|e| e.into_inner());
+                        if queue.len() >= MAX_AUTO_TIMER_REPORTS {
+                            queue.remove(0);
+                        }
+                        queue.push(report);
+                        drop(queue);
+                        if let Some((_, wake)) = &auto_timers {
+                            wake();
+                        }
+                    }
+                }
+                auto_pulsing.store(false, SeqCst);
+                continue;
+            };
             match cmd {
                 WorkerCmd::Shutdown => break,
                 WorkerCmd::SetTimeout(next) => timeout = next,
+                WorkerCmd::EnableAutoTimers { interval, wake } => {
+                    auto_timers = Some((interval, wake));
+                }
                 WorkerCmd::SyncSymbols {
                     symbols,
                     remove,

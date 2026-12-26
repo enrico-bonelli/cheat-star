@@ -1,4 +1,7 @@
-use super::{Block, Phase, Script, compile, vm};
+use super::{
+    Block, Phase, Script, compile, compile_named, join_lua_blocks, leading_blocks,
+    should_merge_shared, vm,
+};
 use crate::compat::{AaPatch, AaResult};
 use crate::{
     Table,
@@ -383,7 +386,7 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
     }
 
     fn aob_scan(&mut self, module: Option<&str>, pattern: &str) -> Result<u64> {
-        self.memory.aob_scan_unique_in(module, pattern)
+        self.memory.aob_scan_first_in(module, pattern)
     }
 
     fn read_bytes(&self, address: u64, len: usize) -> Result<Vec<u8>> {
@@ -746,6 +749,7 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
             phase,
             first_line,
             source,
+            closed_by_asm: false,
         };
         let func = compile(self.lua, block)
             .map_err(|e| anyhow::anyhow!("Embedded Lua line {first_line}: {e}"))?;

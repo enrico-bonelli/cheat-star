@@ -112,7 +112,43 @@ impl Table {
 
     pub(crate) fn inspect_address(&self, index: usize) -> Result<(Watch, Vec<String>)> {
         let entry = self.entries.get(index).context("Missing entry")?;
-        self.compile_watch(index, None, entry.layout.context("Unsupported value type")?)
+        if let Some(layout) = entry.layout {
+            return self.compile_watch(index, None, layout);
+        }
+        if let Some(packed) = entry.packed {
+            return self.compile_packed_watch(index, None, packed);
+        }
+        anyhow::bail!("Unsupported value type")
+    }
+
+    pub(crate) fn compile_packed_watch(
+        &self,
+        index: usize,
+        offline: Option<&Offline>,
+        packed: crate::Packed,
+    ) -> Result<(Watch, Vec<String>)> {
+        let mut compiler = Compiler::new(self, offline);
+        let base = compiler.entry(index, 0)?;
+        let bytes = packed.byte_count()?;
+        if let Base::Literal(location) = base
+            && compiler.steps.is_empty()
+        {
+            ensure!(
+                location.checked_add(bytes as u64).is_some(),
+                "Invalid address range"
+            );
+        }
+        Ok((
+            Watch {
+                base,
+                steps: compiler.steps,
+                kind: crate::scan::Kind::U8,
+                bytes,
+                display: crate::scan::DisplayMode::Standard,
+                packed: Some(packed),
+            },
+            compiler.used,
+        ))
     }
 
     pub(crate) fn compile_watch(
@@ -139,6 +175,7 @@ impl Table {
                 kind: layout.kind,
                 bytes,
                 display: layout.display,
+                packed: None,
             },
             compiler.used,
         ))

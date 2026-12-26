@@ -83,6 +83,7 @@ pub fn tr(s: &str) -> &str {
         "Read-only session" => "Sessione in sola lettura",
         "Running script…" => "Esecuzione script…",
         "Script execution in progress" => "Esecuzione di uno script in corso",
+        "Could not start script worker" => "Impossibile avviare il worker degli script",
         "Script worker stopped unexpectedly" => {
             "Il worker degli script si è interrotto in modo imprevisto"
         }
@@ -531,6 +532,73 @@ pub fn tr(s: &str) -> &str {
         "No entry selected." => "Nessuna voce selezionata.",
         "Edit type & pointer" => "Tipo e puntatore",
         "Remove new entry" => "Rimuovi voce",
+        "Delete entry" => "Elimina voce",
+        "Edit script" => "Modifica script",
+        "Script editor" => "Editor script",
+        "New script" => "Nuovo script",
+        "Create a new Auto Assembler or Lua script entry" => {
+            "Crea una nuova voce script Auto Assembler o Lua"
+        }
+        "Edit Table Lua" => "Modifica Table Lua",
+        "Auto Assemble script" => "Script Auto Assemble",
+        "Script description" => "Descrizione script",
+        "Deactivate this script before applying changes." => {
+            "Disattiva questo script prima di applicare le modifiche."
+        }
+        "AA template" => "Modello AA",
+        "Lua template" => "Modello Lua",
+        "Validate" => "Verifica",
+        "Valid Lua syntax" => "Sintassi Lua valida",
+        "Format" => "Formato",
+        "Standard" => "Standard",
+        "Array of byte" => "Array di byte",
+        "Binary" => "Binario",
+        "Start bit" => "Bit iniziale",
+        "Bit length" => "Lunghezza bit",
+        "Show as binary" => "Mostra in binario",
+        "Pointer" => "Puntatore",
+        "Preset" => "Elenco",
+        "Select option" => "Seleziona opzione",
+        "Choose a value from the dropdown list" => "Scegli un valore dall’elenco a tendina",
+        "Freeze all at this value" => "Blocca tutti su questo valore",
+        "Change values…" => "Modifica valori…",
+        "Freeze selected" => "Blocca selezione",
+        "Unfreeze selected" => "Sblocca selezione",
+        "Watch selected" => "Monitora selezione",
+        "Structure dissect" => "Disseziona struttura",
+        "Dissect structure" => "Disseziona struttura",
+        "Size" => "Dimensione",
+        "Guess types" => "Indovina tipi",
+        "Compare hex address" => "Confronta indirizzo hex",
+        "Add column" => "Aggiungi colonna",
+        "Reading structure…" => "Lettura struttura…",
+        "Actions" => "Azioni",
+        "Added to table" => "Aggiunto alla tabella",
+        "Edit" => "Modifica",
+        "Hotkeys" => "Scorciatoie",
+        "Edit hotkeys" => "Modifica scorciatoie",
+        "Add hotkey" => "Aggiungi scorciatoia",
+        "Press keys… (Esc to cancel)" => "Premi tasti… (Esc per annullare)",
+        "Hotkeys only run while enabled in the live session bar." => {
+            "Le scorciatoie funzionano solo quando abilitate nella barra di sessione."
+        }
+        "No hotkeys configured for this entry." => {
+            "Nessuna scorciatoia configurata per questa voce."
+        }
+        "Enable writes to activate table hotkeys" => {
+            "Abilita le scritture per attivare le scorciatoie della tabella"
+        }
+        "Enable global & in-app table hotkeys for this session" => {
+            "Abilita le scorciatoie globali e in-app della tabella per questa sessione"
+        }
+        "Global (X11)" => "Globali (X11)",
+        "Window only" => "Solo finestra",
+        "(none)" => "(nessuno)",
+        "Toggle Activation" => "Attiva / Disattiva",
+        "Set Value" => "Imposta valore",
+        "Increase Value" => "Incrementa valore",
+        "Decrease Value" => "Decrementa valore",
+        "e.g. 100" => "es. 100",
         "Offsets in table order" => "Offset in ordine di tabella",
         "Revert entry" => "Ripristina voce",
         "Read-only preview • first 8 KiB" => "Anteprima in sola lettura • primi 8 KiB",
@@ -751,6 +819,9 @@ pub fn tr(s: &str) -> &str {
         "Unaligned" => "Non allineata",
         "Check every byte. This may find more results and take longer." => {
             "Controlla ogni byte. Può trovare più risultati e richiedere più tempo."
+        }
+        "Match values that round to the typed decimal precision (Cheat Engine default)" => {
+            "Trova i valori che si arrotondano ai decimali inseriti (predefinito di Cheat Engine)"
         }
         "Case sensitive" => "Distingui maiuscole e minuscole",
         "First scan" => "Prima scansione",

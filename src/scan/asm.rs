@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use iced_x86::{
     BlockEncoder, BlockEncoderOptions, Code, Instruction, InstructionBlock, MemoryOperand, OpKind,
-    Register,
+    Register, RepPrefixKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,6 +35,8 @@ enum RegClass {
     Gpr32,
     Gpr64,
     Xmm,
+    Ymm,
+    St,
     Rip,
 }
 
@@ -44,7 +46,9 @@ enum SizeHint {
     Word,
     Dword,
     Qword,
+    Tbyte,
     Xmmword,
+    Ymmword,
 }
 
 impl SizeHint {
@@ -54,7 +58,9 @@ impl SizeHint {
             Self::Word => 16,
             Self::Dword => 32,
             Self::Qword => 64,
+            Self::Tbyte => 80,
             Self::Xmmword => 128,
+            Self::Ymmword => 256,
         }
     }
 }
@@ -183,6 +189,32 @@ fn parse_register(token: &str, bitness: u32) -> Result<Option<(Register, RegClas
         "xmm13" => (Register::XMM13, RegClass::Xmm, true),
         "xmm14" => (Register::XMM14, RegClass::Xmm, true),
         "xmm15" => (Register::XMM15, RegClass::Xmm, true),
+        // YMM (AVX 256-bit)
+        "ymm0" => (Register::YMM0, RegClass::Ymm, false),
+        "ymm1" => (Register::YMM1, RegClass::Ymm, false),
+        "ymm2" => (Register::YMM2, RegClass::Ymm, false),
+        "ymm3" => (Register::YMM3, RegClass::Ymm, false),
+        "ymm4" => (Register::YMM4, RegClass::Ymm, false),
+        "ymm5" => (Register::YMM5, RegClass::Ymm, false),
+        "ymm6" => (Register::YMM6, RegClass::Ymm, false),
+        "ymm7" => (Register::YMM7, RegClass::Ymm, false),
+        "ymm8" => (Register::YMM8, RegClass::Ymm, true),
+        "ymm9" => (Register::YMM9, RegClass::Ymm, true),
+        "ymm10" => (Register::YMM10, RegClass::Ymm, true),
+        "ymm11" => (Register::YMM11, RegClass::Ymm, true),
+        "ymm12" => (Register::YMM12, RegClass::Ymm, true),
+        "ymm13" => (Register::YMM13, RegClass::Ymm, true),
+        "ymm14" => (Register::YMM14, RegClass::Ymm, true),
+        "ymm15" => (Register::YMM15, RegClass::Ymm, true),
+        // x87 FPU stack
+        "st" | "st0" | "st(0)" => (Register::ST0, RegClass::St, false),
+        "st1" | "st(1)" => (Register::ST1, RegClass::St, false),
+        "st2" | "st(2)" => (Register::ST2, RegClass::St, false),
+        "st3" | "st(3)" => (Register::ST3, RegClass::St, false),
+        "st4" | "st(4)" => (Register::ST4, RegClass::St, false),
+        "st5" | "st(5)" => (Register::ST5, RegClass::St, false),
+        "st6" | "st(6)" => (Register::ST6, RegClass::St, false),
+        "st7" | "st(7)" => (Register::ST7, RegClass::St, false),
         _ => return Ok(None),
     };
     if found.2 && bitness != 64 {
@@ -355,7 +387,9 @@ fn parse_size_hint(prefix: &str) -> Result<Option<SizeHint>> {
         "word" => SizeHint::Word,
         "dword" => SizeHint::Dword,
         "qword" => SizeHint::Qword,
+        "tbyte" | "tword" => SizeHint::Tbyte,
         "xmmword" | "oword" | "dqword" => SizeHint::Xmmword,
+        "ymmword" => SizeHint::Ymmword,
         other => bail!("Unknown memory size specifier '{other}'"),
     };
     match words.len() {
@@ -659,6 +693,67 @@ fn split_operands(rest: &str) -> Vec<&str> {
     out
 }
 
+/// Parse Cheat Engine typed immediate casts such as `(float)100`,
+/// `(float)-1.5`, `(double)2.5`, or `(int)100` (decimal).
+fn parse_typed_cast(raw: &str) -> Result<Option<(i64, bool)>> {
+    let s = raw.trim();
+    if !s.starts_with('(') {
+        return Ok(None);
+    }
+    let Some(close) = s.find(')') else {
+        return Ok(None);
+    };
+    let kind = s[1..close].trim().to_ascii_lowercase();
+    let value = s[close + 1..].trim();
+    match kind.as_str() {
+        "float" => {
+            ensure!(!value.is_empty(), "Missing value after '(float)'");
+            let v: f32 = value
+                .parse()
+                .with_context(|| format!("Invalid float literal '{value}'"))?;
+            Ok(Some((i64::from(v.to_bits()), false)))
+        }
+        "double" => {
+            ensure!(!value.is_empty(), "Missing value after '(double)'");
+            let v: f64 = value
+                .parse()
+                .with_context(|| format!("Invalid double literal '{value}'"))?;
+            Ok(Some((v.to_bits() as i64, true)))
+        }
+        "int" => {
+            ensure!(!value.is_empty(), "Missing value after '(int)'");
+            let v: i64 = value
+                .parse()
+                .with_context(|| format!("Invalid integer literal '{value}'"))?;
+            let is_wide = !(i32::MIN as i64..=u32::MAX as i64).contains(&v);
+            Ok(Some((v, is_wide)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Emit Intel/AMD recommended multi-byte NOPs matching Cheat Engine's `nop N`.
+fn encode_multibyte_nop(mut count: usize) -> Vec<u8> {
+    const TABLE: [&[u8]; 9] = [
+        &[0x90],
+        &[0x66, 0x90],
+        &[0x0F, 0x1F, 0x00],
+        &[0x0F, 0x1F, 0x40, 0x00],
+        &[0x0F, 0x1F, 0x44, 0x00, 0x00],
+        &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+        &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
+        &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ];
+    let mut out = Vec::with_capacity(count);
+    while count > 0 {
+        let chunk = count.min(9);
+        out.extend_from_slice(TABLE[chunk - 1]);
+        count -= chunk;
+    }
+    out
+}
+
 fn parse_operand(
     raw: &str,
     wide: bool,
@@ -682,6 +777,13 @@ fn parse_operand(
             "RIP can only be used inside memory brackets"
         );
         return Ok(Operand::Reg(reg, class));
+    }
+    if let Some((val, is_wide)) = parse_typed_cast(s)? {
+        ensure!(
+            !is_wide || (bitness == 64 && wide),
+            "64-bit typed immediate out of range: {s}"
+        );
+        return Ok(Operand::Imm(val));
     }
     let (val, _) = eval_expr(s, symbols, fallback_labels)?;
     ensure!(
@@ -753,10 +855,28 @@ fn build_instruction(
     let m = mnemonic.to_ascii_lowercase();
     match m.as_str() {
         // --- Zero-operand & control ---
-        "nop" => {
-            ensure!(ops.is_empty(), "'nop' takes no operands");
-            Ok(Instruction::with(Code::Nopd))
-        }
+        "nop" => match ops {
+            [] => Ok(Instruction::with(Code::Nopd)),
+            [Operand::Reg(r, c)] => {
+                let code = match c {
+                    RegClass::Gpr16 => Code::Nop_rm16,
+                    RegClass::Gpr32 => Code::Nop_rm32,
+                    RegClass::Gpr64 => Code::Nop_rm64,
+                    _ => bail!("Invalid register for 'nop'"),
+                };
+                Instruction::with1(code, *r).map_err(iced_err)
+            }
+            [Operand::Mem(spec)] => {
+                let code = match spec.size.unwrap_or(SizeHint::Dword) {
+                    SizeHint::Word => Code::Nop_rm16,
+                    SizeHint::Dword => Code::Nop_rm32,
+                    SizeHint::Qword => Code::Nop_rm64,
+                    _ => bail!("Invalid memory size for 'nop'"),
+                };
+                Instruction::with1(code, mem(spec)?).map_err(iced_err)
+            }
+            _ => bail!("Invalid operands for 'nop'"),
+        },
         "int3" => {
             ensure!(ops.is_empty(), "'int3' takes no operands");
             Ok(Instruction::with(Code::Int3))
@@ -800,6 +920,108 @@ fn build_instruction(
         "cwd" => {
             ensure!(ops.is_empty(), "'cwd' takes no operands");
             Ok(Instruction::with(Code::Cwd))
+        }
+        "cbw" => {
+            ensure!(ops.is_empty(), "'cbw' takes no operands");
+            Ok(Instruction::with(Code::Cbw))
+        }
+        "cwde" => {
+            ensure!(ops.is_empty(), "'cwde' takes no operands");
+            Ok(Instruction::with(Code::Cwde))
+        }
+        "cdqe" => {
+            ensure!(bitness == 64, "'cdqe' requires 64-bit mode");
+            ensure!(ops.is_empty(), "'cdqe' takes no operands");
+            Ok(Instruction::with(Code::Cdqe))
+        }
+        "pushad" | "pusha" => {
+            ensure!(bitness == 32, "'{mnemonic}' requires 32-bit mode");
+            ensure!(ops.is_empty(), "'{mnemonic}' takes no operands");
+            Ok(Instruction::with(Code::Pushad))
+        }
+        "popad" | "popa" => {
+            ensure!(bitness == 32, "'{mnemonic}' requires 32-bit mode");
+            ensure!(ops.is_empty(), "'{mnemonic}' takes no operands");
+            Ok(Instruction::with(Code::Popad))
+        }
+        "lahf" => {
+            ensure!(ops.is_empty(), "'lahf' takes no operands");
+            Ok(Instruction::with(Code::Lahf))
+        }
+        "sahf" => {
+            ensure!(ops.is_empty(), "'sahf' takes no operands");
+            Ok(Instruction::with(Code::Sahf))
+        }
+        "cmc" => {
+            ensure!(ops.is_empty(), "'cmc' takes no operands");
+            Ok(Instruction::with(Code::Cmc))
+        }
+        "cpuid" => {
+            ensure!(ops.is_empty(), "'cpuid' takes no operands");
+            Ok(Instruction::with(Code::Cpuid))
+        }
+        "rdtsc" => {
+            ensure!(ops.is_empty(), "'rdtsc' takes no operands");
+            Ok(Instruction::with(Code::Rdtsc))
+        }
+        "ud2" => {
+            ensure!(ops.is_empty(), "'ud2' takes no operands");
+            Ok(Instruction::with(Code::Ud2))
+        }
+        "mfence" => {
+            ensure!(ops.is_empty(), "'mfence' takes no operands");
+            Ok(Instruction::with(Code::Mfence))
+        }
+        "lfence" => {
+            ensure!(ops.is_empty(), "'lfence' takes no operands");
+            Ok(Instruction::with(Code::Lfence))
+        }
+        "sfence" => {
+            ensure!(ops.is_empty(), "'sfence' takes no operands");
+            Ok(Instruction::with(Code::Sfence))
+        }
+        "movsb" | "movsw" | "movsq" | "stosb" | "stosw" | "stosd" | "stosq" | "lodsb" | "lodsw"
+        | "lodsd" | "lodsq" => {
+            ensure!(ops.is_empty(), "'{mnemonic}' takes no operands");
+            if matches!(m.as_str(), "movsq" | "stosq" | "lodsq") {
+                ensure!(bitness == 64, "'{mnemonic}' requires 64-bit mode");
+            }
+            let rep = RepPrefixKind::None;
+            match m.as_str() {
+                "movsb" => Instruction::with_movsb(bitness, Register::None, rep),
+                "movsw" => Instruction::with_movsw(bitness, Register::None, rep),
+                "movsq" => Instruction::with_movsq(bitness, Register::None, rep),
+                "stosb" => Instruction::with_stosb(bitness, rep),
+                "stosw" => Instruction::with_stosw(bitness, rep),
+                "stosd" => Instruction::with_stosd(bitness, rep),
+                "stosq" => Instruction::with_stosq(bitness, rep),
+                "lodsb" => Instruction::with_lodsb(bitness, Register::None, rep),
+                "lodsw" => Instruction::with_lodsw(bitness, Register::None, rep),
+                "lodsd" => Instruction::with_lodsd(bitness, Register::None, rep),
+                "lodsq" => Instruction::with_lodsq(bitness, Register::None, rep),
+                _ => unreachable!(),
+            }
+            .map_err(iced_err)
+        }
+        "loop" | "loope" | "loopz" | "loopne" | "loopnz" | "jecxz" | "jrcxz" => {
+            ensure!(ops.len() == 1, "'{mnemonic}' expects 1 target operand");
+            let Operand::Imm(target) = ops[0] else {
+                bail!("'{mnemonic}' expects a direct target address or label");
+            };
+            let code = match (m.as_str(), bitness) {
+                ("loop", 32) => Code::Loop_rel8_32_ECX,
+                ("loop", 64) => Code::Loop_rel8_64_RCX,
+                ("loope" | "loopz", 32) => Code::Loope_rel8_32_ECX,
+                ("loope" | "loopz", 64) => Code::Loope_rel8_64_RCX,
+                ("loopne" | "loopnz", 32) => Code::Loopne_rel8_32_ECX,
+                ("loopne" | "loopnz", 64) => Code::Loopne_rel8_64_RCX,
+                ("jecxz", 32) => Code::Jecxz_rel8_32,
+                ("jecxz", 64) => Code::Jecxz_rel8_64,
+                ("jrcxz", 64) => Code::Jrcxz_rel8_64,
+                ("jrcxz", _) => bail!("'jrcxz' requires 64-bit mode"),
+                _ => unreachable!(),
+            };
+            branch(code, target)
         }
         "pushfq" => {
             ensure!(bitness == 64, "'pushfq' requires 64-bit mode");
@@ -1002,6 +1224,10 @@ fn build_instruction(
             Instruction::with2(code, dst, mem(spec)?).map_err(iced_err)
         }
         "xchg" => build_xchg(ops, mem),
+        "xadd" | "cmpxchg" => build_rm_r(&m, ops, mem),
+        "bt" | "bts" | "btr" | "btc" => build_bit_test(&m, ops, mem),
+        "bsf" | "bsr" | "popcnt" | "tzcnt" | "lzcnt" => build_bit_scan(&m, ops, mem),
+        "shld" | "shrd" => build_double_shift(&m, ops, mem),
         "push" => build_push(ops, mem, bitness),
         "pop" => build_pop(ops, mem, bitness),
         "cmove" | "cmovz" | "cmovne" | "cmovnz" | "cmovg" | "cmovnle" | "cmovge" | "cmovnl"
@@ -1021,12 +1247,54 @@ fn build_instruction(
         | "setnge" | "setle" | "setng" | "seta" | "setnbe" | "setae" | "setnb" | "setnc"
         | "setb" | "setnae" | "setc" | "setbe" | "setna" => build_setcc(&m, ops, mem),
 
-        // --- SSE / FP ---
-        "movss" | "movsd" | "movaps" | "movups" | "movd" | "movq" | "addss" | "addsd" | "subss"
-        | "subsd" | "mulss" | "mulsd" | "divss" | "divsd" | "xorps" | "xorpd" | "ucomiss"
-        | "ucomisd" | "comiss" | "comisd" | "cvtsi2ss" | "cvtsi2sd" | "cvttss2si" | "cvttsd2si"
-        | "cvtss2si" | "cvtsd2si" | "cvtss2sd" | "cvtsd2ss" | "minss" | "minsd" | "maxss"
-        | "maxsd" => build_sse(&m, ops, mem),
+        // --- x87 FPU ---
+        "fld" | "fst" | "fstp" | "fild" | "fist" | "fistp" | "fisttp" | "fadd" | "fsub"
+        | "fsubr" | "fmul" | "fdiv" | "fdivr" | "faddp" | "fsubp" | "fsubrp" | "fmulp"
+        | "fdivp" | "fdivrp" | "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr"
+        | "fcom" | "fcomp" | "fcompp" | "fucom" | "fucomp" | "fucompp" | "ficom" | "ficomp"
+        | "fcomi" | "fcomip" | "fucomi" | "fucomip" | "fxch" | "ffree" | "fldz" | "fld1"
+        | "fldpi" | "fldl2t" | "fldl2e" | "fldlg2" | "fldln2" | "fchs" | "fabs" | "fsqrt"
+        | "fsin" | "fcos" | "fsincos" | "fptan" | "fpatan" | "ftst" | "fxam" | "fscale"
+        | "frndint" | "f2xm1" | "fyl2x" | "fyl2xp1" | "fprem" | "fprem1" | "fdecstp"
+        | "fincstp" | "fnop" | "fwait" | "wait" | "finit" | "fninit" | "fclex" | "fnclex"
+        | "fstsw" | "fnstsw" | "fldcw" | "fstcw" | "fnstcw" | "fcmovb" | "fcmove" | "fcmovbe"
+        | "fcmovu" | "fcmovnb" | "fcmovne" | "fcmovnbe" | "fcmovnu" => build_x87(&m, ops, mem),
+
+        // --- SSE / SSE2 / SSE4.1 ---
+        "movsd" if ops.is_empty() => {
+            Instruction::with_movsd(bitness, Register::None, RepPrefixKind::None).map_err(iced_err)
+        }
+        "movss" | "movsd" | "movaps" | "movups" | "movdqa" | "movdqu" | "movlps" | "movhps"
+        | "movlpd" | "movhpd" | "movlhps" | "movhlps" | "movntps" | "movntpd" | "movntdq"
+        | "movd" | "movq" | "addss" | "addsd" | "addps" | "addpd" | "subss" | "subsd" | "subps"
+        | "subpd" | "mulss" | "mulsd" | "mulps" | "mulpd" | "divss" | "divsd" | "divps"
+        | "divpd" | "sqrtss" | "sqrtsd" | "sqrtps" | "sqrtpd" | "rsqrtss" | "rsqrtps" | "rcpss"
+        | "rcpps" | "xorps" | "xorpd" | "andps" | "andpd" | "andnps" | "andnpd" | "orps"
+        | "orpd" | "ucomiss" | "ucomisd" | "comiss" | "comisd" | "cvtsi2ss" | "cvtsi2sd"
+        | "cvttss2si" | "cvttsd2si" | "cvtss2si" | "cvtsd2si" | "cvtss2sd" | "cvtsd2ss"
+        | "cvtps2pd" | "cvtpd2ps" | "cvtdq2ps" | "cvtdq2pd" | "cvtps2dq" | "cvttps2dq"
+        | "cvtpd2dq" | "cvttpd2dq" | "minss" | "minsd" | "minps" | "minpd" | "maxss" | "maxsd"
+        | "maxps" | "maxpd" | "pxor" | "por" | "pand" | "pandn" | "paddb" | "paddw" | "paddd"
+        | "paddq" | "psubb" | "psubw" | "psubd" | "psubq" | "pcmpeqb" | "pcmpeqw" | "pcmpeqd"
+        | "pcmpgtb" | "pcmpgtw" | "pcmpgtd" | "pmullw" | "pmulld" | "pmuludq" | "pminsd"
+        | "pmaxsd" | "pminud" | "pmaxud" | "unpcklps" | "unpckhps" | "unpcklpd" | "unpckhpd"
+        | "punpcklbw" | "punpcklwd" | "punpckldq" | "punpcklqdq" | "shufps" | "shufpd"
+        | "pshufd" | "pshuflw" | "pshufhw" | "roundss" | "roundsd" | "roundps" | "roundpd"
+        | "cmpss" | "cmpsd" | "cmpps" | "cmppd" | "pslld" | "psrld" | "psrad" | "psllq"
+        | "psrlq" | "pslldq" | "psrldq" | "movmskps" | "movmskpd" | "pmovmskb" => {
+            build_sse(&m, ops, mem)
+        }
+
+        // --- AVX / FMA3 ---
+        "vzeroall" => {
+            ensure!(ops.is_empty(), "'vzeroall' takes no operands");
+            Ok(Instruction::with(Code::VEX_Vzeroall))
+        }
+        "vzeroupper" => {
+            ensure!(ops.is_empty(), "'vzeroupper' takes no operands");
+            Ok(Instruction::with(Code::VEX_Vzeroupper))
+        }
+        m if m.starts_with('v') => build_avx(m, ops, mem),
 
         _ => bail!("Unsupported instruction '{mnemonic}'"),
     }
@@ -1101,9 +1369,7 @@ fn build_mov(
             _ => bail!("Invalid destination for 'mov'"),
         },
         (Operand::Mem(spec), Operand::Imm(imm)) => {
-            let sz = spec.size.context(
-                "Memory operand requires explicit size (byte/word/dword/qword) in 'mov'",
-            )?;
+            let sz = spec.size.unwrap_or(SizeHint::Dword);
             match sz {
                 SizeHint::Byte => {
                     ensure!(fits_u8_or_i8(*imm), "8-bit immediate out of range");
@@ -1128,7 +1394,9 @@ fn build_mov(
                     Instruction::with2(Code::Mov_rm64_imm32, mem(spec)?, *imm as i32)
                         .map_err(iced_err)
                 }
-                SizeHint::Xmmword => bail!("'mov' does not accept xmmword immediate"),
+                SizeHint::Tbyte | SizeHint::Xmmword | SizeHint::Ymmword => {
+                    bail!("'mov' does not accept {sz:?} immediate")
+                }
             }
         }
         _ => bail!("Invalid operands for 'mov'"),
@@ -1255,21 +1523,26 @@ fn build_push(
             Instruction::with1(code, mem(spec)?).map_err(iced_err)
         }
         Operand::Imm(imm) => {
-            if fits_i8(*imm) {
+            let val = if bitness == 32 && *imm >= 0 && *imm <= i64::from(u32::MAX) {
+                i64::from((*imm as u32) as i32)
+            } else {
+                *imm
+            };
+            if fits_i8(val) {
                 let code = if bitness == 64 {
                     Code::Pushq_imm8
                 } else {
                     Code::Pushd_imm8
                 };
-                Instruction::with1(code, *imm as i32).map_err(iced_err)
+                Instruction::with1(code, val as i32).map_err(iced_err)
             } else {
-                ensure!(fits_i32(*imm), "'push' immediate must fit in signed 32-bit");
+                ensure!(fits_i32(val), "'push' immediate must fit in signed 32-bit");
                 let code = if bitness == 64 {
                     Code::Pushq_imm32
                 } else {
                     Code::Pushd_imm32
                 };
-                Instruction::with1(code, *imm as i32).map_err(iced_err)
+                Instruction::with1(code, val as i32).map_err(iced_err)
             }
         }
     }
@@ -1656,9 +1929,7 @@ fn build_alu(
             _ => bail!("Invalid register class in '{m}'"),
         },
         (Operand::Mem(spec), Operand::Imm(imm)) => {
-            let sz = spec
-                .size
-                .with_context(|| format!("Memory operand requires explicit size in '{m}'"))?;
+            let sz = spec.size.unwrap_or(SizeHint::Dword);
             match sz {
                 SizeHint::Byte => {
                     ensure!(fits_u8_or_i8(*imm), "8-bit immediate out of range");
@@ -1695,7 +1966,9 @@ fn build_alu(
                         Instruction::with2(c.rm64_imm32, mem(spec)?, *imm as i32).map_err(iced_err)
                     }
                 }
-                SizeHint::Xmmword => bail!("'{m}' does not accept xmmword memory operand"),
+                SizeHint::Tbyte | SizeHint::Xmmword | SizeHint::Ymmword => {
+                    bail!("'{m}' does not accept {sz:?} memory operand")
+                }
             }
         }
         _ => bail!("Invalid operands for '{m}'"),
@@ -1759,9 +2032,7 @@ fn build_test(
             _ => bail!("Invalid register class in 'test'"),
         },
         (Operand::Mem(spec), Operand::Imm(imm)) => {
-            let sz = spec
-                .size
-                .context("Memory operand requires explicit size in 'test'")?;
+            let sz = spec.size.unwrap_or(SizeHint::Dword);
             match sz {
                 SizeHint::Byte => {
                     ensure!(fits_u8_or_i8(*imm), "8-bit immediate out of range");
@@ -1786,7 +2057,9 @@ fn build_test(
                     Instruction::with2(Code::Test_rm64_imm32, mem(spec)?, *imm as i32)
                         .map_err(iced_err)
                 }
-                SizeHint::Xmmword => bail!("'test' does not accept xmmword"),
+                SizeHint::Tbyte | SizeHint::Xmmword | SizeHint::Ymmword => {
+                    bail!("'test' does not accept {sz:?}")
+                }
             }
         }
         _ => bail!("Invalid operands for 'test'"),
@@ -1856,15 +2129,15 @@ fn build_unary(
             Instruction::with1(code, *r).map_err(iced_err)
         }
         Operand::Mem(spec) => {
-            let sz = spec
-                .size
-                .with_context(|| format!("Memory operand requires explicit size in '{m}'"))?;
+            let sz = spec.size.unwrap_or(SizeHint::Dword);
             let code = match sz {
                 SizeHint::Byte => c8,
                 SizeHint::Word => c16,
                 SizeHint::Dword => c32,
                 SizeHint::Qword => c64,
-                SizeHint::Xmmword => bail!("'{m}' does not accept xmmword"),
+                SizeHint::Tbyte | SizeHint::Xmmword | SizeHint::Ymmword => {
+                    bail!("'{m}' does not accept {sz:?}")
+                }
             };
             Instruction::with1(code, mem(spec)?).map_err(iced_err)
         }
@@ -1901,15 +2174,15 @@ fn build_imul(
             Instruction::with1(code, *r).map_err(iced_err)
         }
         [Operand::Mem(spec)] => {
-            let sz = spec
-                .size
-                .context("Memory operand requires explicit size in 'imul'")?;
+            let sz = spec.size.unwrap_or(SizeHint::Dword);
             let code = match sz {
                 SizeHint::Byte => Code::Imul_rm8,
                 SizeHint::Word => Code::Imul_rm16,
                 SizeHint::Dword => Code::Imul_rm32,
                 SizeHint::Qword => Code::Imul_rm64,
-                SizeHint::Xmmword => bail!("'imul' does not accept xmmword"),
+                SizeHint::Tbyte | SizeHint::Xmmword | SizeHint::Ymmword => {
+                    bail!("'imul' does not accept {sz:?}")
+                }
             };
             Instruction::with1(code, mem(spec)?).map_err(iced_err)
         }
@@ -2106,16 +2379,26 @@ fn build_shift(
             Instruction::with2(pick(reg_bits(*dc)?, &ops[1])?, *dst, *imm as u32).map_err(iced_err)
         }
         (Operand::Mem(spec), Operand::Reg(Register::CL, _)) => {
-            let sz = spec
-                .size
-                .with_context(|| format!("Memory operand requires explicit size in '{m}'"))?;
+            let sz = spec.size.unwrap_or(SizeHint::Dword);
+            ensure!(
+                matches!(
+                    sz,
+                    SizeHint::Byte | SizeHint::Word | SizeHint::Dword | SizeHint::Qword
+                ),
+                "'{m}' does not accept {sz:?}"
+            );
             Instruction::with2(pick(sz.bits(), &ops[1])?, mem(spec)?, Register::CL)
                 .map_err(iced_err)
         }
         (Operand::Mem(spec), Operand::Imm(imm)) => {
-            let sz = spec
-                .size
-                .with_context(|| format!("Memory operand requires explicit size in '{m}'"))?;
+            let sz = spec.size.unwrap_or(SizeHint::Dword);
+            ensure!(
+                matches!(
+                    sz,
+                    SizeHint::Byte | SizeHint::Word | SizeHint::Dword | SizeHint::Qword
+                ),
+                "'{m}' does not accept {sz:?}"
+            );
             Instruction::with2(pick(sz.bits(), &ops[1])?, mem(spec)?, *imm as u32).map_err(iced_err)
         }
         _ => bail!("Invalid operands for '{m}'"),
@@ -2154,19 +2437,614 @@ fn build_setcc(
     }
 }
 
-fn build_sse(
+fn build_rm_r(
     m: &str,
     ops: &[Operand],
     mem: impl Fn(&MemSpec) -> Result<MemoryOperand>,
 ) -> Result<Instruction> {
     ensure!(ops.len() == 2, "'{m}' expects 2 operands");
+    let (c8, c16, c32, c64) = match m {
+        "xadd" => (
+            Code::Xadd_rm8_r8,
+            Code::Xadd_rm16_r16,
+            Code::Xadd_rm32_r32,
+            Code::Xadd_rm64_r64,
+        ),
+        "cmpxchg" => (
+            Code::Cmpxchg_rm8_r8,
+            Code::Cmpxchg_rm16_r16,
+            Code::Cmpxchg_rm32_r32,
+            Code::Cmpxchg_rm64_r64,
+        ),
+        _ => unreachable!(),
+    };
+    let pick = |c: RegClass| -> Result<Code> {
+        Ok(match c {
+            RegClass::Gpr8 => c8,
+            RegClass::Gpr16 => c16,
+            RegClass::Gpr32 => c32,
+            RegClass::Gpr64 => c64,
+            _ => bail!("Invalid register class for '{m}'"),
+        })
+    };
+    match (&ops[0], &ops[1]) {
+        (Operand::Reg(d, dc), Operand::Reg(s, sc)) => {
+            ensure!(dc == sc, "Mismatched register sizes in '{m}'");
+            Instruction::with2(pick(*dc)?, *d, *s).map_err(iced_err)
+        }
+        (Operand::Mem(spec), Operand::Reg(s, sc)) => {
+            if let Some(sz) = spec.size {
+                ensure!(sz.bits() == reg_bits(*sc)?, "Memory size mismatch in '{m}'");
+            }
+            Instruction::with2(pick(*sc)?, mem(spec)?, *s).map_err(iced_err)
+        }
+        _ => bail!("Invalid operands for '{m}'"),
+    }
+}
+
+fn build_bit_test(
+    m: &str,
+    ops: &[Operand],
+    mem: impl Fn(&MemSpec) -> Result<MemoryOperand>,
+) -> Result<Instruction> {
+    ensure!(ops.len() == 2, "'{m}' expects 2 operands");
+    let (r16, r32, r64, i16, i32, i64) = match m {
+        "bt" => (
+            Code::Bt_rm16_r16,
+            Code::Bt_rm32_r32,
+            Code::Bt_rm64_r64,
+            Code::Bt_rm16_imm8,
+            Code::Bt_rm32_imm8,
+            Code::Bt_rm64_imm8,
+        ),
+        "bts" => (
+            Code::Bts_rm16_r16,
+            Code::Bts_rm32_r32,
+            Code::Bts_rm64_r64,
+            Code::Bts_rm16_imm8,
+            Code::Bts_rm32_imm8,
+            Code::Bts_rm64_imm8,
+        ),
+        "btr" => (
+            Code::Btr_rm16_r16,
+            Code::Btr_rm32_r32,
+            Code::Btr_rm64_r64,
+            Code::Btr_rm16_imm8,
+            Code::Btr_rm32_imm8,
+            Code::Btr_rm64_imm8,
+        ),
+        "btc" => (
+            Code::Btc_rm16_r16,
+            Code::Btc_rm32_r32,
+            Code::Btc_rm64_r64,
+            Code::Btc_rm16_imm8,
+            Code::Btc_rm32_imm8,
+            Code::Btc_rm64_imm8,
+        ),
+        _ => unreachable!(),
+    };
+    match (&ops[0], &ops[1]) {
+        (Operand::Reg(d, dc), Operand::Reg(s, sc)) => {
+            ensure!(dc == sc, "Mismatched register sizes in '{m}'");
+            let code = match dc {
+                RegClass::Gpr16 => r16,
+                RegClass::Gpr32 => r32,
+                RegClass::Gpr64 => r64,
+                _ => bail!("'{m}' requires 16/32/64-bit register"),
+            };
+            Instruction::with2(code, *d, *s).map_err(iced_err)
+        }
+        (Operand::Mem(spec), Operand::Reg(s, sc)) => {
+            let code = match sc {
+                RegClass::Gpr16 => r16,
+                RegClass::Gpr32 => r32,
+                RegClass::Gpr64 => r64,
+                _ => bail!("'{m}' requires 16/32/64-bit register"),
+            };
+            Instruction::with2(code, mem(spec)?, *s).map_err(iced_err)
+        }
+        (Operand::Reg(d, dc), Operand::Imm(imm)) => {
+            ensure!((0..=255).contains(imm), "'{m}' bit index must be 0..=255");
+            let code = match dc {
+                RegClass::Gpr16 => i16,
+                RegClass::Gpr32 => i32,
+                RegClass::Gpr64 => i64,
+                _ => bail!("'{m}' requires 16/32/64-bit register"),
+            };
+            Instruction::with2(code, *d, *imm as u32).map_err(iced_err)
+        }
+        (Operand::Mem(spec), Operand::Imm(imm)) => {
+            ensure!((0..=255).contains(imm), "'{m}' bit index must be 0..=255");
+            let code = match spec.size.unwrap_or(SizeHint::Dword) {
+                SizeHint::Word => i16,
+                SizeHint::Dword => i32,
+                SizeHint::Qword => i64,
+                _ => bail!("'{m}' memory operand must be word, dword, or qword"),
+            };
+            Instruction::with2(code, mem(spec)?, *imm as u32).map_err(iced_err)
+        }
+        _ => bail!("Invalid operands for '{m}'"),
+    }
+}
+
+fn build_bit_scan(
+    m: &str,
+    ops: &[Operand],
+    mem: impl Fn(&MemSpec) -> Result<MemoryOperand>,
+) -> Result<Instruction> {
+    ensure!(ops.len() == 2, "'{m}' expects 2 operands");
+    let Operand::Reg(dst, dc) = ops[0] else {
+        bail!("'{m}' destination must be a 16/32/64-bit register");
+    };
+    let (c16, c32, c64) = match m {
+        "bsf" => (Code::Bsf_r16_rm16, Code::Bsf_r32_rm32, Code::Bsf_r64_rm64),
+        "bsr" => (Code::Bsr_r16_rm16, Code::Bsr_r32_rm32, Code::Bsr_r64_rm64),
+        "popcnt" => (
+            Code::Popcnt_r16_rm16,
+            Code::Popcnt_r32_rm32,
+            Code::Popcnt_r64_rm64,
+        ),
+        "tzcnt" => (
+            Code::Tzcnt_r16_rm16,
+            Code::Tzcnt_r32_rm32,
+            Code::Tzcnt_r64_rm64,
+        ),
+        "lzcnt" => (
+            Code::Lzcnt_r16_rm16,
+            Code::Lzcnt_r32_rm32,
+            Code::Lzcnt_r64_rm64,
+        ),
+        _ => unreachable!(),
+    };
+    let code = match dc {
+        RegClass::Gpr16 => c16,
+        RegClass::Gpr32 => c32,
+        RegClass::Gpr64 => c64,
+        _ => bail!("'{m}' destination must be a 16/32/64-bit register"),
+    };
+    match &ops[1] {
+        Operand::Reg(src, sc) => {
+            ensure!(*sc == dc, "Mismatched register sizes in '{m}'");
+            Instruction::with2(code, dst, *src).map_err(iced_err)
+        }
+        Operand::Mem(spec) => Instruction::with2(code, dst, mem(spec)?).map_err(iced_err),
+        _ => bail!("Invalid source operand for '{m}'"),
+    }
+}
+
+fn build_double_shift(
+    m: &str,
+    ops: &[Operand],
+    mem: impl Fn(&MemSpec) -> Result<MemoryOperand>,
+) -> Result<Instruction> {
+    ensure!(ops.len() == 3, "'{m}' expects 3 operands");
+    let Operand::Reg(src, sc) = ops[1] else {
+        bail!("'{m}' second operand must be a register");
+    };
+    let (c16_i, c32_i, c64_i, c16_cl, c32_cl, c64_cl) = if m == "shld" {
+        (
+            Code::Shld_rm16_r16_imm8,
+            Code::Shld_rm32_r32_imm8,
+            Code::Shld_rm64_r64_imm8,
+            Code::Shld_rm16_r16_CL,
+            Code::Shld_rm32_r32_CL,
+            Code::Shld_rm64_r64_CL,
+        )
+    } else {
+        (
+            Code::Shrd_rm16_r16_imm8,
+            Code::Shrd_rm32_r32_imm8,
+            Code::Shrd_rm64_r64_imm8,
+            Code::Shrd_rm16_r16_CL,
+            Code::Shrd_rm32_r32_CL,
+            Code::Shrd_rm64_r64_CL,
+        )
+    };
+    let is_cl = matches!(ops[2], Operand::Reg(Register::CL, _));
+    let code = match (sc, is_cl) {
+        (RegClass::Gpr16, false) => c16_i,
+        (RegClass::Gpr32, false) => c32_i,
+        (RegClass::Gpr64, false) => c64_i,
+        (RegClass::Gpr16, true) => c16_cl,
+        (RegClass::Gpr32, true) => c32_cl,
+        (RegClass::Gpr64, true) => c64_cl,
+        _ => bail!("'{m}' requires 16/32/64-bit register"),
+    };
+    match (&ops[0], &ops[2]) {
+        (Operand::Reg(d, dc), Operand::Reg(Register::CL, _)) => {
+            ensure!(*dc == sc, "Mismatched register sizes in '{m}'");
+            Instruction::with3(code, *d, src, Register::CL).map_err(iced_err)
+        }
+        (Operand::Reg(d, dc), Operand::Imm(imm)) if (0..=255).contains(imm) => {
+            ensure!(*dc == sc, "Mismatched register sizes in '{m}'");
+            Instruction::with3(code, *d, src, *imm as u32).map_err(iced_err)
+        }
+        (Operand::Mem(spec), Operand::Reg(Register::CL, _)) => {
+            Instruction::with3(code, mem(spec)?, src, Register::CL).map_err(iced_err)
+        }
+        (Operand::Mem(spec), Operand::Imm(imm)) if (0..=255).contains(imm) => {
+            Instruction::with3(code, mem(spec)?, src, *imm as u32).map_err(iced_err)
+        }
+        _ => bail!("Invalid operands for '{m}'"),
+    }
+}
+
+fn build_x87(
+    m: &str,
+    ops: &[Operand],
+    mem: impl Fn(&MemSpec) -> Result<MemoryOperand>,
+) -> Result<Instruction> {
+    // Zero-operand x87 instructions
+    let zero_op = match m {
+        "fldz" => Some(Code::Fldz),
+        "fld1" => Some(Code::Fld1),
+        "fldpi" => Some(Code::Fldpi),
+        "fldl2t" => Some(Code::Fldl2t),
+        "fldl2e" => Some(Code::Fldl2e),
+        "fldlg2" => Some(Code::Fldlg2),
+        "fldln2" => Some(Code::Fldln2),
+        "fchs" => Some(Code::Fchs),
+        "fabs" => Some(Code::Fabs),
+        "fsqrt" => Some(Code::Fsqrt),
+        "fsin" => Some(Code::Fsin),
+        "fcos" => Some(Code::Fcos),
+        "fsincos" => Some(Code::Fsincos),
+        "fptan" => Some(Code::Fptan),
+        "fpatan" => Some(Code::Fpatan),
+        "ftst" => Some(Code::Ftst),
+        "fxam" => Some(Code::Fxam),
+        "fscale" => Some(Code::Fscale),
+        "frndint" => Some(Code::Frndint),
+        "f2xm1" => Some(Code::F2xm1),
+        "fyl2x" => Some(Code::Fyl2x),
+        "fyl2xp1" => Some(Code::Fyl2xp1),
+        "fprem" => Some(Code::Fprem),
+        "fprem1" => Some(Code::Fprem1),
+        "fdecstp" => Some(Code::Fdecstp),
+        "fincstp" => Some(Code::Fincstp),
+        "fnop" => Some(Code::Fnop),
+        "fwait" | "wait" => Some(Code::Wait),
+        "finit" | "fninit" => Some(Code::Fninit),
+        "fclex" | "fnclex" => Some(Code::Fnclex),
+        "fcompp" => Some(Code::Fcompp),
+        "fucompp" => Some(Code::Fucompp),
+        _ => None,
+    };
+    if let Some(code) = zero_op {
+        ensure!(ops.is_empty(), "'{m}' takes no operands");
+        return Ok(Instruction::with(code));
+    }
+
     match m {
-        "movss" | "movsd" | "movaps" | "movups" => {
+        "fld" | "fst" | "fstp" => {
+            ensure!(ops.len() == 1, "'{m}' expects 1 operand");
+            match &ops[0] {
+                Operand::Reg(r, RegClass::St) => {
+                    let code = match m {
+                        "fld" => Code::Fld_sti,
+                        "fst" => Code::Fst_sti,
+                        _ => Code::Fstp_sti,
+                    };
+                    Instruction::with1(code, *r).map_err(iced_err)
+                }
+                Operand::Mem(spec) => {
+                    let code = match (m, spec.size.unwrap_or(SizeHint::Dword)) {
+                        ("fld", SizeHint::Dword) => Code::Fld_m32fp,
+                        ("fld", SizeHint::Qword) => Code::Fld_m64fp,
+                        ("fld", SizeHint::Tbyte) => Code::Fld_m80fp,
+                        ("fst", SizeHint::Dword) => Code::Fst_m32fp,
+                        ("fst", SizeHint::Qword) => Code::Fst_m64fp,
+                        ("fstp", SizeHint::Dword) => Code::Fstp_m32fp,
+                        ("fstp", SizeHint::Qword) => Code::Fstp_m64fp,
+                        ("fstp", SizeHint::Tbyte) => Code::Fstp_m80fp,
+                        _ => bail!("Invalid memory size for '{m}'"),
+                    };
+                    Instruction::with1(code, mem(spec)?).map_err(iced_err)
+                }
+                _ => bail!("Invalid operand for '{m}'"),
+            }
+        }
+        "fild" | "fist" | "fistp" | "fisttp" => {
+            ensure!(ops.len() == 1, "'{m}' expects 1 memory operand");
+            let Operand::Mem(spec) = &ops[0] else {
+                bail!("'{m}' expects a memory operand");
+            };
+            let code = match (m, spec.size.unwrap_or(SizeHint::Dword)) {
+                ("fild", SizeHint::Word) => Code::Fild_m16int,
+                ("fild", SizeHint::Dword) => Code::Fild_m32int,
+                ("fild", SizeHint::Qword) => Code::Fild_m64int,
+                ("fist", SizeHint::Word) => Code::Fist_m16int,
+                ("fist", SizeHint::Dword) => Code::Fist_m32int,
+                ("fistp", SizeHint::Word) => Code::Fistp_m16int,
+                ("fistp", SizeHint::Dword) => Code::Fistp_m32int,
+                ("fistp", SizeHint::Qword) => Code::Fistp_m64int,
+                ("fisttp", SizeHint::Word) => Code::Fisttp_m16int,
+                ("fisttp", SizeHint::Dword) => Code::Fisttp_m32int,
+                ("fisttp", SizeHint::Qword) => Code::Fisttp_m64int,
+                _ => bail!("Invalid memory size for '{m}'"),
+            };
+            Instruction::with1(code, mem(spec)?).map_err(iced_err)
+        }
+        "fadd" | "fsub" | "fsubr" | "fmul" | "fdiv" | "fdivr" => {
+            let (m32, m64, st0_sti, sti_st0) = match m {
+                "fadd" => (
+                    Code::Fadd_m32fp,
+                    Code::Fadd_m64fp,
+                    Code::Fadd_st0_sti,
+                    Code::Fadd_sti_st0,
+                ),
+                "fsub" => (
+                    Code::Fsub_m32fp,
+                    Code::Fsub_m64fp,
+                    Code::Fsub_st0_sti,
+                    Code::Fsub_sti_st0,
+                ),
+                "fsubr" => (
+                    Code::Fsubr_m32fp,
+                    Code::Fsubr_m64fp,
+                    Code::Fsubr_st0_sti,
+                    Code::Fsubr_sti_st0,
+                ),
+                "fmul" => (
+                    Code::Fmul_m32fp,
+                    Code::Fmul_m64fp,
+                    Code::Fmul_st0_sti,
+                    Code::Fmul_sti_st0,
+                ),
+                "fdiv" => (
+                    Code::Fdiv_m32fp,
+                    Code::Fdiv_m64fp,
+                    Code::Fdiv_st0_sti,
+                    Code::Fdiv_sti_st0,
+                ),
+                "fdivr" => (
+                    Code::Fdivr_m32fp,
+                    Code::Fdivr_m64fp,
+                    Code::Fdivr_st0_sti,
+                    Code::Fdivr_sti_st0,
+                ),
+                _ => unreachable!(),
+            };
+            match ops {
+                [Operand::Mem(spec)] => {
+                    let code = match spec.size.unwrap_or(SizeHint::Dword) {
+                        SizeHint::Dword => m32,
+                        SizeHint::Qword => m64,
+                        _ => bail!("'{m}' memory operand must be dword or qword"),
+                    };
+                    Instruction::with1(code, mem(spec)?).map_err(iced_err)
+                }
+                [Operand::Reg(r, RegClass::St)] => {
+                    Instruction::with2(st0_sti, Register::ST0, *r).map_err(iced_err)
+                }
+                [
+                    Operand::Reg(Register::ST0, RegClass::St),
+                    Operand::Reg(r, RegClass::St),
+                ] => Instruction::with2(st0_sti, Register::ST0, *r).map_err(iced_err),
+                [
+                    Operand::Reg(r, RegClass::St),
+                    Operand::Reg(Register::ST0, RegClass::St),
+                ] => Instruction::with2(sti_st0, *r, Register::ST0).map_err(iced_err),
+                _ => bail!("Invalid operands for '{m}'"),
+            }
+        }
+        "faddp" | "fsubp" | "fsubrp" | "fmulp" | "fdivp" | "fdivrp" => {
+            let code = match m {
+                "faddp" => Code::Faddp_sti_st0,
+                "fsubp" => Code::Fsubp_sti_st0,
+                "fsubrp" => Code::Fsubrp_sti_st0,
+                "fmulp" => Code::Fmulp_sti_st0,
+                "fdivp" => Code::Fdivp_sti_st0,
+                "fdivrp" => Code::Fdivrp_sti_st0,
+                _ => unreachable!(),
+            };
+            match ops {
+                [] => Instruction::with2(code, Register::ST1, Register::ST0).map_err(iced_err),
+                [Operand::Reg(r, RegClass::St)]
+                | [
+                    Operand::Reg(r, RegClass::St),
+                    Operand::Reg(Register::ST0, RegClass::St),
+                ] => Instruction::with2(code, *r, Register::ST0).map_err(iced_err),
+                _ => bail!("Invalid operands for '{m}'"),
+            }
+        }
+        "fiadd" | "fisub" | "fisubr" | "fimul" | "fidiv" | "fidivr" | "ficom" | "ficomp" => {
+            ensure!(ops.len() == 1, "'{m}' expects 1 memory operand");
+            let Operand::Mem(spec) = &ops[0] else {
+                bail!("'{m}' expects a memory operand");
+            };
+            let (m16, m32) = match m {
+                "fiadd" => (Code::Fiadd_m16int, Code::Fiadd_m32int),
+                "fisub" => (Code::Fisub_m16int, Code::Fisub_m32int),
+                "fisubr" => (Code::Fisubr_m16int, Code::Fisubr_m32int),
+                "fimul" => (Code::Fimul_m16int, Code::Fimul_m32int),
+                "fidiv" => (Code::Fidiv_m16int, Code::Fidiv_m32int),
+                "fidivr" => (Code::Fidivr_m16int, Code::Fidivr_m32int),
+                "ficom" => (Code::Ficom_m16int, Code::Ficom_m32int),
+                "ficomp" => (Code::Ficomp_m16int, Code::Ficomp_m32int),
+                _ => unreachable!(),
+            };
+            let code = match spec.size.unwrap_or(SizeHint::Dword) {
+                SizeHint::Word => m16,
+                SizeHint::Dword => m32,
+                _ => bail!("'{m}' memory operand must be word or dword"),
+            };
+            Instruction::with1(code, mem(spec)?).map_err(iced_err)
+        }
+        "fcom" | "fcomp" => {
+            let (m32, m64, sti) = if m == "fcom" {
+                (Code::Fcom_m32fp, Code::Fcom_m64fp, Code::Fcom_st0_sti)
+            } else {
+                (Code::Fcomp_m32fp, Code::Fcomp_m64fp, Code::Fcomp_st0_sti)
+            };
+            match ops {
+                [] => Instruction::with2(sti, Register::ST0, Register::ST1).map_err(iced_err),
+                [Operand::Reg(r, RegClass::St)]
+                | [
+                    Operand::Reg(Register::ST0, RegClass::St),
+                    Operand::Reg(r, RegClass::St),
+                ] => Instruction::with2(sti, Register::ST0, *r).map_err(iced_err),
+                [Operand::Mem(spec)] => {
+                    let code = match spec.size.unwrap_or(SizeHint::Dword) {
+                        SizeHint::Dword => m32,
+                        SizeHint::Qword => m64,
+                        _ => bail!("'{m}' memory operand must be dword or qword"),
+                    };
+                    Instruction::with1(code, mem(spec)?).map_err(iced_err)
+                }
+                _ => bail!("Invalid operands for '{m}'"),
+            }
+        }
+        "fucom" | "fucomp" => {
+            let code = if m == "fucom" {
+                Code::Fucom_st0_sti
+            } else {
+                Code::Fucomp_st0_sti
+            };
+            match ops {
+                [] => Instruction::with2(code, Register::ST0, Register::ST1).map_err(iced_err),
+                [Operand::Reg(r, RegClass::St)]
+                | [
+                    Operand::Reg(Register::ST0, RegClass::St),
+                    Operand::Reg(r, RegClass::St),
+                ] => Instruction::with2(code, Register::ST0, *r).map_err(iced_err),
+                _ => bail!("Invalid operands for '{m}'"),
+            }
+        }
+        "fcomi" | "fcomip" | "fucomi" | "fucomip" | "fcmovb" | "fcmove" | "fcmovbe" | "fcmovu"
+        | "fcmovnb" | "fcmovne" | "fcmovnbe" | "fcmovnu" => {
+            let code = match m {
+                "fcomi" => Code::Fcomi_st0_sti,
+                "fcomip" => Code::Fcomip_st0_sti,
+                "fucomi" => Code::Fucomi_st0_sti,
+                "fucomip" => Code::Fucomip_st0_sti,
+                "fcmovb" => Code::Fcmovb_st0_sti,
+                "fcmove" => Code::Fcmove_st0_sti,
+                "fcmovbe" => Code::Fcmovbe_st0_sti,
+                "fcmovu" => Code::Fcmovu_st0_sti,
+                "fcmovnb" => Code::Fcmovnb_st0_sti,
+                "fcmovne" => Code::Fcmovne_st0_sti,
+                "fcmovnbe" => Code::Fcmovnbe_st0_sti,
+                "fcmovnu" => Code::Fcmovnu_st0_sti,
+                _ => unreachable!(),
+            };
+            match ops {
+                [Operand::Reg(r, RegClass::St)]
+                | [
+                    Operand::Reg(Register::ST0, RegClass::St),
+                    Operand::Reg(r, RegClass::St),
+                ] => Instruction::with2(code, Register::ST0, *r).map_err(iced_err),
+                _ => bail!("Invalid operands for '{m}'"),
+            }
+        }
+        "fxch" => match ops {
+            [] => Instruction::with2(Code::Fxch_st0_sti, Register::ST0, Register::ST1)
+                .map_err(iced_err),
+            [Operand::Reg(r, RegClass::St)]
+            | [
+                Operand::Reg(Register::ST0, RegClass::St),
+                Operand::Reg(r, RegClass::St),
+            ] => Instruction::with2(Code::Fxch_st0_sti, Register::ST0, *r).map_err(iced_err),
+            _ => bail!("Invalid operands for 'fxch'"),
+        },
+        "ffree" => match ops {
+            [Operand::Reg(r, RegClass::St)] => {
+                Instruction::with1(Code::Ffree_sti, *r).map_err(iced_err)
+            }
+            _ => bail!("'ffree' expects an st(i) register"),
+        },
+        "fstsw" | "fnstsw" => match ops {
+            [Operand::Reg(Register::AX, _)] => {
+                Instruction::with1(Code::Fnstsw_AX, Register::AX).map_err(iced_err)
+            }
+            [Operand::Mem(spec)] => {
+                Instruction::with1(Code::Fnstsw_m2byte, mem(spec)?).map_err(iced_err)
+            }
+            _ => bail!("'{m}' expects 'ax' or word memory operand"),
+        },
+        "fldcw" | "fstcw" | "fnstcw" => {
+            ensure!(ops.len() == 1, "'{m}' expects 1 memory operand");
+            let Operand::Mem(spec) = &ops[0] else {
+                bail!("'{m}' expects a memory operand");
+            };
+            let code = if m == "fldcw" {
+                Code::Fldcw_m2byte
+            } else {
+                Code::Fnstcw_m2byte
+            };
+            Instruction::with1(code, mem(spec)?).map_err(iced_err)
+        }
+        _ => bail!("Unsupported x87 instruction '{m}'"),
+    }
+}
+
+fn build_sse(
+    m: &str,
+    ops: &[Operand],
+    mem: impl Fn(&MemSpec) -> Result<MemoryOperand>,
+) -> Result<Instruction> {
+    // 3-operand SSE instructions with imm8
+    if matches!(
+        m,
+        "shufps"
+            | "shufpd"
+            | "pshufd"
+            | "pshuflw"
+            | "pshufhw"
+            | "roundss"
+            | "roundsd"
+            | "roundps"
+            | "roundpd"
+            | "cmpss"
+            | "cmpsd"
+            | "cmpps"
+            | "cmppd"
+    ) {
+        ensure!(ops.len() == 3, "'{m}' expects 3 operands");
+        let Operand::Reg(d, RegClass::Xmm) = ops[0] else {
+            bail!("'{m}' destination must be an xmm register");
+        };
+        let Operand::Imm(imm) = ops[2] else {
+            bail!("'{m}' third operand must be an 8-bit immediate");
+        };
+        ensure!((0..=255).contains(&imm), "'{m}' immediate must be 0..=255");
+        let code = match m {
+            "shufps" => Code::Shufps_xmm_xmmm128_imm8,
+            "shufpd" => Code::Shufpd_xmm_xmmm128_imm8,
+            "pshufd" => Code::Pshufd_xmm_xmmm128_imm8,
+            "pshuflw" => Code::Pshuflw_xmm_xmmm128_imm8,
+            "pshufhw" => Code::Pshufhw_xmm_xmmm128_imm8,
+            "roundss" => Code::Roundss_xmm_xmmm32_imm8,
+            "roundsd" => Code::Roundsd_xmm_xmmm64_imm8,
+            "roundps" => Code::Roundps_xmm_xmmm128_imm8,
+            "roundpd" => Code::Roundpd_xmm_xmmm128_imm8,
+            "cmpss" => Code::Cmpss_xmm_xmmm32_imm8,
+            "cmpsd" => Code::Cmpsd_xmm_xmmm64_imm8,
+            "cmpps" => Code::Cmpps_xmm_xmmm128_imm8,
+            "cmppd" => Code::Cmppd_xmm_xmmm128_imm8,
+            _ => unreachable!(),
+        };
+        return match &ops[1] {
+            Operand::Reg(s, RegClass::Xmm) => {
+                Instruction::with3(code, d, *s, imm as u32).map_err(iced_err)
+            }
+            Operand::Mem(spec) => {
+                Instruction::with3(code, d, mem(spec)?, imm as u32).map_err(iced_err)
+            }
+            _ => bail!("Invalid source operand for '{m}'"),
+        };
+    }
+
+    ensure!(ops.len() == 2, "'{m}' expects 2 operands");
+    match m {
+        "movss" | "movsd" | "movaps" | "movups" | "movdqa" | "movdqu" => {
             let (to_xmm, to_mem) = match m {
                 "movss" => (Code::Movss_xmm_xmmm32, Code::Movss_xmmm32_xmm),
                 "movsd" => (Code::Movsd_xmm_xmmm64, Code::Movsd_xmmm64_xmm),
                 "movaps" => (Code::Movaps_xmm_xmmm128, Code::Movaps_xmmm128_xmm),
                 "movups" => (Code::Movups_xmm_xmmm128, Code::Movups_xmmm128_xmm),
+                "movdqa" => (Code::Movdqa_xmm_xmmm128, Code::Movdqa_xmmm128_xmm),
+                "movdqu" => (Code::Movdqu_xmm_xmmm128, Code::Movdqu_xmmm128_xmm),
                 _ => unreachable!(),
             };
             match (&ops[0], &ops[1]) {
@@ -2178,6 +3056,106 @@ fn build_sse(
                 }
                 (Operand::Mem(spec), Operand::Reg(s, RegClass::Xmm)) => {
                     Instruction::with2(to_mem, mem(spec)?, *s).map_err(iced_err)
+                }
+                _ => bail!("Invalid operands for '{m}'"),
+            }
+        }
+        "movlps" | "movhps" | "movlpd" | "movhpd" => {
+            let (to_xmm, to_mem) = match m {
+                "movlps" => (Code::Movlps_xmm_m64, Code::Movlps_m64_xmm),
+                "movhps" => (Code::Movhps_xmm_m64, Code::Movhps_m64_xmm),
+                "movlpd" => (Code::Movlpd_xmm_m64, Code::Movlpd_m64_xmm),
+                "movhpd" => (Code::Movhpd_xmm_m64, Code::Movhpd_m64_xmm),
+                _ => unreachable!(),
+            };
+            match (&ops[0], &ops[1]) {
+                (Operand::Reg(d, RegClass::Xmm), Operand::Mem(spec)) => {
+                    Instruction::with2(to_xmm, *d, mem(spec)?).map_err(iced_err)
+                }
+                (Operand::Mem(spec), Operand::Reg(s, RegClass::Xmm)) => {
+                    Instruction::with2(to_mem, mem(spec)?, *s).map_err(iced_err)
+                }
+                _ => bail!("Invalid operands for '{m}'"),
+            }
+        }
+        "movlhps" | "movhlps" => {
+            let code = if m == "movlhps" {
+                Code::Movlhps_xmm_xmm
+            } else {
+                Code::Movhlps_xmm_xmm
+            };
+            match (&ops[0], &ops[1]) {
+                (Operand::Reg(d, RegClass::Xmm), Operand::Reg(s, RegClass::Xmm)) => {
+                    Instruction::with2(code, *d, *s).map_err(iced_err)
+                }
+                _ => bail!("'{m}' expects two xmm registers"),
+            }
+        }
+        "movntps" | "movntpd" | "movntdq" => {
+            let code = match m {
+                "movntps" => Code::Movntps_m128_xmm,
+                "movntpd" => Code::Movntpd_m128_xmm,
+                _ => Code::Movntdq_m128_xmm,
+            };
+            match (&ops[0], &ops[1]) {
+                (Operand::Mem(spec), Operand::Reg(s, RegClass::Xmm)) => {
+                    Instruction::with2(code, mem(spec)?, *s).map_err(iced_err)
+                }
+                _ => bail!("'{m}' expects (mem128, xmm)"),
+            }
+        }
+        "movmskps" | "movmskpd" | "pmovmskb" => {
+            let (c32, c64) = match m {
+                "movmskps" => (Code::Movmskps_r32_xmm, Code::Movmskps_r64_xmm),
+                "movmskpd" => (Code::Movmskpd_r32_xmm, Code::Movmskpd_r64_xmm),
+                _ => (Code::Pmovmskb_r32_xmm, Code::Pmovmskb_r64_xmm),
+            };
+            match (&ops[0], &ops[1]) {
+                (Operand::Reg(d, RegClass::Gpr32), Operand::Reg(s, RegClass::Xmm)) => {
+                    Instruction::with2(c32, *d, *s).map_err(iced_err)
+                }
+                (Operand::Reg(d, RegClass::Gpr64), Operand::Reg(s, RegClass::Xmm)) => {
+                    Instruction::with2(c64, *d, *s).map_err(iced_err)
+                }
+                _ => bail!("'{m}' expects (r32/r64, xmm)"),
+            }
+        }
+        "pslld" | "psrld" | "psrad" | "psllq" | "psrlq" | "pslldq" | "psrldq" => {
+            let Operand::Reg(d, RegClass::Xmm) = ops[0] else {
+                bail!("'{m}' destination must be an xmm register");
+            };
+            match &ops[1] {
+                Operand::Imm(imm) if (0..=255).contains(imm) => {
+                    let code = match m {
+                        "pslld" => Code::Pslld_xmm_imm8,
+                        "psrld" => Code::Psrld_xmm_imm8,
+                        "psrad" => Code::Psrad_xmm_imm8,
+                        "psllq" => Code::Psllq_xmm_imm8,
+                        "psrlq" => Code::Psrlq_xmm_imm8,
+                        "pslldq" => Code::Pslldq_xmm_imm8,
+                        _ => Code::Psrldq_xmm_imm8,
+                    };
+                    Instruction::with2(code, d, *imm as u32).map_err(iced_err)
+                }
+                Operand::Reg(s, RegClass::Xmm) if !matches!(m, "pslldq" | "psrldq") => {
+                    let code = match m {
+                        "pslld" => Code::Pslld_xmm_xmmm128,
+                        "psrld" => Code::Psrld_xmm_xmmm128,
+                        "psrad" => Code::Psrad_xmm_xmmm128,
+                        "psllq" => Code::Psllq_xmm_xmmm128,
+                        _ => Code::Psrlq_xmm_xmmm128,
+                    };
+                    Instruction::with2(code, d, *s).map_err(iced_err)
+                }
+                Operand::Mem(spec) if !matches!(m, "pslldq" | "psrldq") => {
+                    let code = match m {
+                        "pslld" => Code::Pslld_xmm_xmmm128,
+                        "psrld" => Code::Psrld_xmm_xmmm128,
+                        "psrad" => Code::Psrad_xmm_xmmm128,
+                        "psllq" => Code::Psllq_xmm_xmmm128,
+                        _ => Code::Psrlq_xmm_xmmm128,
+                    };
+                    Instruction::with2(code, d, mem(spec)?).map_err(iced_err)
                 }
                 _ => bail!("Invalid operands for '{m}'"),
             }
@@ -2269,24 +3247,91 @@ fn build_sse(
             let code = match m {
                 "addss" => Code::Addss_xmm_xmmm32,
                 "addsd" => Code::Addsd_xmm_xmmm64,
+                "addps" => Code::Addps_xmm_xmmm128,
+                "addpd" => Code::Addpd_xmm_xmmm128,
                 "subss" => Code::Subss_xmm_xmmm32,
                 "subsd" => Code::Subsd_xmm_xmmm64,
+                "subps" => Code::Subps_xmm_xmmm128,
+                "subpd" => Code::Subpd_xmm_xmmm128,
                 "mulss" => Code::Mulss_xmm_xmmm32,
                 "mulsd" => Code::Mulsd_xmm_xmmm64,
+                "mulps" => Code::Mulps_xmm_xmmm128,
+                "mulpd" => Code::Mulpd_xmm_xmmm128,
                 "divss" => Code::Divss_xmm_xmmm32,
                 "divsd" => Code::Divsd_xmm_xmmm64,
+                "divps" => Code::Divps_xmm_xmmm128,
+                "divpd" => Code::Divpd_xmm_xmmm128,
+                "sqrtss" => Code::Sqrtss_xmm_xmmm32,
+                "sqrtsd" => Code::Sqrtsd_xmm_xmmm64,
+                "sqrtps" => Code::Sqrtps_xmm_xmmm128,
+                "sqrtpd" => Code::Sqrtpd_xmm_xmmm128,
+                "rsqrtss" => Code::Rsqrtss_xmm_xmmm32,
+                "rsqrtps" => Code::Rsqrtps_xmm_xmmm128,
+                "rcpss" => Code::Rcpss_xmm_xmmm32,
+                "rcpps" => Code::Rcpps_xmm_xmmm128,
                 "xorps" => Code::Xorps_xmm_xmmm128,
                 "xorpd" => Code::Xorpd_xmm_xmmm128,
+                "andps" => Code::Andps_xmm_xmmm128,
+                "andpd" => Code::Andpd_xmm_xmmm128,
+                "andnps" => Code::Andnps_xmm_xmmm128,
+                "andnpd" => Code::Andnpd_xmm_xmmm128,
+                "orps" => Code::Orps_xmm_xmmm128,
+                "orpd" => Code::Orpd_xmm_xmmm128,
                 "ucomiss" => Code::Ucomiss_xmm_xmmm32,
                 "ucomisd" => Code::Ucomisd_xmm_xmmm64,
                 "comiss" => Code::Comiss_xmm_xmmm32,
                 "comisd" => Code::Comisd_xmm_xmmm64,
                 "cvtss2sd" => Code::Cvtss2sd_xmm_xmmm32,
                 "cvtsd2ss" => Code::Cvtsd2ss_xmm_xmmm64,
+                "cvtps2pd" => Code::Cvtps2pd_xmm_xmmm64,
+                "cvtpd2ps" => Code::Cvtpd2ps_xmm_xmmm128,
+                "cvtdq2ps" => Code::Cvtdq2ps_xmm_xmmm128,
+                "cvtdq2pd" => Code::Cvtdq2pd_xmm_xmmm64,
+                "cvtps2dq" => Code::Cvtps2dq_xmm_xmmm128,
+                "cvttps2dq" => Code::Cvttps2dq_xmm_xmmm128,
+                "cvtpd2dq" => Code::Cvtpd2dq_xmm_xmmm128,
+                "cvttpd2dq" => Code::Cvttpd2dq_xmm_xmmm128,
                 "minss" => Code::Minss_xmm_xmmm32,
                 "minsd" => Code::Minsd_xmm_xmmm64,
+                "minps" => Code::Minps_xmm_xmmm128,
+                "minpd" => Code::Minpd_xmm_xmmm128,
                 "maxss" => Code::Maxss_xmm_xmmm32,
                 "maxsd" => Code::Maxsd_xmm_xmmm64,
+                "maxps" => Code::Maxps_xmm_xmmm128,
+                "maxpd" => Code::Maxpd_xmm_xmmm128,
+                "pxor" => Code::Pxor_xmm_xmmm128,
+                "por" => Code::Por_xmm_xmmm128,
+                "pand" => Code::Pand_xmm_xmmm128,
+                "pandn" => Code::Pandn_xmm_xmmm128,
+                "paddb" => Code::Paddb_xmm_xmmm128,
+                "paddw" => Code::Paddw_xmm_xmmm128,
+                "paddd" => Code::Paddd_xmm_xmmm128,
+                "paddq" => Code::Paddq_xmm_xmmm128,
+                "psubb" => Code::Psubb_xmm_xmmm128,
+                "psubw" => Code::Psubw_xmm_xmmm128,
+                "psubd" => Code::Psubd_xmm_xmmm128,
+                "psubq" => Code::Psubq_xmm_xmmm128,
+                "pcmpeqb" => Code::Pcmpeqb_xmm_xmmm128,
+                "pcmpeqw" => Code::Pcmpeqw_xmm_xmmm128,
+                "pcmpeqd" => Code::Pcmpeqd_xmm_xmmm128,
+                "pcmpgtb" => Code::Pcmpgtb_xmm_xmmm128,
+                "pcmpgtw" => Code::Pcmpgtw_xmm_xmmm128,
+                "pcmpgtd" => Code::Pcmpgtd_xmm_xmmm128,
+                "pmullw" => Code::Pmullw_xmm_xmmm128,
+                "pmulld" => Code::Pmulld_xmm_xmmm128,
+                "pmuludq" => Code::Pmuludq_xmm_xmmm128,
+                "pminsd" => Code::Pminsd_xmm_xmmm128,
+                "pmaxsd" => Code::Pmaxsd_xmm_xmmm128,
+                "pminud" => Code::Pminud_xmm_xmmm128,
+                "pmaxud" => Code::Pmaxud_xmm_xmmm128,
+                "unpcklps" => Code::Unpcklps_xmm_xmmm128,
+                "unpckhps" => Code::Unpckhps_xmm_xmmm128,
+                "unpcklpd" => Code::Unpcklpd_xmm_xmmm128,
+                "unpckhpd" => Code::Unpckhpd_xmm_xmmm128,
+                "punpcklbw" => Code::Punpcklbw_xmm_xmmm128,
+                "punpcklwd" => Code::Punpcklwd_xmm_xmmm128,
+                "punpckldq" => Code::Punpckldq_xmm_xmmm128,
+                "punpcklqdq" => Code::Punpcklqdq_xmm_xmmm128,
                 _ => unreachable!(),
             };
             let Operand::Reg(d, RegClass::Xmm) = ops[0] else {
@@ -2298,6 +3343,630 @@ fn build_sse(
                 _ => bail!("Invalid source operand for '{m}'"),
             }
         }
+    }
+}
+
+fn build_avx(
+    m: &str,
+    ops: &[Operand],
+    mem: impl Fn(&MemSpec) -> Result<MemoryOperand>,
+) -> Result<Instruction> {
+    match m {
+        "vmovss" | "vmovsd" => {
+            let (r_m, m_r, r_r_r) = if m == "vmovss" {
+                (
+                    Code::VEX_Vmovss_xmm_m32,
+                    Code::VEX_Vmovss_m32_xmm,
+                    Code::VEX_Vmovss_xmm_xmm_xmm,
+                )
+            } else {
+                (
+                    Code::VEX_Vmovsd_xmm_m64,
+                    Code::VEX_Vmovsd_m64_xmm,
+                    Code::VEX_Vmovsd_xmm_xmm_xmm,
+                )
+            };
+            match ops {
+                [Operand::Reg(d, RegClass::Xmm), Operand::Mem(spec)] => {
+                    Instruction::with2(r_m, *d, mem(spec)?).map_err(iced_err)
+                }
+                [Operand::Mem(spec), Operand::Reg(s, RegClass::Xmm)] => {
+                    Instruction::with2(m_r, mem(spec)?, *s).map_err(iced_err)
+                }
+                [
+                    Operand::Reg(d, RegClass::Xmm),
+                    Operand::Reg(s, RegClass::Xmm),
+                ] => Instruction::with3(r_r_r, *d, *d, *s).map_err(iced_err),
+                [
+                    Operand::Reg(d, RegClass::Xmm),
+                    Operand::Reg(s1, RegClass::Xmm),
+                    Operand::Reg(s2, RegClass::Xmm),
+                ] => Instruction::with3(r_r_r, *d, *s1, *s2).map_err(iced_err),
+                _ => bail!("Invalid operands for '{m}'"),
+            }
+        }
+        "vmovaps" | "vmovups" | "vmovdqa" | "vmovdqu" => {
+            ensure!(ops.len() == 2, "'{m}' expects 2 operands");
+            let (x_xm, xm_x, y_ym, ym_y) = match m {
+                "vmovaps" => (
+                    Code::VEX_Vmovaps_xmm_xmmm128,
+                    Code::VEX_Vmovaps_xmmm128_xmm,
+                    Code::VEX_Vmovaps_ymm_ymmm256,
+                    Code::VEX_Vmovaps_ymmm256_ymm,
+                ),
+                "vmovups" => (
+                    Code::VEX_Vmovups_xmm_xmmm128,
+                    Code::VEX_Vmovups_xmmm128_xmm,
+                    Code::VEX_Vmovups_ymm_ymmm256,
+                    Code::VEX_Vmovups_ymmm256_ymm,
+                ),
+                "vmovdqa" => (
+                    Code::VEX_Vmovdqa_xmm_xmmm128,
+                    Code::VEX_Vmovdqa_xmmm128_xmm,
+                    Code::VEX_Vmovdqa_ymm_ymmm256,
+                    Code::VEX_Vmovdqa_ymmm256_ymm,
+                ),
+                _ => (
+                    Code::VEX_Vmovdqu_xmm_xmmm128,
+                    Code::VEX_Vmovdqu_xmmm128_xmm,
+                    Code::VEX_Vmovdqu_ymm_ymmm256,
+                    Code::VEX_Vmovdqu_ymmm256_ymm,
+                ),
+            };
+            match (&ops[0], &ops[1]) {
+                (Operand::Reg(d, RegClass::Xmm), Operand::Reg(s, RegClass::Xmm)) => {
+                    Instruction::with2(x_xm, *d, *s).map_err(iced_err)
+                }
+                (Operand::Reg(d, RegClass::Xmm), Operand::Mem(spec)) => {
+                    Instruction::with2(x_xm, *d, mem(spec)?).map_err(iced_err)
+                }
+                (Operand::Mem(spec), Operand::Reg(s, RegClass::Xmm)) => {
+                    Instruction::with2(xm_x, mem(spec)?, *s).map_err(iced_err)
+                }
+                (Operand::Reg(d, RegClass::Ymm), Operand::Reg(s, RegClass::Ymm)) => {
+                    Instruction::with2(y_ym, *d, *s).map_err(iced_err)
+                }
+                (Operand::Reg(d, RegClass::Ymm), Operand::Mem(spec)) => {
+                    Instruction::with2(y_ym, *d, mem(spec)?).map_err(iced_err)
+                }
+                (Operand::Mem(spec), Operand::Reg(s, RegClass::Ymm)) => {
+                    Instruction::with2(ym_y, mem(spec)?, *s).map_err(iced_err)
+                }
+                _ => bail!("Invalid operands for '{m}'"),
+            }
+        }
+        "vmovd" => match ops {
+            [
+                Operand::Reg(d, RegClass::Xmm),
+                Operand::Reg(s, RegClass::Gpr32),
+            ] => Instruction::with2(Code::VEX_Vmovd_xmm_rm32, *d, *s).map_err(iced_err),
+            [Operand::Reg(d, RegClass::Xmm), Operand::Mem(spec)] => {
+                Instruction::with2(Code::VEX_Vmovd_xmm_rm32, *d, mem(spec)?).map_err(iced_err)
+            }
+            [
+                Operand::Reg(d, RegClass::Gpr32),
+                Operand::Reg(s, RegClass::Xmm),
+            ] => Instruction::with2(Code::VEX_Vmovd_rm32_xmm, *d, *s).map_err(iced_err),
+            [Operand::Mem(spec), Operand::Reg(s, RegClass::Xmm)] => {
+                Instruction::with2(Code::VEX_Vmovd_rm32_xmm, mem(spec)?, *s).map_err(iced_err)
+            }
+            _ => bail!("Invalid operands for 'vmovd'"),
+        },
+        "vmovq" => match ops {
+            [
+                Operand::Reg(d, RegClass::Xmm),
+                Operand::Reg(s, RegClass::Xmm),
+            ] => Instruction::with2(Code::VEX_Vmovq_xmm_xmmm64, *d, *s).map_err(iced_err),
+            [
+                Operand::Reg(d, RegClass::Xmm),
+                Operand::Reg(s, RegClass::Gpr64),
+            ] => Instruction::with2(Code::VEX_Vmovq_xmm_rm64, *d, *s).map_err(iced_err),
+            [
+                Operand::Reg(d, RegClass::Gpr64),
+                Operand::Reg(s, RegClass::Xmm),
+            ] => Instruction::with2(Code::VEX_Vmovq_rm64_xmm, *d, *s).map_err(iced_err),
+            [Operand::Reg(d, RegClass::Xmm), Operand::Mem(spec)] => {
+                Instruction::with2(Code::VEX_Vmovq_xmm_xmmm64, *d, mem(spec)?).map_err(iced_err)
+            }
+            [Operand::Mem(spec), Operand::Reg(s, RegClass::Xmm)] => {
+                Instruction::with2(Code::VEX_Vmovq_xmmm64_xmm, mem(spec)?, *s).map_err(iced_err)
+            }
+            _ => bail!("Invalid operands for 'vmovq'"),
+        },
+        "vucomiss" | "vucomisd" | "vcomiss" | "vcomisd" => {
+            ensure!(ops.len() == 2, "'{m}' expects 2 operands");
+            let code = match m {
+                "vucomiss" => Code::VEX_Vucomiss_xmm_xmmm32,
+                "vucomisd" => Code::VEX_Vucomisd_xmm_xmmm64,
+                "vcomiss" => Code::VEX_Vcomiss_xmm_xmmm32,
+                _ => Code::VEX_Vcomisd_xmm_xmmm64,
+            };
+            let Operand::Reg(d, RegClass::Xmm) = ops[0] else {
+                bail!("'{m}' first operand must be an xmm register");
+            };
+            match &ops[1] {
+                Operand::Reg(s, RegClass::Xmm) => Instruction::with2(code, d, *s).map_err(iced_err),
+                Operand::Mem(spec) => Instruction::with2(code, d, mem(spec)?).map_err(iced_err),
+                _ => bail!("Invalid operands for '{m}'"),
+            }
+        }
+        "vcvttss2si" | "vcvttsd2si" | "vcvtss2si" | "vcvtsd2si" => {
+            ensure!(ops.len() == 2, "'{m}' expects 2 operands");
+            let (c32, c64) = match m {
+                "vcvttss2si" => (
+                    Code::VEX_Vcvttss2si_r32_xmmm32,
+                    Code::VEX_Vcvttss2si_r64_xmmm32,
+                ),
+                "vcvttsd2si" => (
+                    Code::VEX_Vcvttsd2si_r32_xmmm64,
+                    Code::VEX_Vcvttsd2si_r64_xmmm64,
+                ),
+                "vcvtss2si" => (
+                    Code::VEX_Vcvtss2si_r32_xmmm32,
+                    Code::VEX_Vcvtss2si_r64_xmmm32,
+                ),
+                _ => (
+                    Code::VEX_Vcvtsd2si_r32_xmmm64,
+                    Code::VEX_Vcvtsd2si_r64_xmmm64,
+                ),
+            };
+            let (d, code) = match ops[0] {
+                Operand::Reg(d, RegClass::Gpr32) => (d, c32),
+                Operand::Reg(d, RegClass::Gpr64) => (d, c64),
+                _ => bail!("'{m}' destination must be r32 or r64"),
+            };
+            match &ops[1] {
+                Operand::Reg(s, RegClass::Xmm) => Instruction::with2(code, d, *s).map_err(iced_err),
+                Operand::Mem(spec) => Instruction::with2(code, d, mem(spec)?).map_err(iced_err),
+                _ => bail!("Invalid source operand for '{m}'"),
+            }
+        }
+        "vcvtsi2ss" | "vcvtsi2sd" => {
+            ensure!(ops.len() == 3, "'{m}' expects 3 operands");
+            let (c32, c64) = if m == "vcvtsi2ss" {
+                (
+                    Code::VEX_Vcvtsi2ss_xmm_xmm_rm32,
+                    Code::VEX_Vcvtsi2ss_xmm_xmm_rm64,
+                )
+            } else {
+                (
+                    Code::VEX_Vcvtsi2sd_xmm_xmm_rm32,
+                    Code::VEX_Vcvtsi2sd_xmm_xmm_rm64,
+                )
+            };
+            let (Operand::Reg(d, RegClass::Xmm), Operand::Reg(s1, RegClass::Xmm)) =
+                (&ops[0], &ops[1])
+            else {
+                bail!("'{m}' first two operands must be xmm registers");
+            };
+            match &ops[2] {
+                Operand::Reg(s2, RegClass::Gpr32) => {
+                    Instruction::with3(c32, *d, *s1, *s2).map_err(iced_err)
+                }
+                Operand::Reg(s2, RegClass::Gpr64) => {
+                    Instruction::with3(c64, *d, *s1, *s2).map_err(iced_err)
+                }
+                Operand::Mem(spec) => {
+                    let code = match spec.size {
+                        Some(SizeHint::Qword) => c64,
+                        Some(SizeHint::Dword) | None => c32,
+                        _ => bail!("'{m}' memory source must be dword or qword"),
+                    };
+                    Instruction::with3(code, *d, *s1, mem(spec)?).map_err(iced_err)
+                }
+                _ => bail!("Invalid third operand for '{m}'"),
+            }
+        }
+        "vbroadcastss" => match ops {
+            [
+                Operand::Reg(d, RegClass::Xmm),
+                Operand::Reg(s, RegClass::Xmm),
+            ] => Instruction::with2(Code::VEX_Vbroadcastss_xmm_xmm, *d, *s).map_err(iced_err),
+            [Operand::Reg(d, RegClass::Xmm), Operand::Mem(spec)] => {
+                Instruction::with2(Code::VEX_Vbroadcastss_xmm_m32, *d, mem(spec)?).map_err(iced_err)
+            }
+            [
+                Operand::Reg(d, RegClass::Ymm),
+                Operand::Reg(s, RegClass::Xmm),
+            ] => Instruction::with2(Code::VEX_Vbroadcastss_ymm_xmm, *d, *s).map_err(iced_err),
+            [Operand::Reg(d, RegClass::Ymm), Operand::Mem(spec)] => {
+                Instruction::with2(Code::VEX_Vbroadcastss_ymm_m32, *d, mem(spec)?).map_err(iced_err)
+            }
+            _ => bail!("Invalid operands for 'vbroadcastss'"),
+        },
+        "vbroadcastsd" => match ops {
+            [
+                Operand::Reg(d, RegClass::Ymm),
+                Operand::Reg(s, RegClass::Xmm),
+            ] => Instruction::with2(Code::VEX_Vbroadcastsd_ymm_xmm, *d, *s).map_err(iced_err),
+            [Operand::Reg(d, RegClass::Ymm), Operand::Mem(spec)] => {
+                Instruction::with2(Code::VEX_Vbroadcastsd_ymm_m64, *d, mem(spec)?).map_err(iced_err)
+            }
+            _ => bail!("Invalid operands for 'vbroadcastsd'"),
+        },
+        // 2-op packed unary AVX (xmm or ymm)
+        "vsqrtps" | "vsqrtpd" | "vrsqrtps" | "vrcpps" | "vcvtdq2ps" | "vcvtps2dq"
+        | "vcvttps2dq" => {
+            ensure!(ops.len() == 2, "'{m}' expects 2 operands");
+            let (cx, cy) = match m {
+                "vsqrtps" => (Code::VEX_Vsqrtps_xmm_xmmm128, Code::VEX_Vsqrtps_ymm_ymmm256),
+                "vsqrtpd" => (Code::VEX_Vsqrtpd_xmm_xmmm128, Code::VEX_Vsqrtpd_ymm_ymmm256),
+                "vrsqrtps" => (
+                    Code::VEX_Vrsqrtps_xmm_xmmm128,
+                    Code::VEX_Vrsqrtps_ymm_ymmm256,
+                ),
+                "vrcpps" => (Code::VEX_Vrcpps_xmm_xmmm128, Code::VEX_Vrcpps_ymm_ymmm256),
+                "vcvtdq2ps" => (
+                    Code::VEX_Vcvtdq2ps_xmm_xmmm128,
+                    Code::VEX_Vcvtdq2ps_ymm_ymmm256,
+                ),
+                "vcvtps2dq" => (
+                    Code::VEX_Vcvtps2dq_xmm_xmmm128,
+                    Code::VEX_Vcvtps2dq_ymm_ymmm256,
+                ),
+                _ => (
+                    Code::VEX_Vcvttps2dq_xmm_xmmm128,
+                    Code::VEX_Vcvttps2dq_ymm_ymmm256,
+                ),
+            };
+            match (&ops[0], &ops[1]) {
+                (Operand::Reg(d, RegClass::Xmm), Operand::Reg(s, RegClass::Xmm)) => {
+                    Instruction::with2(cx, *d, *s).map_err(iced_err)
+                }
+                (Operand::Reg(d, RegClass::Xmm), Operand::Mem(spec)) => {
+                    Instruction::with2(cx, *d, mem(spec)?).map_err(iced_err)
+                }
+                (Operand::Reg(d, RegClass::Ymm), Operand::Reg(s, RegClass::Ymm)) => {
+                    Instruction::with2(cy, *d, *s).map_err(iced_err)
+                }
+                (Operand::Reg(d, RegClass::Ymm), Operand::Mem(spec)) => {
+                    Instruction::with2(cy, *d, mem(spec)?).map_err(iced_err)
+                }
+                _ => bail!("Invalid operands for '{m}'"),
+            }
+        }
+        // 3-op scalar AVX (`xmm, xmm, xmm/mem`)
+        "vaddss" | "vaddsd" | "vsubss" | "vsubsd" | "vmulss" | "vmulsd" | "vdivss" | "vdivsd"
+        | "vsqrtss" | "vsqrtsd" | "vrsqrtss" | "vrcpss" | "vminss" | "vminsd" | "vmaxss"
+        | "vmaxsd" | "vcvtss2sd" | "vcvtsd2ss" | "vfmadd132ss" | "vfmadd213ss" | "vfmadd231ss"
+        | "vfmadd132sd" | "vfmadd213sd" | "vfmadd231sd" | "vfmsub132ss" | "vfmsub213ss"
+        | "vfmsub231ss" | "vfmsub132sd" | "vfmsub213sd" | "vfmsub231sd" | "vfnmadd132ss"
+        | "vfnmadd213ss" | "vfnmadd231ss" | "vfnmadd132sd" | "vfnmadd213sd" | "vfnmadd231sd" => {
+            ensure!(ops.len() == 3, "'{m}' expects 3 operands");
+            let code = match m {
+                "vaddss" => Code::VEX_Vaddss_xmm_xmm_xmmm32,
+                "vaddsd" => Code::VEX_Vaddsd_xmm_xmm_xmmm64,
+                "vsubss" => Code::VEX_Vsubss_xmm_xmm_xmmm32,
+                "vsubsd" => Code::VEX_Vsubsd_xmm_xmm_xmmm64,
+                "vmulss" => Code::VEX_Vmulss_xmm_xmm_xmmm32,
+                "vmulsd" => Code::VEX_Vmulsd_xmm_xmm_xmmm64,
+                "vdivss" => Code::VEX_Vdivss_xmm_xmm_xmmm32,
+                "vdivsd" => Code::VEX_Vdivsd_xmm_xmm_xmmm64,
+                "vsqrtss" => Code::VEX_Vsqrtss_xmm_xmm_xmmm32,
+                "vsqrtsd" => Code::VEX_Vsqrtsd_xmm_xmm_xmmm64,
+                "vrsqrtss" => Code::VEX_Vrsqrtss_xmm_xmm_xmmm32,
+                "vrcpss" => Code::VEX_Vrcpss_xmm_xmm_xmmm32,
+                "vminss" => Code::VEX_Vminss_xmm_xmm_xmmm32,
+                "vminsd" => Code::VEX_Vminsd_xmm_xmm_xmmm64,
+                "vmaxss" => Code::VEX_Vmaxss_xmm_xmm_xmmm32,
+                "vmaxsd" => Code::VEX_Vmaxsd_xmm_xmm_xmmm64,
+                "vcvtss2sd" => Code::VEX_Vcvtss2sd_xmm_xmm_xmmm32,
+                "vcvtsd2ss" => Code::VEX_Vcvtsd2ss_xmm_xmm_xmmm64,
+                "vfmadd132ss" => Code::VEX_Vfmadd132ss_xmm_xmm_xmmm32,
+                "vfmadd213ss" => Code::VEX_Vfmadd213ss_xmm_xmm_xmmm32,
+                "vfmadd231ss" => Code::VEX_Vfmadd231ss_xmm_xmm_xmmm32,
+                "vfmadd132sd" => Code::VEX_Vfmadd132sd_xmm_xmm_xmmm64,
+                "vfmadd213sd" => Code::VEX_Vfmadd213sd_xmm_xmm_xmmm64,
+                "vfmadd231sd" => Code::VEX_Vfmadd231sd_xmm_xmm_xmmm64,
+                "vfmsub132ss" => Code::VEX_Vfmsub132ss_xmm_xmm_xmmm32,
+                "vfmsub213ss" => Code::VEX_Vfmsub213ss_xmm_xmm_xmmm32,
+                "vfmsub231ss" => Code::VEX_Vfmsub231ss_xmm_xmm_xmmm32,
+                "vfmsub132sd" => Code::VEX_Vfmsub132sd_xmm_xmm_xmmm64,
+                "vfmsub213sd" => Code::VEX_Vfmsub213sd_xmm_xmm_xmmm64,
+                "vfmsub231sd" => Code::VEX_Vfmsub231sd_xmm_xmm_xmmm64,
+                "vfnmadd132ss" => Code::VEX_Vfnmadd132ss_xmm_xmm_xmmm32,
+                "vfnmadd213ss" => Code::VEX_Vfnmadd213ss_xmm_xmm_xmmm32,
+                "vfnmadd231ss" => Code::VEX_Vfnmadd231ss_xmm_xmm_xmmm32,
+                "vfnmadd132sd" => Code::VEX_Vfnmadd132sd_xmm_xmm_xmmm64,
+                "vfnmadd213sd" => Code::VEX_Vfnmadd213sd_xmm_xmm_xmmm64,
+                _ => Code::VEX_Vfnmadd231sd_xmm_xmm_xmmm64,
+            };
+            let (Operand::Reg(d, RegClass::Xmm), Operand::Reg(s1, RegClass::Xmm)) =
+                (&ops[0], &ops[1])
+            else {
+                bail!("'{m}' first two operands must be xmm registers");
+            };
+            match &ops[2] {
+                Operand::Reg(s2, RegClass::Xmm) => {
+                    Instruction::with3(code, *d, *s1, *s2).map_err(iced_err)
+                }
+                Operand::Mem(spec) => {
+                    Instruction::with3(code, *d, *s1, mem(spec)?).map_err(iced_err)
+                }
+                _ => bail!("Invalid third operand for '{m}'"),
+            }
+        }
+        // 3-op packed AVX/FMA (`xmm, xmm, xmm/m128` or `ymm, ymm, ymm/m256`)
+        "vaddps" | "vaddpd" | "vsubps" | "vsubpd" | "vmulps" | "vmulpd" | "vdivps" | "vdivpd"
+        | "vminps" | "vminpd" | "vmaxps" | "vmaxpd" | "vxorps" | "vxorpd" | "vandps" | "vandpd"
+        | "vandnps" | "vandnpd" | "vorps" | "vorpd" | "vpxor" | "vpor" | "vpand" | "vpandn"
+        | "vpaddb" | "vpaddw" | "vpaddd" | "vpaddq" | "vpsubb" | "vpsubw" | "vpsubd" | "vpsubq"
+        | "vfmadd132ps" | "vfmadd213ps" | "vfmadd231ps" | "vfmadd132pd" | "vfmadd213pd"
+        | "vfmadd231pd" => {
+            ensure!(ops.len() == 3, "'{m}' expects 3 operands");
+            let (cx, cy) = match m {
+                "vaddps" => (
+                    Code::VEX_Vaddps_xmm_xmm_xmmm128,
+                    Code::VEX_Vaddps_ymm_ymm_ymmm256,
+                ),
+                "vaddpd" => (
+                    Code::VEX_Vaddpd_xmm_xmm_xmmm128,
+                    Code::VEX_Vaddpd_ymm_ymm_ymmm256,
+                ),
+                "vsubps" => (
+                    Code::VEX_Vsubps_xmm_xmm_xmmm128,
+                    Code::VEX_Vsubps_ymm_ymm_ymmm256,
+                ),
+                "vsubpd" => (
+                    Code::VEX_Vsubpd_xmm_xmm_xmmm128,
+                    Code::VEX_Vsubpd_ymm_ymm_ymmm256,
+                ),
+                "vmulps" => (
+                    Code::VEX_Vmulps_xmm_xmm_xmmm128,
+                    Code::VEX_Vmulps_ymm_ymm_ymmm256,
+                ),
+                "vmulpd" => (
+                    Code::VEX_Vmulpd_xmm_xmm_xmmm128,
+                    Code::VEX_Vmulpd_ymm_ymm_ymmm256,
+                ),
+                "vdivps" => (
+                    Code::VEX_Vdivps_xmm_xmm_xmmm128,
+                    Code::VEX_Vdivps_ymm_ymm_ymmm256,
+                ),
+                "vdivpd" => (
+                    Code::VEX_Vdivpd_xmm_xmm_xmmm128,
+                    Code::VEX_Vdivpd_ymm_ymm_ymmm256,
+                ),
+                "vminps" => (
+                    Code::VEX_Vminps_xmm_xmm_xmmm128,
+                    Code::VEX_Vminps_ymm_ymm_ymmm256,
+                ),
+                "vminpd" => (
+                    Code::VEX_Vminpd_xmm_xmm_xmmm128,
+                    Code::VEX_Vminpd_ymm_ymm_ymmm256,
+                ),
+                "vmaxps" => (
+                    Code::VEX_Vmaxps_xmm_xmm_xmmm128,
+                    Code::VEX_Vmaxps_ymm_ymm_ymmm256,
+                ),
+                "vmaxpd" => (
+                    Code::VEX_Vmaxpd_xmm_xmm_xmmm128,
+                    Code::VEX_Vmaxpd_ymm_ymm_ymmm256,
+                ),
+                "vxorps" => (
+                    Code::VEX_Vxorps_xmm_xmm_xmmm128,
+                    Code::VEX_Vxorps_ymm_ymm_ymmm256,
+                ),
+                "vxorpd" => (
+                    Code::VEX_Vxorpd_xmm_xmm_xmmm128,
+                    Code::VEX_Vxorpd_ymm_ymm_ymmm256,
+                ),
+                "vandps" => (
+                    Code::VEX_Vandps_xmm_xmm_xmmm128,
+                    Code::VEX_Vandps_ymm_ymm_ymmm256,
+                ),
+                "vandpd" => (
+                    Code::VEX_Vandpd_xmm_xmm_xmmm128,
+                    Code::VEX_Vandpd_ymm_ymm_ymmm256,
+                ),
+                "vandnps" => (
+                    Code::VEX_Vandnps_xmm_xmm_xmmm128,
+                    Code::VEX_Vandnps_ymm_ymm_ymmm256,
+                ),
+                "vandnpd" => (
+                    Code::VEX_Vandnpd_xmm_xmm_xmmm128,
+                    Code::VEX_Vandnpd_ymm_ymm_ymmm256,
+                ),
+                "vorps" => (
+                    Code::VEX_Vorps_xmm_xmm_xmmm128,
+                    Code::VEX_Vorps_ymm_ymm_ymmm256,
+                ),
+                "vorpd" => (
+                    Code::VEX_Vorpd_xmm_xmm_xmmm128,
+                    Code::VEX_Vorpd_ymm_ymm_ymmm256,
+                ),
+                "vpxor" => (
+                    Code::VEX_Vpxor_xmm_xmm_xmmm128,
+                    Code::VEX_Vpxor_ymm_ymm_ymmm256,
+                ),
+                "vpor" => (
+                    Code::VEX_Vpor_xmm_xmm_xmmm128,
+                    Code::VEX_Vpor_ymm_ymm_ymmm256,
+                ),
+                "vpand" => (
+                    Code::VEX_Vpand_xmm_xmm_xmmm128,
+                    Code::VEX_Vpand_ymm_ymm_ymmm256,
+                ),
+                "vpandn" => (
+                    Code::VEX_Vpandn_xmm_xmm_xmmm128,
+                    Code::VEX_Vpandn_ymm_ymm_ymmm256,
+                ),
+                "vpaddb" => (
+                    Code::VEX_Vpaddb_xmm_xmm_xmmm128,
+                    Code::VEX_Vpaddb_ymm_ymm_ymmm256,
+                ),
+                "vpaddw" => (
+                    Code::VEX_Vpaddw_xmm_xmm_xmmm128,
+                    Code::VEX_Vpaddw_ymm_ymm_ymmm256,
+                ),
+                "vpaddd" => (
+                    Code::VEX_Vpaddd_xmm_xmm_xmmm128,
+                    Code::VEX_Vpaddd_ymm_ymm_ymmm256,
+                ),
+                "vpaddq" => (
+                    Code::VEX_Vpaddq_xmm_xmm_xmmm128,
+                    Code::VEX_Vpaddq_ymm_ymm_ymmm256,
+                ),
+                "vpsubb" => (
+                    Code::VEX_Vpsubb_xmm_xmm_xmmm128,
+                    Code::VEX_Vpsubb_ymm_ymm_ymmm256,
+                ),
+                "vpsubw" => (
+                    Code::VEX_Vpsubw_xmm_xmm_xmmm128,
+                    Code::VEX_Vpsubw_ymm_ymm_ymmm256,
+                ),
+                "vpsubd" => (
+                    Code::VEX_Vpsubd_xmm_xmm_xmmm128,
+                    Code::VEX_Vpsubd_ymm_ymm_ymmm256,
+                ),
+                "vpsubq" => (
+                    Code::VEX_Vpsubq_xmm_xmm_xmmm128,
+                    Code::VEX_Vpsubq_ymm_ymm_ymmm256,
+                ),
+                "vfmadd132ps" => (
+                    Code::VEX_Vfmadd132ps_xmm_xmm_xmmm128,
+                    Code::VEX_Vfmadd132ps_ymm_ymm_ymmm256,
+                ),
+                "vfmadd213ps" => (
+                    Code::VEX_Vfmadd213ps_xmm_xmm_xmmm128,
+                    Code::VEX_Vfmadd213ps_ymm_ymm_ymmm256,
+                ),
+                "vfmadd231ps" => (
+                    Code::VEX_Vfmadd231ps_xmm_xmm_xmmm128,
+                    Code::VEX_Vfmadd231ps_ymm_ymm_ymmm256,
+                ),
+                "vfmadd132pd" => (
+                    Code::VEX_Vfmadd132pd_xmm_xmm_xmmm128,
+                    Code::VEX_Vfmadd132pd_ymm_ymm_ymmm256,
+                ),
+                "vfmadd213pd" => (
+                    Code::VEX_Vfmadd213pd_xmm_xmm_xmmm128,
+                    Code::VEX_Vfmadd213pd_ymm_ymm_ymmm256,
+                ),
+                _ => (
+                    Code::VEX_Vfmadd231pd_xmm_xmm_xmmm128,
+                    Code::VEX_Vfmadd231pd_ymm_ymm_ymmm256,
+                ),
+            };
+            match (&ops[0], &ops[1], &ops[2]) {
+                (
+                    Operand::Reg(d, RegClass::Xmm),
+                    Operand::Reg(s1, RegClass::Xmm),
+                    Operand::Reg(s2, RegClass::Xmm),
+                ) => Instruction::with3(cx, *d, *s1, *s2).map_err(iced_err),
+                (
+                    Operand::Reg(d, RegClass::Xmm),
+                    Operand::Reg(s1, RegClass::Xmm),
+                    Operand::Mem(spec),
+                ) => Instruction::with3(cx, *d, *s1, mem(spec)?).map_err(iced_err),
+                (
+                    Operand::Reg(d, RegClass::Ymm),
+                    Operand::Reg(s1, RegClass::Ymm),
+                    Operand::Reg(s2, RegClass::Ymm),
+                ) => Instruction::with3(cy, *d, *s1, *s2).map_err(iced_err),
+                (
+                    Operand::Reg(d, RegClass::Ymm),
+                    Operand::Reg(s1, RegClass::Ymm),
+                    Operand::Mem(spec),
+                ) => Instruction::with3(cy, *d, *s1, mem(spec)?).map_err(iced_err),
+                _ => bail!("Invalid operands for '{m}'"),
+            }
+        }
+        "vshufps" | "vshufpd" | "vcmpss" | "vcmpsd" | "vcmpps" | "vcmppd" | "vroundss"
+        | "vroundsd" => {
+            ensure!(ops.len() == 4, "'{m}' expects 4 operands");
+            let Operand::Imm(imm) = ops[3] else {
+                bail!("'{m}' fourth operand must be an 8-bit immediate");
+            };
+            ensure!((0..=255).contains(&imm), "'{m}' immediate must be 0..=255");
+            let (cx, cy) = match m {
+                "vshufps" => (
+                    Code::VEX_Vshufps_xmm_xmm_xmmm128_imm8,
+                    Some(Code::VEX_Vshufps_ymm_ymm_ymmm256_imm8),
+                ),
+                "vshufpd" => (
+                    Code::VEX_Vshufpd_xmm_xmm_xmmm128_imm8,
+                    Some(Code::VEX_Vshufpd_ymm_ymm_ymmm256_imm8),
+                ),
+                "vcmpss" => (Code::VEX_Vcmpss_xmm_xmm_xmmm32_imm8, None),
+                "vcmpsd" => (Code::VEX_Vcmpsd_xmm_xmm_xmmm64_imm8, None),
+                "vcmpps" => (
+                    Code::VEX_Vcmpps_xmm_xmm_xmmm128_imm8,
+                    Some(Code::VEX_Vcmpps_ymm_ymm_ymmm256_imm8),
+                ),
+                "vcmppd" => (
+                    Code::VEX_Vcmppd_xmm_xmm_xmmm128_imm8,
+                    Some(Code::VEX_Vcmppd_ymm_ymm_ymmm256_imm8),
+                ),
+                "vroundss" => (Code::VEX_Vroundss_xmm_xmm_xmmm32_imm8, None),
+                _ => (Code::VEX_Vroundsd_xmm_xmm_xmmm64_imm8, None),
+            };
+            match (&ops[0], &ops[1], &ops[2]) {
+                (
+                    Operand::Reg(d, RegClass::Xmm),
+                    Operand::Reg(s1, RegClass::Xmm),
+                    Operand::Reg(s2, RegClass::Xmm),
+                ) => Instruction::with4(cx, *d, *s1, *s2, imm as u32).map_err(iced_err),
+                (
+                    Operand::Reg(d, RegClass::Xmm),
+                    Operand::Reg(s1, RegClass::Xmm),
+                    Operand::Mem(spec),
+                ) => Instruction::with4(cx, *d, *s1, mem(spec)?, imm as u32).map_err(iced_err),
+                (
+                    Operand::Reg(d, RegClass::Ymm),
+                    Operand::Reg(s1, RegClass::Ymm),
+                    Operand::Reg(s2, RegClass::Ymm),
+                ) if cy.is_some() => {
+                    Instruction::with4(cy.unwrap(), *d, *s1, *s2, imm as u32).map_err(iced_err)
+                }
+                (
+                    Operand::Reg(d, RegClass::Ymm),
+                    Operand::Reg(s1, RegClass::Ymm),
+                    Operand::Mem(spec),
+                ) if cy.is_some() => {
+                    Instruction::with4(cy.unwrap(), *d, *s1, mem(spec)?, imm as u32)
+                        .map_err(iced_err)
+                }
+                _ => bail!("Invalid operands for '{m}'"),
+            }
+        }
+        "vpshufd" | "vroundps" | "vroundpd" => {
+            ensure!(ops.len() == 3, "'{m}' expects 3 operands");
+            let Operand::Imm(imm) = ops[2] else {
+                bail!("'{m}' third operand must be an 8-bit immediate");
+            };
+            ensure!((0..=255).contains(&imm), "'{m}' immediate must be 0..=255");
+            let (cx, cy) = match m {
+                "vpshufd" => (
+                    Code::VEX_Vpshufd_xmm_xmmm128_imm8,
+                    Code::VEX_Vpshufd_ymm_ymmm256_imm8,
+                ),
+                "vroundps" => (
+                    Code::VEX_Vroundps_xmm_xmmm128_imm8,
+                    Code::VEX_Vroundps_ymm_ymmm256_imm8,
+                ),
+                _ => (
+                    Code::VEX_Vroundpd_xmm_xmmm128_imm8,
+                    Code::VEX_Vroundpd_ymm_ymmm256_imm8,
+                ),
+            };
+            match (&ops[0], &ops[1]) {
+                (Operand::Reg(d, RegClass::Xmm), Operand::Reg(s, RegClass::Xmm)) => {
+                    Instruction::with3(cx, *d, *s, imm as u32).map_err(iced_err)
+                }
+                (Operand::Reg(d, RegClass::Xmm), Operand::Mem(spec)) => {
+                    Instruction::with3(cx, *d, mem(spec)?, imm as u32).map_err(iced_err)
+                }
+                (Operand::Reg(d, RegClass::Ymm), Operand::Reg(s, RegClass::Ymm)) => {
+                    Instruction::with3(cy, *d, *s, imm as u32).map_err(iced_err)
+                }
+                (Operand::Reg(d, RegClass::Ymm), Operand::Mem(spec)) => {
+                    Instruction::with3(cy, *d, mem(spec)?, imm as u32).map_err(iced_err)
+                }
+                _ => bail!("Invalid operands for '{m}'"),
+            }
+        }
+        _ => bail!("Unsupported instruction '{m}'"),
     }
 }
 
@@ -2409,14 +4078,60 @@ fn parse_and_encode_line(
     symbols: &BTreeMap<String, u64>,
     fallback_labels: Option<(&BTreeSet<String>, u64)>,
 ) -> Result<Vec<u8>> {
-    let trimmed = text.trim();
+    let mut trimmed = text.trim();
     ensure!(!trimmed.is_empty(), "Empty instruction");
+    let mut lock_prefix = false;
+    let mut rep_prefix = false;
+    let mut repne_prefix = false;
+    loop {
+        let end = trimmed
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(trimmed.len());
+        let word = &trimmed[..end];
+        let after = trimmed[end..].trim();
+        if after.is_empty() {
+            break;
+        }
+        match word.to_ascii_lowercase().as_str() {
+            "lock" => {
+                lock_prefix = true;
+                trimmed = after;
+            }
+            "rep" | "repe" | "repz" => {
+                rep_prefix = true;
+                trimmed = after;
+            }
+            "repne" | "repnz" => {
+                repne_prefix = true;
+                trimmed = after;
+            }
+            _ => break,
+        }
+    }
     let end = trimmed
         .find(|c: char| c.is_ascii_whitespace())
         .unwrap_or(trimmed.len());
     let mnemonic = &trimmed[..end];
     let rest = trimmed[end..].trim();
     let raw_ops = split_operands(rest);
+
+    // Cheat Engine multi-byte NOP shorthand: `nop 2`, `nop 5`, `nop #10`.
+    if mnemonic.eq_ignore_ascii_case("nop")
+        && raw_ops.len() == 1
+        && !lock_prefix
+        && !rep_prefix
+        && !repne_prefix
+        && !raw_ops[0].contains('[')
+        && parse_register(raw_ops[0], bitness)?.is_none()
+    {
+        let (count, _) = eval_expr(raw_ops[0], symbols, fallback_labels)?;
+        ensure!(
+            (1..=MAX_BLOCK_BYTES as i128).contains(&count),
+            "'nop' byte count must be 1..={MAX_BLOCK_BYTES} (got {count})"
+        );
+        return Ok(encode_multibyte_nop(count as usize));
+    }
+
     let mut ops = Vec::with_capacity(raw_ops.len());
     for raw in raw_ops {
         let wide = matches!(
@@ -2436,6 +4151,15 @@ fn parse_and_encode_line(
     let encode = |len| {
         let mut insn = build_instruction(mnemonic, &ops, ip, bitness, len)?;
         use_short_form(&mut insn, bitness)?;
+        if lock_prefix {
+            insn.set_has_lock_prefix(true);
+        }
+        if rep_prefix {
+            insn.set_has_rep_prefix(true);
+        }
+        if repne_prefix {
+            insn.set_has_repne_prefix(true);
+        }
         // A newly parsed instruction has no previous address. Leaving iced's
         // default IP of zero would relocate references to zero as self-branches.
         insn.set_ip(ip);
@@ -2964,5 +4688,143 @@ mod tests {
         let first = disassemble_bytes(ip, &long_bytes, 64, 1, |_| None).unwrap();
         assert_eq!(first[0].branch_target, Some(long_labels["far_label"]));
         assert_eq!(first[0].bytes.len(), 6); // near je rel32 = 0F 84 xx xx xx xx
+    }
+
+    #[test]
+    fn ce_real_template_instructions_nop_n_casts_implicit_dword_x87_sse_avx() {
+        let syms = BTreeMap::new();
+        let ip64 = 0x1400_1000;
+        let ip32 = 0x0040_1000;
+
+        // Multi-byte NOP shorthand (`nop N`, hex default, `#` decimal).
+        assert_eq!(
+            assemble_line(ip64, "nop 2", 64, &syms).unwrap(),
+            [0x66, 0x90]
+        );
+        assert_eq!(
+            assemble_line(ip64, "nop 3", 64, &syms).unwrap(),
+            [0x0F, 0x1F, 0x00]
+        );
+        assert_eq!(
+            assemble_line(ip64, "nop 5", 64, &syms).unwrap(),
+            [0x0F, 0x1F, 0x44, 0x00, 0x00]
+        );
+        assert_eq!(assemble_line(ip64, "nop 10", 64, &syms).unwrap().len(), 16);
+        assert_eq!(assemble_line(ip64, "nop #10", 64, &syms).unwrap().len(), 10);
+
+        // Implicit dword ptr on memory + immediate and unary ops, plus typed casts.
+        assert_eq!(
+            assemble_line(ip64, "mov [rbx+10], 1", 64, &syms).unwrap(),
+            assemble_line(ip64, "mov dword ptr [rbx+10], 1", 64, &syms).unwrap()
+        );
+        assert_eq!(
+            assemble_line(ip64, "mov [rbx+10], (float)100", 64, &syms).unwrap(),
+            assemble_line(ip64, "mov dword ptr [rbx+10], 42C80000", 64, &syms).unwrap()
+        );
+        assert_eq!(
+            assemble_line(ip64, "mov eax, (float)-1.5", 64, &syms).unwrap(),
+            assemble_line(ip64, "mov eax, BFC00000", 64, &syms).unwrap()
+        );
+        assert_eq!(
+            assemble_line(ip64, "mov eax, (int)100", 64, &syms).unwrap(),
+            assemble_line(ip64, "mov eax, #100", 64, &syms).unwrap()
+        );
+        assert_eq!(
+            assemble_line(ip64, "mov rax, (double)1.5", 64, &syms).unwrap(),
+            assemble_line(ip64, "mov rax, 3FF8000000000000", 64, &syms).unwrap()
+        );
+        for implicit in [
+            "add [rbx+10], 5",
+            "cmp [rcx+4], 0",
+            "test [rax], 1",
+            "inc [rax+8]",
+            "dec [rax+8]",
+            "shl [rax], 2",
+        ] {
+            roundtrip(ip64, 64, implicit, &syms);
+        }
+
+        // 32-bit pushad/popad + x87 FPU.
+        assert_eq!(assemble_line(ip32, "pushad", 32, &syms).unwrap(), [0x60]);
+        assert_eq!(assemble_line(ip32, "popad", 32, &syms).unwrap(), [0x61]);
+        assert!(assemble_line(ip64, "pushad", 64, &syms).is_err());
+        for x87 in [
+            "fld dword ptr [ebx+10]",
+            "fld qword ptr [ebx+10]",
+            "fld tbyte ptr [ebx+10]",
+            "fld [ebx+10]",
+            "fstp dword ptr [ebx+10]",
+            "fstp st(0)",
+            "fild dword ptr [ebx]",
+            "fistp qword ptr [ebx]",
+            "fldz",
+            "fld1",
+            "fchs",
+            "fabs",
+            "fsqrt",
+            "fadd dword ptr [ebx+4]",
+            "fadd st(0), st(1)",
+            "fsubp",
+            "fmulp st(1), st(0)",
+            "fdiv qword ptr [ebx]",
+            "fcomip st(0), st(1)",
+            "fxch st(1)",
+            "fnstsw ax",
+        ] {
+            roundtrip(ip32, 32, x87, &syms);
+        }
+
+        // 32-bit unsigned hex immediates for push (0xFFFFFFFF -> 6A FF, 0x80000000 -> 68 00 00 00 80).
+        assert_eq!(
+            assemble_line(ip32, "push FFFFFFFF", 32, &syms).unwrap(),
+            [0x6A, 0xFF]
+        );
+        assert_eq!(
+            assemble_line(ip32, "push 80000000", 32, &syms).unwrap(),
+            [0x68, 0x00, 0x00, 0x00, 0x80]
+        );
+        assert!(assemble_line(ip32, "push 100000000", 32, &syms).is_err());
+
+        // Expanded SSE, AVX/FMA, and GP prefixes/instructions.
+        for modern64 in [
+            "sqrtss xmm0, xmm1",
+            "sqrtsd xmm0, qword ptr [rax]",
+            "rsqrtss xmm0, xmm1",
+            "movdqa xmm0, [rax]",
+            "movdqu [rax], xmm1",
+            "addps xmm0, xmm1",
+            "mulpd xmm0, xmm2",
+            "pxor xmm0, xmm0",
+            "paddd xmm0, xmm1",
+            "shufps xmm0, xmm1, 0",
+            "pshufd xmm0, xmm1, 1B",
+            "roundss xmm0, xmm1, 1",
+            "movmskps eax, xmm0",
+            "vmovss xmm0, dword ptr [rbx+10]",
+            "vmovss [rbx+10], xmm0",
+            "vmovss xmm0, xmm1, xmm2",
+            "vmovsd xmm0, qword ptr [rbx+10]",
+            "vmovaps ymm0, ymm1",
+            "vmovups ymm0, ymmword ptr [rax]",
+            "vmovups [rax], ymm2",
+            "vaddss xmm0, xmm1, xmm2",
+            "vmulps ymm0, ymm1, [rax]",
+            "vsqrtss xmm0, xmm1, xmm2",
+            "vsqrtps ymm0, ymm1",
+            "vcvtsi2ss xmm0, xmm1, eax",
+            "vfmadd213ss xmm0, xmm1, xmm2",
+            "vfmadd231ps ymm0, ymm1, [rax]",
+            "vzeroupper",
+            "lock xadd [rax], ecx",
+            "lock cmpxchg [rax], edx",
+            "rep movsb",
+            "rep stosd",
+            "bt eax, 3",
+            "bsf rcx, rax",
+            "popcnt eax, ecx",
+            "cdqe",
+        ] {
+            roundtrip(ip64, 64, modern64, &syms);
+        }
     }
 }

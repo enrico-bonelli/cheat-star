@@ -38,10 +38,180 @@ fn vm() -> mlua::Result<Lua> {
 }
 
 fn compile(lua: &Lua, chunk: Block<'_>) -> mlua::Result<mlua::Function> {
-    lua.load(chunk.source.trim_start_matches('\u{feff}'))
-        .set_name(format!("={:?}", chunk.phase))
+    compile_named(lua, chunk.source, format!("={:?}", chunk.phase))
+}
+
+fn compile_named(lua: &Lua, source: &str, name: String) -> mlua::Result<mlua::Function> {
+    lua.load(source.trim_start_matches('\u{feff}'))
+        .set_name(name)
         .set_mode(ChunkMode::Text)
         .into_function()
+}
+
+/// Return true when a Lua source snippet contains a `local` keyword token
+/// outside line/block comments and string literals.
+fn has_local_keyword(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let n = bytes.len();
+    let mut i = 0;
+    while i < n {
+        // Line or long comment `--`
+        if bytes[i] == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            i += 2;
+            if i < n && bytes[i] == b'[' {
+                let mut eq = 0;
+                let mut j = i + 1;
+                while j < n && bytes[j] == b'=' {
+                    eq += 1;
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'[' {
+                    i = j + 1;
+                    while i < n {
+                        if bytes[i] == b']' {
+                            let mut k = i + 1;
+                            let mut seen = 0;
+                            while k < n && bytes[k] == b'=' && seen < eq {
+                                seen += 1;
+                                k += 1;
+                            }
+                            if seen == eq && k < n && bytes[k] == b']' {
+                                i = k + 1;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Quoted string
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            while i < n && bytes[i] != q {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < n {
+                i += 1;
+            }
+            continue;
+        }
+        // Long bracket string `[=[ ... ]=]`
+        if bytes[i] == b'[' && i + 1 < n && (bytes[i + 1] == b'[' || bytes[i + 1] == b'=') {
+            let mut eq = 0;
+            let mut j = i + 1;
+            while j < n && bytes[j] == b'=' {
+                eq += 1;
+                j += 1;
+            }
+            if j < n && bytes[j] == b'[' {
+                i = j + 1;
+                while i < n {
+                    if bytes[i] == b']' {
+                        let mut k = i + 1;
+                        let mut seen = 0;
+                        while k < n && bytes[k] == b'=' && seen < eq {
+                            seen += 1;
+                            k += 1;
+                        }
+                        if seen == eq && k < n && bytes[k] == b']' {
+                            i = k + 1;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if &bytes[start..i] == b"local" {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Shared blocks before `[ENABLE]` should only be concatenated with `[ENABLE]`
+/// / `[DISABLE]` when they were NOT closed by `{$asm}`, actually declare
+/// `local` bindings needed across sections, and compile cleanly when joined
+/// (so scripts ending with `return ''` or `do return end` run as independent
+/// chunks without breaking or skipping `[ENABLE]`).
+pub(crate) fn should_merge_shared(
+    lua: &Lua,
+    shared: &[Block<'_>],
+    enable: &[Block<'_>],
+    disable: &[Block<'_>],
+) -> bool {
+    if shared.is_empty() || (enable.is_empty() && disable.is_empty()) {
+        return false;
+    }
+    if shared.iter().any(|b| b.closed_by_asm) {
+        return false;
+    }
+    if !shared.iter().any(|b| has_local_keyword(b.source)) {
+        return false;
+    }
+    for group in [enable, disable] {
+        if group.is_empty() {
+            continue;
+        }
+        let mut combined = shared.to_vec();
+        combined.extend_from_slice(&group[..leading_blocks(group)]);
+        let (_, joined) = join_lua_blocks(&combined);
+        if compile_named(lua, &joined, "=check".into()).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// How many blocks of a section belong to the chunk that starts before it.
+/// `{$asm}` ends that chunk, so a `return` inside it never skips later blocks.
+pub(crate) fn leading_blocks(section: &[Block<'_>]) -> usize {
+    section
+        .iter()
+        .position(|b| b.closed_by_asm)
+        .map_or(section.len(), |i| i + 1)
+}
+
+/// Concatenate multiple Lua blocks from the same script into one chunk while
+/// preserving line numbers so `local` declarations before `[ENABLE]` remain in
+/// scope inside `[ENABLE]` and `[DISABLE]`.
+fn join_lua_blocks(blocks: &[Block<'_>]) -> (usize, String) {
+    let first_line = blocks[0].first_line;
+    let mut out = String::new();
+    let mut line = first_line;
+    for (i, b) in blocks.iter().enumerate() {
+        if i > 0 {
+            let gap = b.first_line.saturating_sub(line).max(1);
+            for _ in 0..gap {
+                out.push('\n');
+            }
+            line += gap;
+        }
+        let src = b.source.trim_start_matches('\u{feff}');
+        out.push_str(src);
+        line += src.bytes().filter(|&c| c == b'\n').count();
+    }
+    (first_line, out)
 }
 
 fn diagnostic_line(chunk: Block<'_>, error: &mlua::Error) -> Option<usize> {
@@ -50,6 +220,88 @@ fn diagnostic_line(chunk: Block<'_>, error: &mlua::Error) -> Option<usize> {
     };
     let relative = message.split(':').nth(1)?.parse::<usize>().ok()?;
     Some(chunk.first_line + relative.saturating_sub(1))
+}
+
+/// Compile a standalone Lua script chunk without executing it.
+pub fn validate_lua_chunk(source: &str) -> Result<()> {
+    let lua = vm().context("Could not initialize Lua compiler")?;
+    compile_named(&lua, source, "=TableLua".into())
+        .map(|_| ())
+        .map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+/// Validate an Auto Assembler / embedded `{$lua}` script without executing it.
+pub fn validate_entry_script(source: &str) -> Result<String> {
+    let mut budget = 0usize;
+    let parsed = Script::analyze(source, &mut budget, 0, &mut Default::default());
+    let (blocks, _mixed) = Script::lua_blocks(source)?;
+    if !blocks.is_empty() {
+        let lua = vm().context("Could not initialize Lua compiler")?;
+        let shared: Vec<_> = blocks
+            .iter()
+            .copied()
+            .filter(|b| b.phase == Phase::Shared)
+            .collect();
+        let enable: Vec<_> = blocks
+            .iter()
+            .copied()
+            .filter(|b| b.phase == Phase::Enable)
+            .collect();
+        let disable: Vec<_> = blocks
+            .iter()
+            .copied()
+            .filter(|b| b.phase == Phase::Disable)
+            .collect();
+        if should_merge_shared(&lua, &shared, &enable, &disable) {
+            for (phase, group) in [(Phase::Enable, enable), (Phase::Disable, disable)] {
+                if group.is_empty() {
+                    continue;
+                }
+                let mut combined = shared.clone();
+                let lead = leading_blocks(&group);
+                combined.extend_from_slice(&group[..lead]);
+                let (first_line, joined) = join_lua_blocks(&combined);
+                let block = Block {
+                    phase,
+                    first_line,
+                    source: &joined,
+                    closed_by_asm: false,
+                };
+                for block in std::iter::once(block).chain(group.into_iter().skip(lead)) {
+                    if let Err(err) = compile(&lua, block) {
+                        if let Some(line) = diagnostic_line(block, &err) {
+                            anyhow::bail!("Line {line}: {err}");
+                        }
+                        anyhow::bail!("{err}");
+                    }
+                }
+            }
+        } else {
+            for block in blocks.iter().copied() {
+                if let Err(err) = compile(&lua, block) {
+                    if let Some(line) = diagnostic_line(block, &err) {
+                        anyhow::bail!("Line {line}: {err}");
+                    }
+                    anyhow::bail!("{err}");
+                }
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    if parsed.enable {
+        parts.push("[ENABLE]");
+    }
+    if parsed.disable {
+        parts.push("[DISABLE]");
+    }
+    if !blocks.is_empty() {
+        parts.push("Lua OK");
+    }
+    if parts.is_empty() {
+        Ok("Syntax OK (no [ENABLE]/[DISABLE] sections)".into())
+    } else {
+        Ok(format!("Valid: {}", parts.join(" · ")))
+    }
 }
 
 impl Table {
@@ -62,6 +314,7 @@ impl Table {
             phase: Phase::Table,
             first_line: 1,
             source,
+            closed_by_asm: false,
         });
         plain
             .into_iter()
@@ -70,6 +323,7 @@ impl Table {
                     phase: Phase::Table,
                     first_line: tab.first_line,
                     source: source.get(tab.bytes.clone())?,
+                    closed_by_asm: false,
                 })
             }))
             .filter(|chunk| !chunk.source.trim().is_empty())

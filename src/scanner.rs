@@ -43,8 +43,11 @@ impl Mode {
         }
     }
 
-    fn filter(self, kind: Kind, input: &str, high: &str) -> Result<Filter> {
+    fn filter(self, kind: Kind, input: &str, high: &str, rounded: bool) -> Result<Filter> {
         Ok(match self {
+            Self::Exact if rounded && matches!(kind, Kind::F32 | Kind::F64) => {
+                Filter::rounded(kind, input)?
+            }
             Self::Exact => Filter::exact(kind, input)?,
             Self::Between => Filter::between(kind, input, high)?,
             Self::Changed => Filter::Changed,
@@ -179,6 +182,7 @@ pub(super) struct Scanner {
     pub hidden: bool,
     pub viewer: crate::desktop::memory::Viewer,
     pub watchpoint: crate::desktop::memory::WatchpointWindow,
+    pub structure: crate::desktop::memory::StructureWindow,
     pub(super) visible: visible::VisibleValues,
     picker_open: bool,
     focus_process: bool,
@@ -206,6 +210,8 @@ pub(super) struct Scanner {
     value: String,
     high: String,
     unaligned: bool,
+    /// When `false` (default), Float/Double Exact scans use CE rounded matching.
+    exact_float: bool,
     mode: Mode,
     job: Option<Job>,
     results: Option<ResultSet>,
@@ -292,6 +298,7 @@ impl Scanner {
         self.session = None;
         self.viewer = Default::default();
         self.watchpoint.close();
+        self.structure.reset();
         self.visible.invalidate();
         self.results = None;
         self.history.clear();
@@ -419,7 +426,7 @@ impl Scanner {
         let filter = if first && self.unknown {
             Filter::Unknown(self.kind)
         } else {
-            mode.filter(self.kind, &self.value, &self.high)?
+            mode.filter(self.kind, &self.value, &self.high, !self.exact_float)?
         };
         let terms = Terms {
             unknown: matches!(filter, Filter::Unknown(_)),

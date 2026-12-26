@@ -449,7 +449,7 @@ mod imp {
 
             loop {
                 let tids = enumerate_task_tids(pid)?;
-                let mut added = false;
+                let mut pending: Vec<usize> = Vec::new();
                 for tid in tids {
                     if !seen.insert(tid) {
                         continue;
@@ -465,38 +465,67 @@ mod imp {
                         Err(e) => return Err(e),
                     }
                     // Register immediately so Drop ALWAYS detaches if interrupt/wait fails.
+                    let idx = guard.workers.len();
                     guard.workers.push(StoppedThread {
                         tid,
                         stopped: Cell::new(false),
                         delivery_signal: Cell::new(0),
                     });
-                    added = true;
 
-                    let idx = guard.workers.len() - 1;
                     match ptrace_interrupt(tid) {
-                        Ok(()) => {}
+                        Ok(()) => pending.push(idx),
                         Err(PtraceError::ProcessExited) => {
                             let _ = waitpid_tid_nohang(tid);
-                            guard.workers.pop();
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                    match await_stop(tid, STOP_TIMEOUT) {
-                        Ok(st) => {
-                            guard.workers[idx].stopped.set(true);
-                            guard.workers[idx]
-                                .delivery_signal
-                                .set(pending_delivery_signal(st));
-                        }
-                        Err(PtraceError::ProcessExited) => {
                             guard.workers.pop();
                         }
                         Err(e) => return Err(e),
                     }
                 }
-                if !added {
+                if pending.is_empty() {
                     break;
+                }
+                // Wait for all newly interrupted threads concurrently under one
+                // shared deadline instead of serializing per-thread stop waits.
+                let deadline = Instant::now() + STOP_TIMEOUT;
+                let mut exited: Vec<usize> = Vec::new();
+                while !pending.is_empty() {
+                    let mut progress = false;
+                    let mut i = 0;
+                    while i < pending.len() {
+                        let idx = pending[i];
+                        let tid = guard.workers[idx].tid;
+                        match waitpid_tid_nohang(tid) {
+                            Ok(WaitOutcome::Stopped(st)) => {
+                                guard.workers[idx].stopped.set(true);
+                                guard.workers[idx]
+                                    .delivery_signal
+                                    .set(pending_delivery_signal(st));
+                                pending.swap_remove(i);
+                                progress = true;
+                            }
+                            Ok(WaitOutcome::Exited) | Err(PtraceError::ProcessExited) => {
+                                exited.push(idx);
+                                pending.swap_remove(i);
+                                progress = true;
+                            }
+                            Ok(WaitOutcome::StillRunning) => {
+                                i += 1;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if !pending.is_empty() && !progress {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(PtraceError::Timeout);
+                        }
+                        let rem = deadline.saturating_duration_since(now);
+                        std::thread::sleep(rem.min(Duration::from_micros(200)));
+                    }
+                }
+                exited.sort_unstable_by(|a, b| b.cmp(a));
+                for idx in exited {
+                    guard.workers.remove(idx);
                 }
             }
 

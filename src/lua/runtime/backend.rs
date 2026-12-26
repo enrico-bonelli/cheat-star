@@ -847,21 +847,60 @@ impl<'a> Backend<'a> {
         }
     }
 
-    pub(super) fn aob_scan_unique_in(&self, module: Option<&str>, pattern: &str) -> Result<u64> {
-        let found = match module {
-            Some(m) => self.aob_module_unique(m, pattern, "")?,
-            None => {
+    pub(super) fn aob_scan_first_in(&self, module: Option<&str>, pattern: &str) -> Result<u64> {
+        let found = match self {
+            Self::Image {
+                image,
+                progress,
+                budget,
+                ..
+            } => {
+                progress.check()?;
+                let range = match module {
+                    Some(m) => {
+                        let info = image.borrow().module(m)?;
+                        ensure!(info.size > 0, "Module ‘{}’ has no declared size", info.name);
+                        let end = info
+                            .base
+                            .checked_add(info.size)
+                            .context("Module address range overflow")?;
+                        info.base..end
+                    }
+                    None => 0..u64::MAX,
+                };
                 let request = Request {
                     option: 1,
                     vartype: 8,
                     low: pattern.to_owned(),
-                    range: 0..u64::MAX,
+                    range,
                     ..Default::default()
                 };
-                self.aob_unique(request)?
+                let hits = image.borrow().search_limited(
+                    request,
+                    None,
+                    Some(1),
+                    &mut budget.borrow_mut(),
+                )?;
+                progress.check()?;
+                hits.addresses.first().copied()
+            }
+            Self::Live {
+                session,
+                progress,
+                budget,
+                ..
+            } => {
+                progress.check()?;
+                budget.borrow_mut().charge_run()?;
+                let found = match module {
+                    Some(m) => session.aob_scan_module_first(m, pattern, "", progress)?,
+                    None => session.aob_scan_first(pattern, 0..u64::MAX, "", progress)?,
+                };
+                progress.check()?;
+                found
             }
         };
-        found.context("AOB pattern not found or ambiguous")
+        found.context("AOB pattern not found")
     }
 
     pub(super) fn into_image(mut self) -> Option<MemoryImage> {

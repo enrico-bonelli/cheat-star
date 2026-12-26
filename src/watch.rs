@@ -2,7 +2,7 @@ use crate::desktop::i18n::tr;
 use crate::desktop::{ACCENT, AMBER, MUTED, primary};
 use anyhow::{Context, ensure};
 use cheat_star::{
-    Address, Record, Table,
+    Address, Packed, Table, TableRecord,
     scan::{AccessError, Freezer, Kind, Process, Reading, Session, Watch},
 };
 use eframe::egui::{self, Color32, Ui};
@@ -27,7 +27,7 @@ pub struct Watches {
     session: Weak<Session>,
     process: Option<Process>,
     items: BTreeMap<usize, Item>,
-    freezer: Option<Freezer>,
+    freezer: Option<Arc<Freezer>>,
     freeze_error: Option<String>,
     edit_key: Option<usize>,
     focus_edit: Option<usize>,
@@ -133,11 +133,13 @@ impl Watches {
             }
         }
         self.script_symbols.clone_from(published);
+        if let Some(freezer) = &self.freezer {
+            freezer.set_symbols(self.effective_symbols());
+        }
         self.refresh();
     }
 
-    // Only the display sampler uses script bindings. Explicit user bindings
-    // retain priority and their normal lifetime across table operations.
+    // Explicit manual bindings take priority over symbols published by scripts.
     fn display_symbols(
         script: &BTreeMap<String, u64>,
         manual: &BTreeMap<String, u64>,
@@ -147,6 +149,40 @@ impl Watches {
         symbols
     }
 
+    /// Symbols bound by the user, which outrank those of scripts.
+    pub fn manual_symbols(&self) -> &BTreeMap<String, u64> {
+        &self.symbols
+    }
+
+    pub fn effective_symbols(&self) -> BTreeMap<String, u64> {
+        Self::display_symbols(&self.script_symbols, &self.symbols)
+    }
+
+    pub fn ensure_freezer(&mut self) -> Option<Arc<Freezer>> {
+        let session = self.session.upgrade()?;
+        if !session.is_writable() {
+            return None;
+        }
+        if self
+            .freezer
+            .as_ref()
+            .is_some_and(|f| f.status().fatal.is_some())
+            && let Some(old) = self.freezer.take()
+        {
+            old.stop();
+        }
+        let effective = self.effective_symbols();
+        match &self.freezer {
+            Some(f) => Some(Arc::clone(f)),
+            None => {
+                let f = Arc::new(Freezer::new(session, Freezer::DEFAULT_INTERVAL).ok()?);
+                f.set_symbols(effective);
+                Some(Arc::clone(self.freezer.insert(f)))
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn script_bound(&self, plan: &Watch) -> bool {
         plan.symbol().is_some_and(|name| {
             self.script_symbols.contains_key(name) && !self.symbols.contains_key(name)
@@ -220,7 +256,7 @@ impl Watches {
     }
 
     pub fn frozen_count(&self) -> usize {
-        self.freezer.as_ref().map_or(0, Freezer::len)
+        self.freezer.as_deref().map_or(0, Freezer::len)
     }
 
     pub fn freeze(&mut self, key: usize, plan: Watch, value: String) -> anyhow::Result<()> {
@@ -234,11 +270,12 @@ impl Watches {
         {
             old.stop();
         }
+        let effective = self.effective_symbols();
         let freezer = match &self.freezer {
             Some(f) => f,
             None => {
-                let f = Freezer::new(session, Freezer::DEFAULT_INTERVAL)?;
-                f.set_symbols(self.symbols.clone());
+                let f = Arc::new(Freezer::new(session, Freezer::DEFAULT_INTERVAL)?);
+                f.set_symbols(effective);
                 self.freezer.insert(f)
             }
         };
@@ -269,7 +306,8 @@ impl Watches {
         {
             freezer.set(key, plan.clone(), value.to_owned())?;
         } else {
-            session.write_watch(plan, &self.symbols, value)?;
+            let symbols = self.effective_symbols();
+            session.write_watch(plan, &symbols, value)?;
         }
         self.pending.invalidate();
         self.last = None;
@@ -443,7 +481,8 @@ impl Watches {
 
     pub fn sample_editable_now(&self, plan: &Watch) -> Option<String> {
         let session = self.session.upgrade()?;
-        let readings = session.observe(&[plan], &self.symbols).ok()?;
+        let symbols = self.effective_symbols();
+        let readings = session.observe(&[plan], &symbols).ok()?;
         readings
             .into_iter()
             .next()?
@@ -467,12 +506,6 @@ impl Watches {
         address: Watch,
     ) -> Option<MenuRequest> {
         let session = self.session.upgrade()?;
-        if self.script_bound(&address) {
-            if self.toggle_button(ui, index, address) {
-                ui.close();
-            }
-            return None;
-        }
         let writable = session.is_writable();
         if ui.button(tr("Change value")).clicked() {
             ui.close();
@@ -525,6 +558,10 @@ impl Watches {
         self.session.upgrade().is_some()
     }
 
+    pub fn writable(&self) -> bool {
+        self.session.upgrade().is_some_and(|s| s.is_writable())
+    }
+
     pub fn symbol_editor(&mut self, ui: &mut Ui, name: &str) {
         if self.symbol_input.0 != name {
             self.symbol_input = (name.into(), String::new());
@@ -543,8 +580,8 @@ impl Watches {
         } else {
             if let Some(at) = self.script_symbols.get(name) {
                 ui.monospace(localized_format!(
-                    "Script · {name} = {at:X} (read only)",
-                    "Script · {name} = {at:X} (sola lettura)"
+                    "Script · {name} = {at:X}",
+                    "Script · {name} = {at:X}"
                 ));
             }
             ui.label(localized_format!(
@@ -574,7 +611,7 @@ impl Watches {
                 item.automatic = false;
             }
             if let Some(freezer) = &self.freezer {
-                freezer.set_symbols(self.symbols.clone());
+                freezer.set_symbols(self.effective_symbols());
             }
             self.pending.invalidate();
             self.last = None;
@@ -598,7 +635,15 @@ impl Watches {
         }
     }
 
-    pub fn controls(&mut self, ui: &mut Ui, index: usize, key: usize, address: Watch) {
+    pub fn controls(
+        &mut self,
+        ui: &mut Ui,
+        index: usize,
+        key: usize,
+        address: Watch,
+        dropdown: Option<&cheat_star::DropDownList>,
+    ) -> Option<MenuRequest> {
+        let mut consent_req = None;
         if let Some(session) = self.session.upgrade() {
             let symbol = address.symbol().map(str::to_owned);
             let writable = session.is_writable();
@@ -606,11 +651,15 @@ impl Watches {
             ui.horizontal(|ui| {
                 self.toggle_button(ui, index, address.clone());
                 if let Some(value) = self.value(index) {
+                    let shown = dropdown
+                        .filter(|dd| dd.display_as_item)
+                        .and_then(|dd| dd.format_value(value))
+                        .unwrap_or_else(|| value.to_owned());
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(localized_format!(
-                                "Live value    {value}",
-                                "Valore attuale    {value}"
+                                "Live value    {shown}",
+                                "Valore attuale    {shown}"
                             ))
                             .color(if frozen {
                                 AMBER
@@ -623,13 +672,6 @@ impl Watches {
                     .on_hover_text(value);
                 }
             });
-            if let Some(name) = symbol.as_deref()
-                && self.script_bound(&address)
-            {
-                self.reading_details(ui, index);
-                self.symbol_editor(ui, name);
-                return;
-            }
             let focus = self.focus_edit.take() == Some(key) && writable;
             if focus || self.edit_key != Some(key) {
                 self.edit_key = Some(key);
@@ -640,39 +682,105 @@ impl Watches {
                 self.write_error = None;
             }
             let disabled_hint = tr("Enable writes on the connected process first");
+            let read_only_dropdown = dropdown.is_some_and(|dd| dd.read_only);
+            if let Some(dd) = dropdown {
+                let current_raw = self.editable(index).unwrap_or(self.edit_value.as_str());
+                let selected_label = dd
+                    .match_item(current_raw)
+                    .map(|item| {
+                        if dd.description_only {
+                            item.label.clone()
+                        } else {
+                            format!("{}: {}", item.value, item.label)
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        if current_raw.is_empty() {
+                            tr("Select option").into()
+                        } else {
+                            current_raw.to_owned()
+                        }
+                    });
+                let mut picked: Option<String> = None;
+                ui.horizontal(|ui| {
+                    ui.label(tr("Preset"));
+                    egui::ComboBox::from_id_salt(("dropdown-picker", key))
+                        .width((ui.available_width() - 60.).clamp(120., 260.))
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for item in &dd.items {
+                                if item.value == "*" {
+                                    continue;
+                                }
+                                let text = if dd.description_only {
+                                    item.label.clone()
+                                } else {
+                                    format!("{}: {}", item.value, item.label)
+                                };
+                                let is_cur = item.value.eq_ignore_ascii_case(current_raw.trim());
+                                if ui.selectable_label(is_cur, text).clicked() {
+                                    picked = Some(item.value.clone());
+                                }
+                            }
+                        });
+                });
+                if let Some(val) = picked {
+                    self.edit_value = val.clone();
+                    if writable {
+                        match self.write_live(key, &address, &val) {
+                            Ok(()) => {
+                                self.write_error = None;
+                                ui.ctx().request_repaint();
+                            }
+                            Err(err) => self.write_error = Some(crate::desktop::i18n::engine(&err)),
+                        }
+                    } else {
+                        consent_req = Some(MenuRequest::Edit(key));
+                    }
+                }
+            }
             ui.horizontal_wrapped(|ui| {
                 let edit_id = ui.make_persistent_id(("live-value-edit", key));
+                let text_editable = writable && !read_only_dropdown;
                 let input = ui
                     .add_enabled(
-                        writable,
+                        text_editable,
                         egui::TextEdit::singleline(&mut self.edit_value)
                             .id(edit_id)
                             .desired_width(108.)
                             .hint_text(tr("New value")),
                     )
-                    .on_disabled_hover_text(disabled_hint);
-                if focus {
+                    .on_disabled_hover_text(if !writable {
+                        disabled_hint
+                    } else {
+                        tr("Choose a value from the dropdown list")
+                    });
+                if focus && text_editable {
                     input.scroll_to_me(Some(egui::Align::Center));
                     crate::desktop::focus_text(&input, &self.edit_value);
                 }
                 let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let can_write = writable && !self.edit_value.is_empty();
+                let can_write = text_editable && !self.edit_value.is_empty();
                 let write_hint = if !writable {
                     disabled_hint
+                } else if read_only_dropdown {
+                    tr("Choose a value from the dropdown list")
                 } else {
                     tr("Enter a value first")
                 };
-                let write_btn = ui
-                    .add_enabled(can_write, egui::Button::new(tr("Write")))
-                    .on_disabled_hover_text(write_hint);
-                if can_write && (write_btn.clicked() || enter) {
-                    let val = self.edit_value.clone();
-                    match self.write_live(key, &address, &val) {
-                        Ok(()) => {
-                            self.write_error = None;
-                            ui.ctx().request_repaint();
+                if !read_only_dropdown {
+                    let write_btn = ui
+                        .add_enabled(can_write, egui::Button::new(tr("Write")))
+                        .on_disabled_hover_text(write_hint);
+                    if can_write && (write_btn.clicked() || enter) {
+                        let val = self.edit_value.clone();
+                        match self.write_live(key, &address, &val) {
+                            Ok(()) => {
+                                self.write_error = None;
+                                ui.ctx().request_repaint();
+                            }
+                            Err(err) => self.write_error = Some(crate::desktop::i18n::engine(&err)),
                         }
-                        Err(err) => self.write_error = Some(crate::desktop::i18n::engine(&err)),
                     }
                 }
                 let candidate = if !self.edit_value.is_empty() {
@@ -737,6 +845,7 @@ impl Watches {
         } else {
             ui.small(tr("Select a process in Scanner to watch this address."));
         }
+        consent_req
     }
 }
 
@@ -759,6 +868,9 @@ pub struct Draft {
     hex: String,
     kind: Kind,
     units: usize,
+    packed: Option<Packed>,
+    pointer: bool,
+    steps: Vec<String>,
     error: Option<String>,
 }
 
@@ -769,6 +881,9 @@ impl Default for Draft {
             hex: String::new(),
             kind: Kind::I32,
             units: 16,
+            packed: None,
+            pointer: false,
+            steps: Vec::new(),
             error: None,
         }
     }
@@ -776,7 +891,7 @@ impl Default for Draft {
 
 pub enum Action {
     Cancel,
-    Add(Record),
+    Add(TableRecord),
 }
 
 impl Draft {
@@ -819,10 +934,81 @@ impl Draft {
         }
     }
 
+    fn build_record(&self) -> anyhow::Result<TableRecord> {
+        let expr = self.hex.trim();
+        ensure!(!expr.is_empty(), "Enter an address");
+        let offsets: Vec<String> = if self.pointer {
+            ensure!(!self.steps.is_empty(), "Add at least one pointer offset");
+            self.steps.iter().rev().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let (address, packed) = if let Some(p) = self.packed {
+            let bytes = p.byte_count()?;
+            (
+                Address {
+                    location: 1,
+                    kind: Kind::U8,
+                    bytes,
+                },
+                Some(p),
+            )
+        } else {
+            let bytes = if self.kind.text() {
+                let mult = if self.kind == Kind::Utf16 { 2 } else { 1 };
+                self.units.saturating_mul(mult)
+            } else {
+                self.kind.width()
+            };
+            (
+                Address {
+                    location: 1,
+                    kind: self.kind,
+                    bytes,
+                },
+                None,
+            )
+        };
+        if !self.pointer
+            && let Ok(parsed) = Address::parse(
+                expr,
+                address.kind,
+                if address.kind.text() { self.units } else { 1 },
+            )
+        {
+            return Ok(TableRecord {
+                description: self.name.clone(),
+                address: if packed.is_some() {
+                    Address {
+                        location: parsed.location,
+                        kind: Kind::U8,
+                        bytes: address.bytes,
+                    }
+                } else {
+                    parsed
+                },
+                base: None,
+                offsets: Vec::new(),
+                packed,
+            });
+        }
+        // Expression / module / symbol / pointer record: validate via temporary table.
+        let record = TableRecord {
+            description: self.name.clone(),
+            address,
+            base: Some(expr.to_owned()),
+            offsets,
+            packed,
+        };
+        let mut check = Table::empty();
+        check.append(vec![record.clone()])?;
+        Ok(record)
+    }
+
     pub fn draw(&mut self, ctx: &egui::Context) -> Option<Action> {
         let mut action = None;
         let modal = egui::Modal::new("manual-address".into()).show(ctx, |ui| {
-            ui.set_width(360.);
+            ui.set_width(400.);
             ui.heading(tr("Add address"));
             ui.colored_label(
                 MUTED,
@@ -834,35 +1020,133 @@ impl Draft {
                     .hint_text(tr("Optional"))
                     .desired_width(f32::INFINITY),
             );
-            ui.label(tr("Hexadecimal address"));
+            ui.label(if self.pointer {
+                tr("Base address")
+            } else {
+                tr("Hexadecimal address")
+            });
             ui.add(
                 egui::TextEdit::singleline(&mut self.hex)
-                    .hint_text(tr("e.g. 0x1234ABCD"))
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text(if self.pointer {
+                        tr("Hex address, module or symbol")
+                    } else {
+                        tr("e.g. 0x1234ABCD")
+                    })
                     .desired_width(f32::INFINITY),
             );
-            crate::desktop::kind_picker(ui, "address-type", &mut self.kind, 208.);
-            if self.kind.text() {
-                let utf16 = self.kind == Kind::Utf16;
-                let max = if utf16 { 2048 } else { 4096 };
-                self.units = self.units.clamp(1, max);
-                ui.horizontal(|ui| {
-                    ui.label(if utf16 {
-                        tr("Length in UTF-16 units")
-                    } else {
-                        tr("Length in bytes")
+            ui.horizontal_wrapped(|ui| {
+                let mut is_std = self.packed.is_none();
+                let mut is_aob = matches!(self.packed, Some(Packed::Bytes { .. }));
+                let mut is_bin = matches!(self.packed, Some(Packed::Bits { .. }));
+                if ui.selectable_label(is_std, tr("Standard")).clicked() {
+                    self.packed = None;
+                    is_std = true;
+                }
+                if ui.selectable_label(is_aob, tr("Array of byte")).clicked() {
+                    self.packed = Some(Packed::Bytes { size: 4, hex: true });
+                    is_aob = true;
+                }
+                if ui.selectable_label(is_bin, tr("Binary")).clicked() {
+                    self.packed = Some(Packed::Bits {
+                        start: 0,
+                        size: 1,
+                        binary: true,
                     });
-                    ui.add(egui::DragValue::new(&mut self.units).range(1..=max));
+                    is_bin = true;
+                }
+                let _ = (is_std, is_aob, is_bin);
+            });
+            match &mut self.packed {
+                None => {
+                    crate::desktop::kind_picker(ui, "address-type", &mut self.kind, 208.);
+                    if self.kind.text() {
+                        let utf16 = self.kind == Kind::Utf16;
+                        let max = if utf16 { 2048 } else { 4096 };
+                        self.units = self.units.clamp(1, max);
+                        ui.horizontal(|ui| {
+                            ui.label(if utf16 {
+                                tr("Length in UTF-16 units")
+                            } else {
+                                tr("Length in bytes")
+                            });
+                            ui.add(egui::DragValue::new(&mut self.units).range(1..=max));
+                        });
+                    }
+                }
+                Some(Packed::Bytes { size, hex }) => {
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Length in bytes"));
+                        *size = (*size).clamp(1, 4096);
+                        ui.add(egui::DragValue::new(size).range(1..=4096));
+                        ui.checkbox(hex, tr("Hex"));
+                    });
+                }
+                Some(Packed::Bits {
+                    start,
+                    size,
+                    binary,
+                }) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr("Start bit"));
+                        *start = (*start).min(7);
+                        ui.add(egui::DragValue::new(start).range(0..=7));
+                        ui.label(tr("Bit length"));
+                        *size = (*size).clamp(1, 64);
+                        ui.add(egui::DragValue::new(size).range(1..=64));
+                        ui.checkbox(binary, tr("Show as binary"));
+                    });
+                }
+            }
+            if ui.checkbox(&mut self.pointer, tr("Pointer")).changed()
+                && self.pointer
+                && self.steps.is_empty()
+            {
+                self.steps.push("0".into());
+            }
+            if self.pointer {
+                ui.horizontal(|ui| {
+                    ui.strong(tr("Pointer chain"));
+                    if ui
+                        .add_enabled(self.steps.len() < 32, egui::Button::new(tr("Add offset")))
+                        .clicked()
+                    {
+                        self.steps.push("0".into());
+                    }
                 });
+                let mut remove_idx = None;
+                let can_remove = self.steps.len() > 1;
+                egui::ScrollArea::vertical()
+                    .max_height(110.)
+                    .show(ui, |ui| {
+                        for (i, step) in self.steps.iter_mut().enumerate() {
+                            ui.push_id(("draft-step", i), |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.monospace(format!("{:2}", i + 1));
+                                    ui.add(
+                                        egui::TextEdit::singleline(step)
+                                            .font(egui::TextStyle::Monospace)
+                                            .desired_width(180.)
+                                            .hint_text(tr("e.g. 20, -10 or stride*2")),
+                                    );
+                                    if can_remove && ui.button(tr("Remove")).clicked() {
+                                        remove_idx = Some(i);
+                                    }
+                                });
+                            });
+                        }
+                    });
+                if let Some(i) = remove_idx {
+                    self.steps.remove(i);
+                }
             }
             if let Some(error) = &self.error {
                 ui.colored_label(Color32::LIGHT_RED, crate::desktop::i18n::diagnostic(error));
             }
             ui.horizontal(|ui| {
                 if primary(ui, tr("Add to table")).clicked() {
-                    match Address::parse(&self.hex, self.kind, self.units) {
-                        Ok(address) => {
-                            action = Some(Action::Add(Record::direct(self.name.clone(), address)))
-                        }
+                    match self.build_record() {
+                        Ok(record) => action = Some(Action::Add(record)),
                         Err(err) => self.error = Some(err.to_string()),
                     }
                 }

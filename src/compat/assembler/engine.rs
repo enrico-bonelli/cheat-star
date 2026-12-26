@@ -424,7 +424,28 @@ fn pass1_preprocess(
     let mut code = String::new();
     let mut lua_block: Option<(usize, usize, Phase)> = None;
     let mut lua_lex = LuaLexState::default();
+    let mut shared_lua_preamble: Option<(usize, String)> = None;
     let mut offset = 0usize;
+
+    fn combine_preamble<'a>(
+        preamble: Option<&(usize, String)>,
+        body: &'a str,
+        first_line: usize,
+    ) -> (usize, std::borrow::Cow<'a, str>) {
+        if let Some((pre_line, pre_body)) = preamble {
+            let mut merged = String::with_capacity(pre_body.len() + body.len() + 8);
+            merged.push_str(pre_body);
+            let pre_end = pre_line + pre_body.bytes().filter(|&b| b == b'\n').count();
+            let gap = first_line.saturating_sub(pre_end).max(1);
+            for _ in 0..gap {
+                merged.push('\n');
+            }
+            merged.push_str(body);
+            (*pre_line, std::borrow::Cow::Owned(merged))
+        } else {
+            (first_line, std::borrow::Cow::Borrowed(body))
+        }
+    }
 
     for (index, raw_slice) in script.split_inclusive('\n').enumerate() {
         backend.check_progress()?;
@@ -445,18 +466,31 @@ fn pass1_preprocess(
             let body = &script[from..start];
             lua_block = None;
             lua_lex = LuaLexState::default();
-            if phase_selected(block_phase, enable)
+            if block_phase == Phase::Shared
+                && shared_lua
+                && (marker(raw, "[enable]") || marker(raw, "[disable]"))
                 && !body.trim().is_empty()
-                && let Some(returned) = backend.eval_lua(body, block_phase, first_line)?
-                && !returned.trim().is_empty()
             {
-                push_aa_lines(
-                    &returned,
-                    first_line,
-                    &mut defines,
-                    &mut lines_out,
-                    &mut expanded_bytes,
-                )?;
+                // Keep shared `{$lua}` preamble in scope for `[ENABLE]`/`[DISABLE]`.
+                shared_lua_preamble = Some((first_line, body.to_owned()));
+            } else if phase_selected(block_phase, enable) {
+                let preamble = (block_phase != Phase::Shared)
+                    .then(|| shared_lua_preamble.take())
+                    .flatten();
+                if !body.trim().is_empty() || preamble.is_some() {
+                    let (eval_line, merged) = combine_preamble(preamble.as_ref(), body, first_line);
+                    if let Some(returned) = backend.eval_lua(&merged, block_phase, eval_line)?
+                        && !returned.trim().is_empty()
+                    {
+                        push_aa_lines(
+                            &returned,
+                            eval_line,
+                            &mut defines,
+                            &mut lines_out,
+                            &mut expanded_bytes,
+                        )?;
+                    }
+                }
             }
             raw
         } else {
@@ -528,19 +562,36 @@ fn pass1_preprocess(
             "Unterminated string or comment inside {{$lua}} block"
         );
         let body = &script[from..];
-        if phase_selected(block_phase, enable)
-            && !body.trim().is_empty()
-            && let Some(returned) = backend.eval_lua(body, block_phase, first_line)?
-            && !returned.trim().is_empty()
-        {
-            push_aa_lines(
-                &returned,
-                first_line,
-                &mut defines,
-                &mut lines_out,
-                &mut expanded_bytes,
-            )?;
+        if phase_selected(block_phase, enable) {
+            let preamble = (block_phase != Phase::Shared)
+                .then(|| shared_lua_preamble.take())
+                .flatten();
+            if !body.trim().is_empty() || preamble.is_some() {
+                let (eval_line, merged) = combine_preamble(preamble.as_ref(), body, first_line);
+                if let Some(returned) = backend.eval_lua(&merged, block_phase, eval_line)?
+                    && !returned.trim().is_empty()
+                {
+                    push_aa_lines(
+                        &returned,
+                        eval_line,
+                        &mut defines,
+                        &mut lines_out,
+                        &mut expanded_bytes,
+                    )?;
+                }
+            }
         }
+    } else if let Some((pre_line, pre_body)) = shared_lua_preamble.take()
+        && let Some(returned) = backend.eval_lua(&pre_body, Phase::Shared, pre_line)?
+        && !returned.trim().is_empty()
+    {
+        push_aa_lines(
+            &returned,
+            pre_line,
+            &mut defines,
+            &mut lines_out,
+            &mut expanded_bytes,
+        )?;
     }
     ensure!(
         comments.end.is_none(),
@@ -943,15 +994,25 @@ fn compile_plan_inner(
                     format!("Line {line_no}: label '{prefix}' placed outside an origin block")
                 })?;
                 current.items.push(AsmItem::Label(prefix_lower));
-            } else {
-                let addr =
-                    resolve_address_expr(prefix, &local_symbols, backend).with_context(|| {
-                        format!("Line {line_no}: failed to resolve origin '{prefix}'")
-                    })?;
+            } else if let Ok(addr) = resolve_address_expr(prefix, &local_symbols, backend) {
                 blocks.push(OriginBlock {
                     address: addr,
                     items: Vec::new(),
                 });
+            } else if !blocks.is_empty()
+                && identifier(prefix)
+                && !prefix.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                spellings
+                    .entry(prefix_lower.clone())
+                    .or_insert_with(|| prefix.to_owned());
+                declared_labels.insert(prefix_lower.clone());
+                let current = blocks.last_mut().expect("non-empty blocks");
+                current.items.push(AsmItem::Label(prefix_lower));
+            } else {
+                resolve_address_expr(prefix, &local_symbols, backend).with_context(|| {
+                    format!("Line {line_no}: failed to resolve origin '{prefix}'")
+                })?;
             }
             text = rest;
             if text.is_empty() {
@@ -1679,12 +1740,12 @@ impl AaBackend for ImageBackend<'_> {
         let found = match module {
             Some(m) => self
                 .image
-                .aob_scan_module_unique(m, pattern, "", &self.progress)?,
+                .aob_scan_module_first(m, pattern, "", &self.progress)?,
             None => self
                 .image
-                .aob_scan_unique(pattern, 0..u64::MAX, "", &self.progress)?,
+                .aob_scan_first(pattern, 0..u64::MAX, "", &self.progress)?,
         };
-        found.context("AOB pattern not found or ambiguous")
+        found.context("AOB pattern not found")
     }
     fn read_bytes(&self, address: u64, len: usize) -> Result<Vec<u8>> {
         self.image
@@ -1736,12 +1797,12 @@ impl AaBackend for ImageMutBackend<'_> {
         let found = match module {
             Some(m) => self
                 .image
-                .aob_scan_module_unique(m, pattern, "", self.progress)?,
+                .aob_scan_module_first(m, pattern, "", self.progress)?,
             None => self
                 .image
-                .aob_scan_unique(pattern, 0..u64::MAX, "", self.progress)?,
+                .aob_scan_first(pattern, 0..u64::MAX, "", self.progress)?,
         };
-        found.context("AOB pattern not found or ambiguous")
+        found.context("AOB pattern not found")
     }
     fn read_bytes(&self, address: u64, len: usize) -> Result<Vec<u8>> {
         self.image
@@ -1831,12 +1892,12 @@ impl AaBackend for SessionBackend<'_> {
         let found = match module {
             Some(m) => self
                 .session
-                .aob_scan_module_unique(m, pattern, "", &self.progress)?,
+                .aob_scan_module_first(m, pattern, "", &self.progress)?,
             None => self
                 .session
-                .aob_scan_unique(pattern, 0..u64::MAX, "", &self.progress)?,
+                .aob_scan_first(pattern, 0..u64::MAX, "", &self.progress)?,
         };
-        found.context("AOB pattern not found or ambiguous")
+        found.context("AOB pattern not found")
     }
     fn read_bytes(&self, address: u64, len: usize) -> Result<Vec<u8>> {
         self.session.read_bytes(address, len)

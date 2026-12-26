@@ -194,7 +194,8 @@ fn host_interfaces_are_not_in_the_script_environment() {
             Block {
                 phase: Phase::Table,
                 first_line: 1,
-                source
+                source,
+                closed_by_asm: false,
             }
         )
         .is_err()
@@ -435,5 +436,31 @@ fn aa_defines_cannot_mask_table_or_registered_symbols() {
             .unwrap_err()
             .to_string()
             .contains("conflicts")
+    );
+}
+
+#[test]
+fn early_return_in_one_block_does_not_skip_the_next_one() {
+    let script = "{$lua}
+local tag = 'one'
+[ENABLE]
+print(tag)
+do return end
+{$asm}
+{$lua}
+print('two')
+[DISABLE]
+print('off')
+";
+    validate_entry_script(script).unwrap();
+    let run = table("", script).run_lua(Some(4)).unwrap();
+    assert_eq!(run.output, ["one", "two", "off"]);
+    assert_eq!(run.chunks, 4);
+    // Blocks after `{$asm}` are still checked, on their own.
+    let broken = script.replace("print('two')", "print('two'");
+    let error = validate_entry_script(&broken).unwrap_err().to_string();
+    assert!(
+        error.contains("Line 9") || error.contains("Line 8"),
+        "{error}"
     );
 }

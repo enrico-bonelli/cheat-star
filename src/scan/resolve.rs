@@ -35,6 +35,7 @@ pub struct Watch {
     pub kind: Kind,
     pub bytes: usize,
     pub(super) display: DisplayMode,
+    pub packed: Option<crate::Packed>,
 }
 
 impl From<Address> for Watch {
@@ -45,6 +46,7 @@ impl From<Address> for Watch {
             kind: address.kind,
             bytes: address.bytes,
             display: DisplayMode::Standard,
+            packed: None,
         }
     }
 }
@@ -239,6 +241,20 @@ fn observe_with(
     )?;
     let mut buffer = [0; 4096];
     let size = watch.bytes;
+    if let Some(packed) = watch.packed {
+        let expected = packed.byte_count()?;
+        ensure!(
+            size == expected && (1..=buffer.len()).contains(&size),
+            "Invalid data size"
+        );
+        read(at, &mut buffer[..size])?;
+        let value = packed.format(&buffer[..size]);
+        return Ok(Reading {
+            location: at,
+            editable: value.clone(),
+            value,
+        });
+    }
     ensure!(
         (1..=buffer.len()).contains(&size)
             && (watch.kind.text() || size == watch.kind.width())
@@ -465,6 +481,17 @@ impl Session {
         )?;
         let mut buffer = [0u8; 4096];
         let size = watch.bytes;
+        if let Some(packed) = watch.packed {
+            let expected = packed.byte_count()?;
+            ensure!(
+                size == expected && (1..=buffer.len()).contains(&size),
+                "Invalid data size"
+            );
+            reader.read(at, &mut buffer[..size])?;
+            self.process.check()?;
+            let value = packed.format(&buffer[..size]);
+            return Ok((value, None));
+        }
         ensure!(
             (1..=buffer.len()).contains(&size)
                 && (watch.kind.text() || size == watch.kind.width())

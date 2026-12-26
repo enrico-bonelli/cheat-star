@@ -844,3 +844,100 @@ fn regression_last_address_page() {
     let new = image.scan(Some(&old), Filter::Unchanged, &p, 64).unwrap();
     assert_eq!(new.count(), 4095);
 }
+
+#[test]
+fn float_rounded_matches_ce_decimal_precision_and_parallel_first_scan() {
+    let mut seg = Vec::new();
+    for v in [99.4f32, 99.6, 100.0, 100.3, 100.6, 100.34, 100.4] {
+        seg.extend_from_slice(&v.to_le_bytes());
+    }
+    let hex: String = seg
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let json = format!(
+        r#"{{"pointer_size":8,"segments":[{{"address":"1000","protection":"W","bytes":"{hex}"}}]}}"#
+    );
+    let img = MemoryImage::parse(json.as_bytes()).unwrap();
+
+    // Rounded "100" matches 99.6, 100.0, 100.3, 100.34, 100.4 (all round to 100), not 99.4 or 100.6.
+    let r0 = img
+        .scan(
+            None,
+            Filter::rounded(Kind::F32, "100").unwrap(),
+            &Progress::default(),
+            16,
+        )
+        .unwrap();
+    let addrs0: Vec<u64> = r0.hits().iter().map(|h| h.address).collect();
+    assert_eq!(addrs0, vec![0x1004, 0x1008, 0x100C, 0x1014, 0x1018]);
+
+    // Rounded "100.3" matches 100.3 and 100.34, not 100.0 or 100.4.
+    let r1 = img
+        .scan(
+            None,
+            Filter::rounded(Kind::F32, "100.3").unwrap(),
+            &Progress::default(),
+            16,
+        )
+        .unwrap();
+    let addrs1: Vec<u64> = r1.hits().iter().map(|h| h.address).collect();
+    assert_eq!(addrs1, vec![0x100C, 0x1014]);
+
+    // Exact "100" matches only 100.0.
+    let ex = img
+        .scan(
+            None,
+            Filter::exact(Kind::F32, "100").unwrap(),
+            &Progress::default(),
+            16,
+        )
+        .unwrap();
+    assert_eq!(ex.hits().len(), 1);
+    assert_eq!(ex.hits()[0].address, 0x1008);
+
+    // Parallel first-scan path (>= 8 MiB): hits stay sorted in ascending address order.
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(10 * 1024 * 1024).unwrap();
+    for pos in [
+        0u64,
+        3 * 1024 * 1024 + 4,
+        7 * 1024 * 1024 + 8,
+        9 * 1024 * 1024 + 12,
+    ] {
+        file.write_all_at(&100.3f32.to_le_bytes(), pos).unwrap();
+    }
+    let par = run(&file, None, Filter::rounded(Kind::F32, "100").unwrap()).unwrap();
+    let got: Vec<u64> = par.hits().iter().map(|h| h.address).collect();
+    assert_eq!(
+        got,
+        vec![
+            0,
+            3 * 1024 * 1024 + 4,
+            7 * 1024 * 1024 + 8,
+            9 * 1024 * 1024 + 12
+        ]
+    );
+}
+
+#[test]
+fn rounded_and_between_scans_strictly_obey_memory_limit_across_threads() {
+    // 10 MiB zero-filled file triggers multi-threaded scan (>= 8 MiB).
+    // Both Rounded(0.0) and Between(-1.0..1.0) match every page and must fail
+    // fast once the shared 2 MiB limit is reached.
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(10 * 1024 * 1024).unwrap();
+    let span = 0..10 * 1024 * 1024;
+    let ranges = std::slice::from_ref(&span);
+    for filter in [
+        Filter::rounded(Kind::F32, "0").unwrap(),
+        Filter::between(Kind::F32, "-1", "1").unwrap(),
+    ] {
+        let p = Progress::default();
+        let err = search(&file, process(), ranges, None, filter, &p, 2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 MiB limit"), "unexpected error: {err}");
+    }
+}

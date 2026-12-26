@@ -1,13 +1,20 @@
 //! Draft changes stay local until the user applies the entire entry.
 use crate::desktop::i18n::tr;
 use crate::desktop::{Editor, MUTED, kind_picker, primary};
-use cheat_star::{ValueSettings, scan::Kind};
+use cheat_star::{Packed, ValueSettings, scan::Kind};
 use eframe::egui::{self, Color32, Context, Ui};
 
 pub struct Dialog {
     index: usize,
     value: ValueSettings,
     error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueMode {
+    Standard,
+    Aob,
+    Binary,
 }
 
 impl Dialog {
@@ -21,22 +28,81 @@ impl Dialog {
 
     fn fields(&mut self, ui: &mut Ui) {
         let v = &mut self.value;
-        ui.horizontal(|ui| {
-            ui.label(tr("Type"));
-            let previous = v.kind;
-            kind_picker(ui, "entry-type", &mut v.kind, 188.);
-            if v.kind.text() {
-                if !previous.text() {
-                    v.units = 16;
-                }
-                let utf16 = v.kind == Kind::Utf16;
-                ui.label(tr("Length"));
-                ui.add(
-                    egui::DragValue::new(&mut v.units).range(1..=if utf16 { 2048 } else { 4096 }),
-                );
-                ui.small(if utf16 { tr("code units") } else { "bytes" });
+        let mut mode = match v.packed {
+            None => ValueMode::Standard,
+            Some(Packed::Bytes { .. }) => ValueMode::Aob,
+            Some(Packed::Bits { .. }) => ValueMode::Binary,
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Format"));
+            if ui
+                .selectable_value(&mut mode, ValueMode::Standard, tr("Standard"))
+                .changed()
+            {
+                v.packed = None;
+            }
+            if ui
+                .selectable_value(&mut mode, ValueMode::Aob, tr("Array of byte"))
+                .changed()
+            {
+                v.packed = Some(Packed::Bytes { size: 4, hex: true });
+            }
+            if ui
+                .selectable_value(&mut mode, ValueMode::Binary, tr("Binary"))
+                .changed()
+            {
+                v.packed = Some(Packed::Bits {
+                    start: 0,
+                    size: 1,
+                    binary: true,
+                });
             }
         });
+        match &mut v.packed {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.label(tr("Type"));
+                    let previous = v.kind;
+                    kind_picker(ui, "entry-type", &mut v.kind, 188.);
+                    if v.kind.text() {
+                        if !previous.text() {
+                            v.units = 16;
+                        }
+                        let utf16 = v.kind == Kind::Utf16;
+                        ui.label(tr("Length"));
+                        ui.add(
+                            egui::DragValue::new(&mut v.units)
+                                .range(1..=if utf16 { 2048 } else { 4096 }),
+                        );
+                        ui.small(if utf16 { tr("code units") } else { "bytes" });
+                    }
+                });
+            }
+            Some(Packed::Bytes { size, hex }) => {
+                ui.horizontal(|ui| {
+                    ui.label(tr("Length"));
+                    *size = (*size).clamp(1, 4096);
+                    ui.add(egui::DragValue::new(size).range(1..=4096));
+                    ui.small("bytes");
+                    ui.checkbox(hex, tr("Hex"));
+                });
+            }
+            Some(Packed::Bits {
+                start,
+                size,
+                binary,
+            }) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr("Start bit"));
+                    *start = (*start).min(7);
+                    ui.add(egui::DragValue::new(start).range(0..=7));
+                    ui.label(tr("Bit length"));
+                    *size = (*size).clamp(1, 64);
+                    ui.add(egui::DragValue::new(size).range(1..=64));
+                    ui.checkbox(binary, tr("Show as binary"));
+                });
+            }
+        }
         ui.horizontal(|ui| {
             ui.label(tr("Base address"));
             ui.add(

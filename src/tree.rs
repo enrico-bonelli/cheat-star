@@ -47,6 +47,11 @@ impl Table {
 
     /// Reject stale undo records before modifying the entry list.
     pub fn restore(&mut self, outline: Outline, removed: Option<Entry>) -> Result<()> {
+        self.restore_entries(outline, removed.into_iter().collect())
+    }
+
+    /// Restore an outline along with any entries previously deleted from the table.
+    pub fn restore_entries(&mut self, outline: Outline, removed: Vec<Entry>) -> Result<()> {
         ensure!(
             outline.source.ptr_eq(&Arc::downgrade(&self.source)),
             "Undo belongs to another document"
@@ -104,6 +109,46 @@ impl Table {
         }
         self.reindex();
         Some(removed)
+    }
+
+    /// Delete one or more selected entries (and their nested subtrees), whether
+    /// newly added or originally saved in the XML table. Returns all removed
+    /// entries so the caller can restore them with [`Table::restore_entries`].
+    pub fn delete(&mut self, indices: &[usize]) -> Result<Vec<Entry>> {
+        let n = self.entries.len();
+        ensure!(!indices.is_empty(), "Select at least one entry");
+        let mut remove_mask = vec![false; n];
+        let mut end = 0;
+        for i in indices.iter().copied().collect::<BTreeSet<_>>() {
+            ensure!(i < n, "Unknown table row");
+            if i < end {
+                continue;
+            }
+            end = self.entries[i].end;
+            for slot in &mut remove_mask[i..end] {
+                *slot = true;
+            }
+        }
+        let before = self.outline();
+        let mut new_index = vec![None; n];
+        let mut kept = Vec::with_capacity(n);
+        let mut removed = Vec::new();
+        for (i, mut entry) in self.entries.drain(..).enumerate() {
+            if remove_mask[i] {
+                removed.push(entry);
+            } else {
+                entry.parent = entry.parent.and_then(|p| new_index[p]);
+                new_index[i] = Some(kept.len());
+                kept.push(entry);
+            }
+        }
+        self.entries = kept;
+        self.reindex();
+        if let Err(err) = self.to_xml() {
+            self.restore_entries(before, removed)?;
+            return Err(err);
+        }
+        Ok(removed)
     }
 
     /// Move entire subtrees once, even when both parent and child are selected.
@@ -206,6 +251,8 @@ impl Table {
                 source_string: None,
                 packed: None,
                 original_value: None,
+                original_script: None,
+                original_hotkeys: None,
                 original_parent: None,
                 id: id.to_string(),
                 description: Field::new_value("New group".into()),
@@ -279,8 +326,43 @@ impl Table {
                 "\n"
             },
         };
+        let mut root_edits = Vec::new();
+        if self.original_lua.is_some() {
+            let existing: Vec<_> = root
+                .children()
+                .filter(|n| n.has_tag_name("LuaScript"))
+                .collect();
+            ensure!(existing.len() <= 1, "Multiple <LuaScript> fields");
+            if let Some(node) = existing.into_iter().next() {
+                ensure!(
+                    node.attributes().len() == 0 && node.children().all(|n| n.is_text()),
+                    "Cannot replace enriched <LuaScript> content"
+                );
+                let replacement = match &self.lua {
+                    Some(text) if !text.is_empty() => {
+                        format!("<LuaScript>{}</LuaScript>", partial_escape(text.as_str()))
+                    }
+                    _ => String::new(),
+                };
+                root_edits.push((node.range(), replacement));
+            } else if let Some(text) = &self.lua
+                && !text.is_empty()
+            {
+                let span = root.range();
+                let raw = &source[span.clone()];
+                let at = span.start + raw.rfind("</").context("Missing XML closing tag")?;
+                root_edits.push((
+                    at..at,
+                    format!(
+                        "  <LuaScript>{}</LuaScript>{}",
+                        partial_escape(text.as_str()),
+                        writer.newline
+                    ),
+                ));
+            }
+        }
         writer.output.push_str(&source[..root.range().start]);
-        writer.container(root, 0, self.entries.len(), Vec::new())?;
+        writer.container(root, 0, self.entries.len(), root_edits)?;
         writer.output.push_str(&source[root.range().end..]);
         Ok(writer.output)
     }
@@ -396,9 +478,19 @@ impl Writer<'_, '_> {
     fn entry(&mut self, index: usize) -> Result<usize> {
         let e = &self.table.entries[index];
         let end = e.end;
+        let label = || {
+            if e.description.value.is_empty() {
+                format!("Entry #{}", e.id)
+            } else {
+                format!("Entry #{} ({:?})", e.id, e.description.value)
+            }
+        };
         if let Some(template) = e.template {
             let node = self.nodes[template];
-            self.container(node, index + 1, end, e.patches(node, self.source)?)?;
+            let patches = e
+                .patches(node, self.source)
+                .with_context(|| format!("{} cannot be saved", label()))?;
+            self.container(node, index + 1, end, patches)?;
         } else if e.kind == "Group" {
             let name = partial_escape(e.description.value.as_str());
             self.output.push_str(&format!("<CheatEntry><ID>{}</ID><Description>\"{name}\"</Description><GroupHeader>1</GroupHeader>",e.id));
@@ -408,10 +500,31 @@ impl Writer<'_, '_> {
                 self.output.push_str("</CheatEntries>");
             }
             self.output.push_str("</CheatEntry>");
+        } else if let Some(script) = &e.script {
+            let name = partial_escape(e.description.value.as_str());
+            let body = partial_escape(script.as_str());
+            let hotkeys_xml = e
+                .hotkeys
+                .as_deref()
+                .map(crate::Hotkey::list_xml)
+                .unwrap_or_default();
+            self.output.push_str(&format!(
+                "<CheatEntry><ID>{}</ID><Description>\"{name}\"</Description><VariableType>Auto Assembler Script</VariableType><AssemblerScript>{body}</AssemblerScript>{hotkeys_xml}",
+                e.id
+            ));
+            if index + 1 < end {
+                self.output.push_str("<CheatEntries>");
+                self.extra_entries(index + 1, end)?;
+                self.output.push_str("</CheatEntries>");
+            }
+            self.output.push_str("</CheatEntry>");
         } else {
             let mut raw = String::new();
-            self.table.watch(index)?;
-            e.write_record(&mut raw)?;
+            self.table
+                .watch(index)
+                .with_context(|| format!("{} has an invalid address", label()))?;
+            e.write_record(&mut raw)
+                .with_context(|| format!("{} cannot be saved", label()))?;
             self.output
                 .push_str(&raw.trim_start().replace('\n', self.newline));
         }

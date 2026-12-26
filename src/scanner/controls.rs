@@ -219,6 +219,22 @@ impl Scanner {
                     }
                     self.error = None;
                 }
+                if matches!(self.kind, Kind::F32 | Kind::F64)
+                    && self.mode == Mode::Exact
+                    && !self.unknown
+                {
+                    let mut rounded = !self.exact_float;
+                    if ui
+                        .checkbox(&mut rounded, tr("Rounded"))
+                        .on_hover_text(tr(
+                            "Match values that round to the typed decimal precision (Cheat Engine default)",
+                        ))
+                        .changed()
+                    {
+                        self.exact_float = !rounded;
+                        self.error = None;
+                    }
+                }
             } else {
                 ui.small(tr("Case sensitive"));
             }

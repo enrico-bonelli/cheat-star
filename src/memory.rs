@@ -1,6 +1,7 @@
 //! Memory browser bound to the current scanner session.
 mod disasm;
 mod grid;
+mod structure;
 mod watchpoint;
 use crate::desktop::i18n::tr;
 use crate::desktop::{ACCENT, INK, MUTED, SURFACE, TEXT, kind_picker, primary};
@@ -8,19 +9,50 @@ use anyhow::{Result, ensure};
 use cheat_star::{
     Address, Record,
     scan::{
-        Kind, Session, assemble_line,
+        AccessError, GuardedPatch, Kind, Session, WritePolicy, assemble_line,
         memory::{MemoryPage, ROW_BYTES},
         nop_bytes,
     },
 };
 use eframe::egui::{self, Align2, Color32, Context, FontId, Key, RichText, Sense, Ui, pos2, vec2};
 use std::time::{Duration, Instant};
+pub use structure::StructureWindow;
 pub use watchpoint::{WatchpointWindow, watch_size_for_kind};
 
 const INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const DEFAULT_PAGE: usize = 4096;
 const MAX_END: u64 = !0xf;
 const CHANGED: Color32 = Color32::from_rgb(255, 190, 94);
+
+/// Patch an instruction in the Disassembler using Stop-All + RIP guard with
+/// `WritePolicy::CodePatch`, so normal `r-xp` code pages can be NOPed or
+/// re-assembled safely. Returns `Ok(false)` when pre-image bytes changed.
+fn patch_disasm_instruction(
+    session: &Session,
+    address: u64,
+    expected: Vec<u8>,
+    bytes: Vec<u8>,
+) -> Result<bool> {
+    let end = address
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(|| anyhow::anyhow!("Address overflow"))?;
+    let patch = GuardedPatch {
+        address,
+        expected: Some(expected),
+        bytes,
+    };
+    match session.guarded_code_patch_with_policy(
+        &[patch],
+        &[(address, end)],
+        WritePolicy::CodePatch,
+    ) {
+        Ok(()) => Ok(true),
+        Err(err) if err.downcast_ref::<AccessError>() == Some(&AccessError::StaleBytes) => {
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
 
 fn parse_hex_byte(input: &str) -> Result<u8> {
     let trimmed = input.trim();
@@ -84,6 +116,7 @@ pub struct Viewer {
     page_size: Option<usize>,
     reveal: bool,
     pub draft: Option<super::watch::Draft>,
+    pub dissect: Option<u64>,
     pub request_writes: bool,
     pub wrote: bool,
     focus_value: bool,
@@ -390,6 +423,18 @@ impl Viewer {
                     self.last = None;
                     self.disasm.invalidate();
                 }
+                if ui
+                    .add_enabled(
+                        self.selected.is_some() || self.origin != 0,
+                        egui::Button::new(tr("Dissect structure")),
+                    )
+                    .clicked()
+                {
+                    let base = self.selected.unwrap_or(self.origin);
+                    if base != 0 {
+                        self.dissect = Some(base);
+                    }
+                }
                 let mut auto = !self.paused;
                 if ui.checkbox(&mut auto, "Auto · 1 s").changed() {
                     self.paused = !auto;
@@ -508,7 +553,7 @@ impl Viewer {
                     }
                     disasm::Event::Nop { address, expected } => {
                         let outcome = nop_bytes(expected.len()).and_then(|bytes| {
-                            session.write_bytes_if_unchanged(address, &expected, &bytes)
+                            patch_disasm_instruction(session, address, expected, bytes)
                         });
                         self.note = None;
                         match outcome {
@@ -552,9 +597,9 @@ impl Viewer {
                                     ));
                                 } else {
                                     bytes.resize(expected.len(), 0x90);
-                                    match session
-                                        .write_bytes_if_unchanged(address, &expected, &bytes)
-                                    {
+                                    match patch_disasm_instruction(
+                                        session, address, expected, bytes,
+                                    ) {
                                         Ok(written) => {
                                             self.error = None;
                                             self.disasm.reselect = !written;
@@ -1631,9 +1676,27 @@ mod tests {
         assert_eq!(viewer.start, fn_addr);
         wait_disasm(&mut viewer);
 
-        // NOP on r-xp fails cleanly under conservative WritePolicy::PrivateData.
+        // NOP on r-xp now succeeds via RIP-guarded WritePolicy::CodePatch.
+        let orig_insn = viewer
+            .disasm
+            .instructions
+            .as_ref()
+            .and_then(|insns| insns.iter().find(|i| i.address == fn_addr))
+            .cloned()
+            .expect("decoded instruction at fn_addr");
         click_label(&mut viewer, "NOP instruction");
-        assert!(viewer.error.is_some(), "expected r-xp NOP to be rejected");
+        assert!(
+            viewer.error.is_none() && viewer.wrote,
+            "expected r-xp NOP to succeed via guarded_code_patch, got error={:?}",
+            viewer.error
+        );
+        assert_eq!(
+            rw_session
+                .read_bytes(fn_addr, orig_insn.bytes.len())
+                .unwrap(),
+            vec![0x90; orig_insn.bytes.len()]
+        );
+        viewer.wrote = false;
 
         // Jump to writable rw-p buffer, verify `mov rbp,rsp`, click NOP instruction,
         // and confirm 0x90 bytes are written and refreshed.

@@ -1546,3 +1546,40 @@ fn scan_result_change_value_with_quick_consent_edits_live_memory() {
     assert_eq!(lines.next().unwrap().unwrap(), "OK");
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn delete_saved_entry_and_undo_work_from_gui() {
+    let ctx = Context::default();
+    style(&ctx);
+    let mut app = App::default();
+    frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, "Explore the example");
+    frame(&ctx, &mut app, vec![]);
+    let initial_len = app.doc.as_ref().unwrap().table.entries.len();
+    // Delete a saved entry via context menu ("Delete").
+    click_with(&ctx, &mut app, "Energy", egui::PointerButton::Secondary);
+    frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, "Delete");
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(
+        app.doc.as_ref().unwrap().table.entries.len(),
+        initial_len - 1
+    );
+    assert!(app.doc.as_ref().unwrap().table.changed());
+    // Ctrl+Z restores the deleted saved entry losslessly.
+    shortcut(&ctx, &mut app, Key::Z, Modifiers::COMMAND);
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.doc.as_ref().unwrap().table.entries.len(), initial_len);
+    assert!(!app.doc.as_ref().unwrap().table.changed());
+    // Delete via keyboard Delete key and undo again.
+    shortcut(&ctx, &mut app, Key::Delete, Modifiers::NONE);
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(
+        app.doc.as_ref().unwrap().table.entries.len(),
+        initial_len - 1
+    );
+    shortcut(&ctx, &mut app, Key::Z, Modifiers::COMMAND);
+    frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.doc.as_ref().unwrap().table.entries.len(), initial_len);
+    assert!(!app.doc.as_ref().unwrap().table.changed());
+}

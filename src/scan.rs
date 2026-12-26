@@ -293,6 +293,7 @@ impl Snapshot {
                 "Next scan requires the same type and encoded length ({} bytes)",
                 self.width
             ),
+            Filter::Rounded(r) => ensure!(r.kind == self.kind, "Next scan requires the same type"),
             Filter::Unknown(_) => anyhow::bail!("Unknown is only available for the first scan"),
             Filter::Increased | Filter::Decreased if self.kind.text() => {
                 anyhow::bail!("Text supports Exact, Changed and Unchanged")
@@ -417,6 +418,14 @@ pub(super) fn writable_ranges(maps: &str, policy: WritePolicy) -> Vec<Range<u64>
         })
         .map(|r| r.span)
         .collect()
+}
+
+/// Return true when `[address, end)` lies within a single private writable
+/// mapping (`rw-p` or `rwxp`), used to verify session-owned script caves.
+pub(super) fn is_private_writable_cave(maps: &str, address: u64, end: u64) -> bool {
+    readable(maps)
+        .filter(|r| matches!(r.permissions.as_str(), "rw-p" | "rwxp"))
+        .any(|r| r.span.start <= address && end <= r.span.end)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -659,6 +668,7 @@ fn search(
             return Ok(out);
         }
         Filter::Exact(e) => e.kind,
+        Filter::Rounded(r) => r.kind,
         Filter::Between(b) => b.kind,
         Filter::Unknown(kind) => {
             ensure!(!kind.text(), "Unknown requires a numeric type");
@@ -676,14 +686,12 @@ fn search(
 
 // Short reads are consumed before advancing. Never join text across read errors
 // or mapping boundaries. Each block starts at a page-aligned address on Linux.
-fn blocks(
+fn blocks_shard(
     file: &impl Source,
     ranges: &[Range<u64>],
     progress: &Progress,
     mut visit: impl FnMut(u64, &[u8], bool) -> Result<()>,
 ) -> Result<u64> {
-    let total = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
-    progress.total.store(total, Relaxed);
     let mut buffer = vec![0; BLOCK];
     let mut skipped = 0;
     for range in ranges {
@@ -712,6 +720,18 @@ fn blocks(
             progress.done.fetch_add(step as u64, Relaxed);
         }
     }
+    Ok(skipped)
+}
+
+fn blocks(
+    file: &impl Source,
+    ranges: &[Range<u64>],
+    progress: &Progress,
+    visit: impl FnMut(u64, &[u8], bool) -> Result<()>,
+) -> Result<u64> {
+    let total = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+    progress.total.store(total, Relaxed);
+    let skipped = blocks_shard(file, ranges, progress, visit)?;
     ensure!(skipped < total, "No region could be read");
     Ok(skipped)
 }

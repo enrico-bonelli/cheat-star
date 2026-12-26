@@ -1,4 +1,13 @@
 use super::*;
+
+pub(super) struct BatchEdit {
+    keys: Vec<usize>,
+    value: String,
+    freeze: bool,
+    focus: bool,
+    error: Option<String>,
+}
+
 struct Columns {
     address: f32,
     kind: f32,
@@ -28,6 +37,9 @@ impl Editor {
 
             selected: (count > 0).then_some(0),
             dialog: None,
+            script_dialog: None,
+            hotkey_dialog: None,
+            batch_edit: None,
             report: None,
             organization: Default::default(),
             show_lua: false,
@@ -35,6 +47,7 @@ impl Editor {
             scripts: scripts::ScriptRunner::default(),
             add_requested: false,
             browse: None,
+            dissect: None,
             find_pointers: None,
             find_access: None,
             request_script_toggle: None,
@@ -42,6 +55,8 @@ impl Editor {
             request_disallow_scripts: false,
             request_value_edit: None,
             request_value_freeze: None,
+            request_batch_edit: None,
+            request_batch_freeze: None,
             reveal_added: false,
             rename: false,
         }
@@ -83,10 +98,181 @@ impl Editor {
         Ok(())
     }
 
+    pub(super) fn selected_indices(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .selected
+            .into_iter()
+            .chain(self.organization.extra.iter().copied())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn selected_watchable_keys(&self) -> Vec<usize> {
+        self.selected_indices()
+            .into_iter()
+            .filter(|&i| self.table.watch(i).is_ok())
+            .map(|i| self.table.entries[i].key())
+            .collect()
+    }
+
+    pub(super) fn open_batch_edit(&mut self, keys: Vec<usize>) {
+        if keys.is_empty() {
+            return;
+        }
+        let initial = keys
+            .first()
+            .and_then(|&k| {
+                self.watches.frozen_value(k).or_else(|| {
+                    self.table
+                        .entries
+                        .iter()
+                        .position(|e| e.key() == k)
+                        .and_then(|i| self.watches.editable(i).map(str::to_owned))
+                })
+            })
+            .unwrap_or_default();
+        self.batch_edit = Some(BatchEdit {
+            keys,
+            value: initial,
+            freeze: false,
+            focus: true,
+            error: None,
+        });
+    }
+
+    pub(super) fn freeze_keys(&mut self, keys: &[usize]) -> Result<(), String> {
+        let mut frozen = 0usize;
+        let mut first_err: Option<String> = None;
+        for &key in keys {
+            let Some(idx) = self.table.entries.iter().position(|e| e.key() == key) else {
+                continue;
+            };
+            let Ok(plan) = self.table.watch(idx) else {
+                continue;
+            };
+            if !self.watches.contains(idx) {
+                self.watches.add(idx, plan.clone());
+            }
+            let candidate = self
+                .watches
+                .frozen_value(key)
+                .or_else(|| self.watches.editable(idx).map(str::to_owned))
+                .or_else(|| self.watches.sample_editable_now(&plan));
+            let Some(val) = candidate else {
+                if first_err.is_none() {
+                    first_err = Some(tr("Enter or watch a value first").into());
+                }
+                continue;
+            };
+            match self.watches.freeze(key, plan, val) {
+                Ok(()) => frozen += 1,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(i18n::engine(&err));
+                    }
+                }
+            }
+        }
+        if frozen == 0
+            && let Some(err) = first_err
+        {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) fn draw_batch_edit(&mut self, ctx: &Context) {
+        let Some(mut dialog) = self.batch_edit.take() else {
+            return;
+        };
+        let count = dialog.keys.len();
+        let mut apply = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new("batch-edit-values".into()).show(ctx, |ui| {
+            ui.set_width(360.);
+            ui.heading(localized_format!(
+                "Change {count} values",
+                "Modifica {count} valori"
+            ));
+            ui.label(tr("New value"));
+            let input = ui.add(
+                TextEdit::singleline(&mut dialog.value)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(tr("New value")),
+            );
+            if std::mem::take(&mut dialog.focus) {
+                focus_text(&input, &dialog.value);
+            }
+            let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            ui.checkbox(&mut dialog.freeze, tr("Freeze all at this value"));
+            if let Some(err) = &dialog.error {
+                ui.colored_label(Color32::LIGHT_RED, err);
+            }
+            ui.horizontal(|ui| {
+                let can_apply = !dialog.value.is_empty();
+                apply = ui
+                    .add_enabled(
+                        can_apply,
+                        Button::new(RichText::new(tr("Apply")).color(INK).strong()).fill(ACCENT),
+                    )
+                    .clicked()
+                    || (can_apply && enter);
+                cancel = ui.button(tr("Cancel")).clicked();
+            });
+        });
+        if apply {
+            let mut ok_count = 0usize;
+            let mut failed = 0usize;
+            let mut first_err = None;
+            for &key in &dialog.keys {
+                let Some(idx) = self.table.entries.iter().position(|e| e.key() == key) else {
+                    continue;
+                };
+                let Ok(plan) = self.table.watch(idx) else {
+                    continue;
+                };
+                let res = if dialog.freeze {
+                    if !self.watches.contains(idx) {
+                        self.watches.add(idx, plan.clone());
+                    }
+                    self.watches.freeze(key, plan, dialog.value.clone())
+                } else {
+                    self.watches.write_live(key, &plan, &dialog.value)
+                };
+                match res {
+                    Ok(()) => ok_count += 1,
+                    Err(err) => {
+                        failed += 1;
+                        if first_err.is_none() {
+                            first_err = Some(i18n::engine(&err));
+                        }
+                    }
+                }
+            }
+            if failed == 0 {
+                ctx.request_repaint();
+                return;
+            }
+            let detail = first_err.unwrap_or_default();
+            dialog.error = Some(localized_format!(
+                "{ok_count} updated, {failed} failed · {detail}",
+                "{ok_count} aggiornati, {failed} non riusciti · {detail}"
+            ));
+        }
+        if !cancel && !modal.should_close() {
+            self.batch_edit = Some(dialog);
+        }
+    }
+
     pub(super) fn draw(&mut self, panes: &mut workspace::Row, find: bool, active: bool) {
         let ui = &mut panes.tools;
         if active
             && self.dialog.is_none()
+            && self.script_dialog.is_none()
+            && self.hotkey_dialog.is_none()
+            && self.batch_edit.is_none()
             && self.report.is_none()
             && self.selected.is_some()
             && ui
@@ -131,6 +317,9 @@ impl Editor {
             .retain(|i| rows.binary_search(i).is_ok());
         if active
             && self.dialog.is_none()
+            && self.script_dialog.is_none()
+            && self.hotkey_dialog.is_none()
+            && self.batch_edit.is_none()
             && self.report.is_none()
             && !ui.ctx().text_edit_focused()
             && ui
@@ -341,12 +530,25 @@ impl Editor {
             .watches
             .value(index)
             .map(|s| s.replace(['\r', '\n'], " "));
+        let dropdown = self.table.dropdown(index);
+        let displayed_current = current.as_ref().map(|raw| {
+            dropdown
+                .as_ref()
+                .filter(|dd| dd.display_as_item)
+                .and_then(|dd| dd.format_value(raw))
+                .unwrap_or_else(|| raw.clone())
+        });
         let kind = if has_script {
             "Script"
         } else {
             entry.custom_type.as_ref().unwrap_or(&entry.kind)
         };
-        let address = entry.address.value.clone();
+        let raw_address = entry.address.value.clone();
+        let address = if !entry.offsets.is_empty() && !raw_address.is_empty() {
+            format!("P→ {raw_address}")
+        } else {
+            raw_address.clone()
+        };
         let toggle_rect = toggleable.then(|| {
             let toggle_left = if group { x + 8. } else { x - 2. };
             egui::Rect::from_center_size(egui::pos2(toggle_left + 12., y), vec2(24., 20.))
@@ -416,9 +618,9 @@ impl Editor {
             MUTED,
         );
         let (value_display, value_color) = if let Some(ref fval) = frozen_val {
-            let shown = current.as_deref().unwrap_or(fval.as_str());
+            let shown = displayed_current.as_deref().unwrap_or(fval.as_str());
             (format!("[F] {shown}"), AMBER)
-        } else if let Some(ref value) = current {
+        } else if let Some(ref value) = displayed_current {
             (value.clone(), ACCENT)
         } else if let Some(status) = self.watches.status_text(index) {
             (status.to_owned(), MUTED)
@@ -564,9 +766,9 @@ impl Editor {
             } else if !group && row_double {
                 if click_pos.is_some_and(|p| p.x >= columns.value)
                     && self.watches.connected()
-                    && let Ok(plan) = self.table.watch(index)
+                    && self.table.watch(index).is_ok()
                 {
-                    if !self.watches.script_bound(&plan) && !self.watches.request_edit(entry_key) {
+                    if !self.watches.request_edit(entry_key) {
                         self.request_value_edit = Some(entry_key);
                     }
                     self.rename = false;
@@ -585,6 +787,66 @@ impl Editor {
         }
 
         let draw_menu = |this: &mut Self, ui: &mut Ui| {
+            let multi_keys = if selected && !this.organization.extra.is_empty() {
+                this.selected_watchable_keys()
+            } else {
+                Vec::new()
+            };
+            if multi_keys.len() > 1 && this.watches.connected() {
+                let n = multi_keys.len();
+                let writable = this.watches.writable();
+                if ui
+                    .button(localized_format!(
+                        "Change {n} values…",
+                        "Modifica {n} valori…"
+                    ))
+                    .clicked()
+                {
+                    if writable {
+                        this.open_batch_edit(multi_keys.clone());
+                    } else {
+                        this.request_batch_edit = Some(multi_keys.clone());
+                    }
+                    ui.close();
+                }
+                if ui
+                    .button(localized_format!("Freeze {n} values", "Blocca {n} valori"))
+                    .clicked()
+                {
+                    if writable {
+                        let _ = this.freeze_keys(&multi_keys);
+                    } else {
+                        this.request_batch_freeze = Some(multi_keys.clone());
+                    }
+                    ui.close();
+                }
+                let any_frozen = multi_keys.iter().any(|&k| this.watches.is_frozen(k));
+                if any_frozen
+                    && ui
+                        .button(localized_format!(
+                            "Unfreeze {n} values",
+                            "Sblocca {n} valori"
+                        ))
+                        .clicked()
+                {
+                    for &k in &multi_keys {
+                        this.watches.unfreeze(k);
+                    }
+                    ui.close();
+                }
+                if ui
+                    .button(localized_format!("Watch {n} values", "Monitora {n} valori"))
+                    .clicked()
+                {
+                    for idx in this.selected_indices() {
+                        if let Ok(plan) = this.table.watch(idx) {
+                            this.watches.add(idx, plan);
+                        }
+                    }
+                    ui.close();
+                }
+                ui.separator();
+            }
             if toggleable {
                 let label = if script_active {
                     tr("Deactivate script")
@@ -616,6 +878,10 @@ impl Editor {
                     this.browse = Some(target);
                     ui.close();
                 }
+                if ui.button(tr("Dissect structure")).clicked() {
+                    this.dissect = Some(target.0);
+                    ui.close();
+                }
                 if ui.button(tr("Find pointers to address")).clicked() {
                     this.find_pointers = Some(target);
                     ui.close();
@@ -635,8 +901,12 @@ impl Editor {
                 this.rename = true;
                 ui.close();
             }
-            if !address.is_empty() && ui.button(tr("Copy address")).clicked() {
-                ui.ctx().copy_text(address.clone());
+            if ui.button(tr("Edit hotkeys")).clicked() {
+                this.open_hotkey_editor(index);
+                ui.close();
+            }
+            if !raw_address.is_empty() && ui.button(tr("Copy address")).clicked() {
+                ui.ctx().copy_text(raw_address.clone());
                 ui.close();
             }
             if let Some(value) = &current
@@ -688,6 +958,9 @@ impl Editor {
 
     fn inspect(&mut self, ui: &mut Ui) {
         if self.show_lua {
+            if self.table.can_edit_lua() && ui.button(tr("Edit Table Lua")).clicked() {
+                self.open_table_lua_editor();
+            }
             if let Some(lua) = &self.table.lua {
                 preview(ui, lua);
             }
@@ -697,6 +970,54 @@ impl Editor {
             ui.weak(tr("No entry selected."));
             return;
         };
+        if !self.organization.extra.is_empty() {
+            let selected_all = self.selected_indices();
+            let watchable_keys = self.selected_watchable_keys();
+            let total = selected_all.len();
+            panel().show(ui, |ui| {
+                ui.strong(localized_format!(
+                    "{total} entries selected",
+                    "{total} voci selezionate"
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    if !watchable_keys.is_empty() && self.watches.connected() {
+                        let writable = self.watches.writable();
+                        if ui.button(tr("Change values…")).clicked() {
+                            if writable {
+                                self.open_batch_edit(watchable_keys.clone());
+                            } else {
+                                self.request_batch_edit = Some(watchable_keys.clone());
+                            }
+                        }
+                        if ui.button(tr("Freeze selected")).clicked() {
+                            if writable {
+                                let _ = self.freeze_keys(&watchable_keys);
+                            } else {
+                                self.request_batch_freeze = Some(watchable_keys.clone());
+                            }
+                        }
+                        if watchable_keys.iter().any(|&k| self.watches.is_frozen(k))
+                            && ui.button(tr("Unfreeze selected")).clicked()
+                        {
+                            for &k in &watchable_keys {
+                                self.watches.unfreeze(k);
+                            }
+                        }
+                        if ui.button(tr("Watch selected")).clicked() {
+                            for &idx in &selected_all {
+                                if let Ok(plan) = self.table.watch(idx) {
+                                    self.watches.add(idx, plan);
+                                }
+                            }
+                        }
+                    }
+                    if ui.button(tr("Delete")).clicked() {
+                        self.organization.pending = Some(organize::Command::Delete);
+                    }
+                });
+            });
+            ui.add_space(4.);
+        }
         self.inspect_support(ui, i);
         let added = self.table.is_new(i);
         let entry = &self.table.entries[i];
@@ -789,12 +1110,34 @@ impl Editor {
             if self.scripts.entry_controls(ui, &self.table, i) {
                 self.request_script_toggle = Some(i);
             }
+            self.inspect_footer_actions(ui, i, added);
             return;
         }
         let target = self.watches.memory_target(&self.table, i);
         match self.table.watch(i) {
             Ok(address) => {
-                if let Some(note) = address.display_note() {
+                if let Some(packed) = address.packed {
+                    match packed {
+                        cheat_star::Packed::Bytes { size, hex } => {
+                            let mode = if hex { tr("Hex") } else { "Dec" };
+                            ui.small(localized_format!(
+                                "Array of byte · {size} bytes · {mode}",
+                                "Array di byte · {size} byte · {mode}"
+                            ));
+                        }
+                        cheat_star::Packed::Bits {
+                            start,
+                            size,
+                            binary,
+                        } => {
+                            let mode = if binary { tr("Binary") } else { "Dec" };
+                            ui.small(localized_format!(
+                                "Binary · bit {start} · {size} bits · {mode}",
+                                "Binario · bit {start} · {size} bit · {mode}"
+                            ));
+                        }
+                    }
+                } else if let Some(note) = address.display_note() {
                     ui.label(format!("{} · {}", tr(address.kind.name()), tr(note)));
                 } else if address.kind.text() {
                     ui.small(localized_format!(
@@ -806,8 +1149,16 @@ impl Editor {
                 } else {
                     ui.small(tr(address.kind.name()));
                 }
-                if self.report.is_none() {
-                    self.watches.controls(ui, i, entry_key, address);
+                let dropdown = self.table.dropdown(i);
+                if self.report.is_none()
+                    && let Some(req) =
+                        self.watches
+                            .controls(ui, i, entry_key, address, dropdown.as_ref())
+                {
+                    match req {
+                        watch::MenuRequest::Edit(key) => self.request_value_edit = Some(key),
+                        watch::MenuRequest::Freeze(key) => self.request_value_freeze = Some(key),
+                    }
                 }
                 if target.is_some() && ui.button(tr("Browse memory")).clicked() {
                     self.browse = target;
@@ -837,11 +1188,52 @@ impl Editor {
         {
             self.request_script_toggle = Some(i);
         }
+        self.inspect_footer_actions(ui, i, added);
         let entry = &self.table.entries[i];
         if let Some(script) = &entry.script {
             ui.separator();
-            ui.strong("Auto Assembler");
-            preview(ui, script);
+            let open_editor = ui
+                .horizontal(|ui| {
+                    ui.strong("Auto Assembler");
+                    ui.button(tr("Edit script"))
+                        .on_hover_text("Ctrl+E")
+                        .clicked()
+                })
+                .inner;
+            if open_editor {
+                self.open_script_editor(i);
+            } else {
+                preview(ui, script);
+            }
+        }
+    }
+
+    fn inspect_footer_actions(&mut self, ui: &mut Ui, index: usize, added: bool) {
+        let Some(entry) = self.table.entries.get(index) else {
+            return;
+        };
+        let hk_count = entry.hotkeys().len();
+        let show_delete = !added || entry.end != index + 1;
+        let show_hk = self.organization.extra.is_empty();
+        if !show_hk && !show_delete {
+            return;
+        }
+        let hk_label = if hk_count > 0 {
+            format!("{} ({hk_count})", tr("Hotkeys"))
+        } else {
+            tr("Hotkeys").into()
+        };
+        let mut open_hotkeys = false;
+        ui.horizontal_wrapped(|ui| {
+            if show_hk && ui.button(hk_label).clicked() {
+                open_hotkeys = true;
+            }
+            if show_delete && ui.button(tr("Delete entry")).on_hover_text("Del").clicked() {
+                self.organization.pending = Some(organize::Command::Delete);
+            }
+        });
+        if open_hotkeys {
+            self.open_hotkey_editor(index);
         }
     }
 }

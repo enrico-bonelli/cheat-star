@@ -535,6 +535,9 @@ impl State {
                 };
                 let result =
                     run_aa_script_session(&session, &script, enable, policy, &mut self.symbols)?;
+                if let Some(freezer) = &self.freezer {
+                    freezer.set_symbols(self.symbols.clone());
+                }
                 return Ok(json!({
                     "context": context,
                     "patches": result.patches,
@@ -780,10 +783,8 @@ impl State {
             Watch { entry } => {
                 let plan = document()?.watch(entry)?;
                 let reading = match target()? {
-                    Target::Image(m) => m.observe(&[&plan], &Default::default()),
-                    Target::Linux { session, .. } => {
-                        session.observe(&[&plan], &Default::default())?
-                    }
+                    Target::Image(m) => m.observe(&[&plan], &self.symbols),
+                    Target::Linux { session, .. } => session.observe(&[&plan], &self.symbols)?,
                 }
                 .remove(0)?;
                 return Ok(json!({
@@ -815,7 +816,7 @@ impl State {
                     }
                     (None, None, Some(value), None, Some(entry)) => {
                         let plan = document()?.watch(entry)?;
-                        session.write_watch(&plan, &Default::default(), &value)?
+                        session.write_watch(&plan, &self.symbols, &value)?
                     }
                     _ => anyhow::bail!(
                         "Supply address with kind and value, address with hex, or entry with value"
@@ -844,9 +845,11 @@ impl State {
                 }
                 let freezer = match &self.freezer {
                     Some(f) => f,
-                    None => self
-                        .freezer
-                        .insert(Freezer::new(session, Freezer::DEFAULT_INTERVAL)?),
+                    None => {
+                        let f = Freezer::new(session, Freezer::DEFAULT_INTERVAL)?;
+                        f.set_symbols(self.symbols.clone());
+                        self.freezer.insert(f)
+                    }
                 };
                 freezer.set(entry, plan, value.clone())?;
                 return Ok(json!({
@@ -905,6 +908,13 @@ impl State {
                         ..Default::default()
                     })?,
                 };
+                if !run.symbols.is_empty() {
+                    self.symbols
+                        .extend(run.symbols.iter().map(|(k, &v)| (k.clone(), v)));
+                    if let Some(freezer) = &self.freezer {
+                        freezer.set_symbols(self.symbols.clone());
+                    }
+                }
                 return Ok(serde_json::to_value(&run)?);
             }
             Save { path } => {

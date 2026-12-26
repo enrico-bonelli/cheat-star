@@ -1848,3 +1848,337 @@ print('unexpected=' .. tostring(v))
 
     drop(vm);
 }
+
+#[test]
+fn shared_local_functions_work_in_persistent_vm_and_mixed_live_one_shot_writes() {
+    let target = Target::start();
+    let session = target.attach_writable();
+    let counter_addr = target.fields["score"];
+
+    // 1. PersistentLiveLua: `local function` before `[ENABLE]` stays in scope
+    //    for both `[ENABLE]` and `[DISABLE]`.
+    let ct_local = Table::parse(
+        r#"<CheatTable><CheatEntries>
+            <CheatEntry>
+                <ID>1</ID>
+                <Description>"Shared Local"</Description>
+                <VariableType>Auto Assembler Script</VariableType>
+                <AssemblerScript><![CDATA[{$lua}
+if syntaxcheck then return end
+local base = 10
+local function calc(n) return base + n end
+[ENABLE]
+print('en='..calc(5))
+[DISABLE]
+print('dis='..calc(20))
+]]></AssemblerScript>
+            </CheatEntry>
+        </CheatEntries></CheatTable>"#
+            .to_owned(),
+    )
+    .unwrap();
+    let vm = PersistentLiveLua::start(
+        ct_local,
+        session.clone(),
+        WritePolicy::CodePatch,
+        Duration::from_secs(5),
+        None,
+    )
+    .unwrap();
+    let empty = BTreeMap::new();
+    let on = vm.execute_entry(0, true, &empty).unwrap();
+    assert!(on.error.is_none(), "{:?}", on.error);
+    assert_eq!(on.output, ["en=15"]);
+    let off = vm.execute_entry(0, false, &empty).unwrap();
+    assert!(off.error.is_none(), "{:?}", off.error);
+    assert_eq!(off.output, ["dis=30"]);
+    drop(vm);
+
+    // 2. One-shot live `run_lua_with_options`: mixed `{$lua}` + AA writing live memory
+    //    and registering a symbol succeeds (and `local function` before `[ENABLE]` works!).
+    let ct_mixed = Table::parse(format!(
+        r#"<CheatTable><CheatEntries>
+            <CheatEntry>
+                <ID>1</ID>
+                <Description>"Mixed Live OneShot"</Description>
+                <VariableType>Auto Assembler Script</VariableType>
+                <AssemblerScript><![CDATA[{{$lua}}
+local function target_hex()
+  return string.format('%X', 0x{counter_addr:X})
+end
+[ENABLE]
+return target_hex()..':\nLiveCounter:\ndd #777\nregistersymbol(LiveCounter)\n'
+[DISABLE]
+return target_hex()..':\ndd #42\nunregistersymbol(LiveCounter)\n'
+]]></AssemblerScript>
+            </CheatEntry>
+        </CheatEntries></CheatTable>"#
+    ))
+    .unwrap();
+    let run = ct_mixed
+        .run_lua_with_options(cheat_star::lua::Session {
+            id: Some(1),
+            live: Some(&session),
+            phase: Some(true),
+            extended_stdlib: true,
+            timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(run.writes.unwrap().operations >= 1);
+    let val = u32::from_le_bytes(
+        session
+            .read_bytes(counter_addr, 4)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(val, 777);
+
+    // Disable restores 42 cleanly.
+    ct_mixed
+        .run_lua_with_options(cheat_star::lua::Session {
+            id: Some(1),
+            live: Some(&session),
+            phase: Some(false),
+            extended_stdlib: true,
+            timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        })
+        .unwrap();
+    let restored = u32::from_le_bytes(
+        session
+            .read_bytes(counter_addr, 4)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(restored, 42);
+
+    target.quit();
+}
+
+#[test]
+fn autonomous_worker_timers_fire_without_gui_pulse() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let target = Target::start();
+    let session = target.attach_writable();
+    let score_addr = target.fields["score"];
+    session
+        .write_bytes(score_addr, &100u32.to_le_bytes())
+        .unwrap();
+
+    let ct = Table::parse(format!(
+        r#"<CheatTable><CheatEntries>
+            <CheatEntry>
+                <ID>1</ID>
+                <Description>"Auto Timer"</Description>
+                <VariableType>Auto Assembler Script</VariableType>
+                <AssemblerScript><![CDATA[{{$lua}}
+[ENABLE]
+local t = createTimer(nil, true)
+t.Interval = 25
+t.OnTimer = function()
+  local cur = readInteger(0x{score_addr:X})
+  writeInteger(0x{score_addr:X}, cur + 1)
+  print('tick')
+end
+_G.__auto_t = t
+[DISABLE]
+if _G.__auto_t then _G.__auto_t.destroy(); _G.__auto_t = nil end
+]]></AssemblerScript>
+            </CheatEntry>
+        </CheatEntries></CheatTable>"#
+    ))
+    .unwrap();
+    let vm = PersistentLiveLua::start(
+        ct,
+        session.clone(),
+        WritePolicy::CodePatch,
+        Duration::from_secs(5),
+        None,
+    )
+    .unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    vm.enable_auto_timers(Duration::from_millis(20), move || {
+        wakes_cb.fetch_add(1, Relaxed);
+    })
+    .unwrap();
+
+    let on = vm.execute_entry(0, true, &BTreeMap::new()).unwrap();
+    assert!(on.error.is_none(), "{:?}", on.error);
+    assert_eq!(vm.active_timers(), 1);
+
+    // Wait WITHOUT ever calling `vm.pulse_timers()` (simulates minimized/covered GUI).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let cur = u32::from_le_bytes(
+            session
+                .read_bytes(score_addr, 4)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        if cur >= 103 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timer did not tick autonomously (score={cur})"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(wakes.load(Relaxed) > 0);
+    let reports = vm.take_auto_timer_reports();
+    assert!(!reports.is_empty());
+    assert!(reports.iter().any(|r| r.fired > 0));
+
+    assert!(
+        vm.execute_entry(0, false, &BTreeMap::new())
+            .unwrap()
+            .error
+            .is_none()
+    );
+    drop(vm);
+    target.quit();
+}
+
+#[test]
+fn shared_lua_return_and_do_return_do_not_break_or_skip_enable() {
+    // 1. Shared block ending with `return ''` separated by `{$asm}` (or directly before `[ENABLE]`)
+    // 2. Shared block with `do return end` before `[ENABLE]` (must still execute `[ENABLE]`)
+    // 3. Shared block with `local function` before `[ENABLE]` (must remain in scope)
+    let xml = r#"<CheatTable><CheatEntries>
+      <CheatEntry><ID>10</ID><Description>"ReturnWithAsm"</Description>
+        <VariableType>Auto Assembler Script</VariableType>
+        <AssemblerScript><![CDATA[{$lua}
+return ''
+{$asm}
+[ENABLE]
+{$lua}
+print('enable_10')
+[DISABLE]
+{$lua}
+print('disable_10')
+]]></AssemblerScript>
+      </CheatEntry>
+      <CheatEntry><ID>11</ID><Description>"ReturnDirect"</Description>
+        <VariableType>Auto Assembler Script</VariableType>
+        <AssemblerScript><![CDATA[{$lua}
+return ''
+[ENABLE]
+print('enable_11')
+[DISABLE]
+print('disable_11')
+]]></AssemblerScript>
+      </CheatEntry>
+      <CheatEntry><ID>12</ID><Description>"DoReturnEnd"</Description>
+        <VariableType>Auto Assembler Script</VariableType>
+        <AssemblerScript><![CDATA[{$lua}
+do return end
+[ENABLE]
+print('enable_12')
+[DISABLE]
+print('disable_12')
+]]></AssemblerScript>
+      </CheatEntry>
+      <CheatEntry><ID>13</ID><Description>"SharedLocalFn"</Description>
+        <VariableType>Auto Assembler Script</VariableType>
+        <AssemblerScript><![CDATA[{$lua}
+local function tag(s) return 'local_' .. s end
+[ENABLE]
+print(tag('on'))
+[DISABLE]
+print(tag('off'))
+]]></AssemblerScript>
+      </CheatEntry>
+    </CheatEntries></CheatTable>"#;
+    let table = Table::parse(xml.into()).unwrap();
+
+    // Verify one-shot Lua runner for all 4 entries (enables then disables).
+    for (id, expected_on, expected_off) in [
+        (10u32, "enable_10", "disable_10"),
+        (11u32, "enable_11", "disable_11"),
+        (12u32, "enable_12", "disable_12"),
+        (13u32, "local_on", "local_off"),
+    ] {
+        let rep = table.run_lua(Some(id)).unwrap();
+        assert_eq!(rep.output, vec![expected_on, expected_off], "id={id}");
+    }
+
+    // Verify persistent live Lua VM for all 4 entries.
+    let target = Target::start();
+    let session = Arc::new(
+        Process::by_pid(target.child.id())
+            .unwrap()
+            .attach_writable()
+            .unwrap(),
+    );
+    let vm = PersistentLiveLua::start(
+        table,
+        session,
+        WritePolicy::CodePatch,
+        Duration::from_secs(5),
+        None,
+    )
+    .unwrap();
+    for (idx, expected_on, expected_off) in [
+        (0usize, "enable_10", "disable_10"),
+        (1usize, "enable_11", "disable_11"),
+        (2usize, "enable_12", "disable_12"),
+        (3usize, "local_on", "local_off"),
+    ] {
+        let on = vm.execute_entry(idx, true, &BTreeMap::new()).unwrap();
+        assert!(on.error.is_none(), "idx={idx}: {:?}", on.error);
+        assert_eq!(on.output, vec![expected_on], "idx={idx}");
+        let off = vm.execute_entry(idx, false, &BTreeMap::new()).unwrap();
+        assert!(off.error.is_none(), "idx={idx}: {:?}", off.error);
+        assert_eq!(off.output, vec![expected_off], "idx={idx}");
+    }
+    drop(vm);
+    target.quit();
+}
+
+#[test]
+fn early_return_in_one_block_does_not_skip_later_blocks_in_persistent_vm() {
+    let target = Target::start();
+    let table = Table::parse(
+        r#"<CheatTable><CheatEntries><CheatEntry><ID>1</ID>
+        <VariableType>Auto Assembler Script</VariableType>
+        <AssemblerScript><![CDATA[{$lua}
+local tag = 'one'
+[ENABLE]
+print(tag)
+do return end
+{$asm}
+{$lua}
+print('two')
+{$asm}
+[DISABLE]
+{$lua}
+print(tag..' off')
+do return end
+{$asm}
+{$lua}
+print('two off')
+]]></AssemblerScript></CheatEntry></CheatEntries></CheatTable>"#
+            .to_owned(),
+    )
+    .unwrap();
+    let vm = PersistentLiveLua::start(
+        table,
+        target.attach_writable(),
+        WritePolicy::CodePatch,
+        Duration::from_secs(5),
+        None,
+    )
+    .unwrap();
+    let on = vm.execute_entry(0, true, &BTreeMap::new()).unwrap();
+    assert!(on.error.is_none(), "{:?}", on.error);
+    assert_eq!(on.output, ["one", "two"]);
+    let off = vm.execute_entry(0, false, &BTreeMap::new()).unwrap();
+    assert!(off.error.is_none(), "{:?}", off.error);
+    assert_eq!(off.output, ["one off", "two off"]);
+}

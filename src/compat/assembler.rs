@@ -129,6 +129,8 @@ pub(crate) struct Block<'a> {
     pub phase: Phase,
     pub first_line: usize,
     pub source: &'a str,
+    /// True when closed explicitly by `{$asm}` (never merged with a later phase).
+    pub closed_by_asm: bool,
 }
 
 // Lua borrows the original script. AA text borrows the per-line comment buffer.
@@ -146,7 +148,7 @@ enum Event<'a, 'line> {
 }
 
 impl Script {
-    pub(super) fn analyze(
+    pub(crate) fn analyze(
         source: &str,
         budget: &mut usize,
         entry: usize,
@@ -216,6 +218,7 @@ impl Script {
                     phase,
                     first_line,
                     source: &source[from..start],
+                    closed_by_asm: marker(raw, "{$asm}"),
                 }));
                 reader.finish(index_lua);
                 raw
@@ -344,6 +347,7 @@ impl Script {
                 phase,
                 first_line,
                 source: &source[from..],
+                closed_by_asm: false,
             }));
         }
         script.partial |= comments.end.is_some() || !reader.outside_string();

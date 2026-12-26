@@ -1,5 +1,8 @@
 //! Prepare exactly the records requested by the caller before any user Lua runs.
-use super::{Block, Error, Lua, Phase, Script, Table, compile};
+use super::{
+    Block, Error, Lua, Phase, Script, Table, compile, compile_named, join_lua_blocks,
+    leading_blocks, should_merge_shared,
+};
 use super::{RecordSelector, Session, bindings};
 mod inventory;
 mod mixed;
@@ -346,19 +349,19 @@ impl<'a> Plan<'a> {
                         let ConditionError::Rejected(finding) = &error else {
                             return Err(error);
                         };
-                        if !matches!(finding.code, "unsupported" | "missing_data_origin") {
-                            return Err(error);
-                        }
-                        // Explicit single-phase live CodePatch runs (Desktop ScriptRunner)
-                        // delegate mixed Lua+AA records to the live Auto Assembler engine.
-                        if options.phase.is_some()
-                            && let Some(live) = options.live
-                            && live.is_writable()
-                            && options.write_policy.unwrap_or_else(|| live.write_policy())
-                                == crate::scan::WritePolicy::CodePatch
+                        // Writable live sessions delegate any mixed Lua+AA record
+                        // that the static planner cannot model (alloc, code
+                        // assembly, Lua-generated AA, etc.) to the live Auto
+                        // Assembler engine, which enforces WritePolicy and shares
+                        // the active Lua VM.
+                        if options.live.is_some_and(crate::scan::Session::is_writable)
+                            && finding.code != "read_only"
                         {
                             assembly = Some(source);
                             return Ok(Conditions::default());
+                        }
+                        if !matches!(finding.code, "unsupported" | "missing_data_origin") {
+                            return Err(error);
                         }
                         // When the static record planner cannot represent the program,
                         // simulate its complete AA stream, including Lua-generated origins.
@@ -482,60 +485,178 @@ impl<'a> Plan<'a> {
             actions.set("assembly", program.assembly)?;
             let enable = lua.create_table()?;
             let disable = lua.create_table()?;
-            for phase in [Phase::Shared, Phase::Enable, Phase::Disable] {
-                let seq = if phase == Phase::Disable {
-                    &disable
-                } else {
-                    &enable
-                };
-                let mut entries = Vec::new();
-                for (n, check) in program
-                    .conditions
-                    .steps
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.phase == phase)
-                {
-                    let part = lua.create_table()?;
-                    part.set("assertion", n)?;
-                    part.set(
-                        "label",
-                        format!(
-                            "{phase:?} AA {} at line {}",
-                            match &check.action {
-                                crate::compat::plan::ImageAction::Verify(_) => "assert",
-                                crate::compat::plan::ImageAction::Store(name, _) => name.as_str(),
-                                crate::compat::plan::ImageAction::Symbol(true, _) =>
-                                    "registersymbol",
-                                crate::compat::plan::ImageAction::Symbol(false, _) =>
-                                    "unregistersymbol",
-                            },
-                            check.line
-                        ),
-                    )?;
-                    entries.push((check.line, part));
-                }
-                for (n, &block) in program
+            let shared_only: Vec<Block<'_>> = program
+                .blocks
+                .iter()
+                .copied()
+                .filter(|b| b.phase == Phase::Shared)
+                .collect();
+            let enable_only: Vec<Block<'_>> = program
+                .blocks
+                .iter()
+                .copied()
+                .filter(|b| b.phase == Phase::Enable)
+                .collect();
+            let disable_only: Vec<Block<'_>> = program
+                .blocks
+                .iter()
+                .copied()
+                .filter(|b| b.phase == Phase::Disable)
+                .collect();
+            let can_merge_shared = program.conditions.steps.is_empty()
+                && program.conditions.definitions.is_empty()
+                && should_merge_shared(lua, &shared_only, &enable_only, &disable_only);
+            if can_merge_shared {
+                let shared_blocks: Vec<(usize, Block<'_>)> = program
                     .blocks
                     .iter()
+                    .copied()
                     .enumerate()
-                    .filter(|(_, b)| b.phase == phase)
-                {
+                    .filter(|(_, b)| b.phase == Phase::Shared)
+                    .collect();
+                let enable_blocks: Vec<(usize, Block<'_>)> = program
+                    .blocks
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(_, b)| b.phase == Phase::Enable)
+                    .collect();
+                let disable_blocks: Vec<(usize, Block<'_>)> = program
+                    .blocks
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(_, b)| b.phase == Phase::Disable)
+                    .collect();
+                let push_separate =
+                    |seq: &mlua::Table, phase: Phase, later: &[(usize, Block<'_>)]| -> Result<()> {
+                        for &(n, block) in later {
+                            let f = compile(lua, block).map_err(|e| {
+                                anyhow::anyhow!(
+                                    "Record #{}@{index}: {phase:?} block at line {}: {e}",
+                                    program.id,
+                                    block.first_line
+                                )
+                            })?;
+                            ensure!(f.set_environment(env.clone())?, "Missing Lua environment");
+                            let part = lua.create_table()?;
+                            part.set("index", n)?;
+                            part.set("line", block.first_line)?;
+                            part.set(
+                                "label",
+                                format!("{phase:?} block at line {}", block.first_line),
+                            )?;
+                            part.set("run", f)?;
+                            seq.push(part)?;
+                        }
+                        Ok(())
+                    };
+                let push_combined = |seq: &mlua::Table,
+                                     phase: Phase,
+                                     phase_blocks: &[(usize, Block<'_>)],
+                                     chunk_count: usize|
+                 -> Result<()> {
+                    let mut all_blocks: Vec<Block<'_>> =
+                        shared_blocks.iter().map(|(_, b)| *b).collect();
+                    all_blocks.extend(phase_blocks.iter().map(|(_, b)| *b));
+                    let (first_idx, label_phase, label_line) = phase_blocks
+                        .first()
+                        .map(|(i, b)| (*i, phase, b.first_line))
+                        .unwrap_or_else(|| {
+                            (
+                                shared_blocks[0].0,
+                                Phase::Shared,
+                                shared_blocks[0].1.first_line,
+                            )
+                        });
+                    let (start_line, combined) = join_lua_blocks(&all_blocks);
+                    let f = compile_named(lua, &combined, format!("={label_phase:?}")).map_err(
+                        |e| anyhow::anyhow!("Record #{}@{index}: {label_phase:?} block at line {label_line}: {e}", program.id),
+                    )?;
+                    ensure!(f.set_environment(env.clone())?, "Missing Lua environment");
                     let part = lua.create_table()?;
-                    part.set("index", n)?;
-                    part.set("line", block.first_line)?;
+                    part.set("index", first_idx)?;
+                    part.set("line", start_line)?;
+                    part.set("chunks", chunk_count)?;
                     part.set(
                         "label",
-                        format!("{phase:?} block at line {}", block.first_line),
+                        format!("{label_phase:?} block at line {label_line}"),
                     )?;
-                    let f = prepare(block)
-                        .map_err(|e| anyhow::anyhow!("Record #{}@{index}: {e:#}", program.id))?;
                     part.set("run", f)?;
-                    entries.push((block.first_line, part));
-                }
-                entries.sort_by_key(|(line, _)| *line);
-                for (_, part) in entries {
                     seq.push(part)?;
+                    Ok(())
+                };
+                let lead = leading_blocks(&enable_only);
+                push_combined(
+                    &enable,
+                    Phase::Enable,
+                    &enable_blocks[..lead],
+                    shared_blocks.len() + lead,
+                )?;
+                push_separate(&enable, Phase::Enable, &enable_blocks[lead..])?;
+                if !disable_blocks.is_empty() {
+                    let lead = leading_blocks(&disable_only);
+                    push_combined(&disable, Phase::Disable, &disable_blocks[..lead], lead)?;
+                    push_separate(&disable, Phase::Disable, &disable_blocks[lead..])?;
+                }
+            } else {
+                for phase in [Phase::Shared, Phase::Enable, Phase::Disable] {
+                    let seq = if phase == Phase::Disable {
+                        &disable
+                    } else {
+                        &enable
+                    };
+                    let mut entries = Vec::new();
+                    for (n, check) in program
+                        .conditions
+                        .steps
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.phase == phase)
+                    {
+                        let part = lua.create_table()?;
+                        part.set("assertion", n)?;
+                        part.set(
+                            "label",
+                            format!(
+                                "{phase:?} AA {} at line {}",
+                                match &check.action {
+                                    crate::compat::plan::ImageAction::Verify(_) => "assert",
+                                    crate::compat::plan::ImageAction::Store(name, _) =>
+                                        name.as_str(),
+                                    crate::compat::plan::ImageAction::Symbol(true, _) =>
+                                        "registersymbol",
+                                    crate::compat::plan::ImageAction::Symbol(false, _) =>
+                                        "unregistersymbol",
+                                },
+                                check.line
+                            ),
+                        )?;
+                        entries.push((check.line, part));
+                    }
+                    for (n, &block) in program
+                        .blocks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| b.phase == phase)
+                    {
+                        let part = lua.create_table()?;
+                        part.set("index", n)?;
+                        part.set("line", block.first_line)?;
+                        part.set(
+                            "label",
+                            format!("{phase:?} block at line {}", block.first_line),
+                        )?;
+                        let f = prepare(block).map_err(|e| {
+                            anyhow::anyhow!("Record #{}@{index}: {e:#}", program.id)
+                        })?;
+                        part.set("run", f)?;
+                        entries.push((block.first_line, part));
+                    }
+                    entries.sort_by_key(|(line, _)| *line);
+                    for (_, part) in entries {
+                        seq.push(part)?;
+                    }
                 }
             }
             actions.set("direct", program.direct)?;

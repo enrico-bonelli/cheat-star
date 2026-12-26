@@ -322,9 +322,19 @@ pub struct Bounds {
 }
 
 #[derive(Clone, Debug)]
+pub struct RoundedFloat {
+    pub(super) kind: Kind,
+    target: f64,
+    scale: f64,
+    low: f64,
+    high: f64,
+}
+
+#[derive(Clone, Debug)]
 pub enum Filter {
     Between(Bounds),
     Exact(Exact),
+    Rounded(RoundedFloat),
     Unknown(Kind),
     Changed,
     Unchanged,
@@ -336,6 +346,46 @@ impl Filter {
         Ok(Self::Exact(Exact {
             kind,
             data: kind.encode(input)?,
+        }))
+    }
+
+    /// Cheat Engine default rounded float/double comparison: decimal precision
+    /// is inferred from the input (`"100"` matches `[99.5, 100.5)`, `"100.3"`
+    /// matches `[100.25, 100.35)`). Falls back to [`Filter::exact`] for
+    /// non-floating types.
+    pub fn rounded(kind: Kind, input: &str) -> Result<Self> {
+        if !matches!(kind, Kind::F32 | Kind::F64) {
+            return Self::exact(kind, input);
+        }
+        let raw = input.trim();
+        let target: f64 = match kind {
+            Kind::F32 => f64::from(
+                raw.parse::<f32>()
+                    .with_context(|| format!("Invalid value for {}", kind.name()))?,
+            ),
+            Kind::F64 => raw
+                .parse::<f64>()
+                .with_context(|| format!("Invalid value for {}", kind.name()))?,
+            _ => unreachable!(),
+        };
+        ensure!(target.is_finite(), "Enter a finite float");
+        let max_decimals = if kind == Kind::F32 { 7 } else { 15 };
+        // Ignore scientific notation for decimal counting (use exact match instead).
+        if raw.contains(['e', 'E']) {
+            return Self::exact(kind, input);
+        }
+        let decimals = raw
+            .split_once('.')
+            .map_or(0, |(_, frac)| frac.len().min(max_decimals));
+        let scale = 10f64.powi(decimals as i32);
+        let rounded_target = (target * scale).round() / scale;
+        let half = 0.5 / scale;
+        Ok(Self::Rounded(RoundedFloat {
+            kind,
+            target: rounded_target,
+            scale,
+            low: rounded_target - half - half * 1e-6,
+            high: rounded_target + half + half * 1e-6,
         }))
     }
 
@@ -376,6 +426,17 @@ impl Filter {
                 kind.compare(now, &e.data).is_some_and(|o| o.is_eq())
             }
             Self::Exact(e) => now == e.data,
+            Self::Rounded(r) => {
+                let v = match kind {
+                    Kind::F32 => f64::from(f32::from_le_bytes(now.try_into().unwrap())),
+                    Kind::F64 => f64::from_le_bytes(now.try_into().unwrap()),
+                    _ => return false,
+                };
+                if !v.is_finite() || v < r.low || v > r.high {
+                    return false;
+                }
+                (v * r.scale).round() / r.scale == r.target
+            }
             Self::Changed => old != now,
             Self::Unchanged => old == now,
             Self::Increased => kind.compare(old, now).is_some_and(|o| o.is_lt()),

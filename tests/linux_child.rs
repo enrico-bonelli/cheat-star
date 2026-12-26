@@ -4687,3 +4687,75 @@ fn scripts_reusing_a_cave_name_free_only_their_own() {
     );
     t.quit();
 }
+
+#[test]
+fn script_cave_values_are_writable_and_freezable_under_default_policy() {
+    use cheat_star::{
+        Table,
+        compat::run_aa_record_session,
+        scan::{Freezer, WritePolicy},
+    };
+    use std::sync::Arc;
+
+    let t = Target::start();
+    let pid = t.child.id();
+    // Default WritePolicy::PrivateData (the exact policy used by GUI & JSONL).
+    let session = Arc::new(Process::by_pid(pid).unwrap().attach_writable().unwrap());
+    assert_eq!(session.write_policy(), WritePolicy::PrivateData);
+
+    let mut syms = BTreeMap::new();
+    let script = "[ENABLE]\nalloc(mycave, 64)\nregistersymbol(mycave)\nmycave:\n  dd #10\n\
+                  [DISABLE]\nunregistersymbol(mycave)\ndealloc(mycave)\n";
+    run_aa_record_session(&session, 1, script, true, WritePolicy::CodePatch, &mut syms).unwrap();
+    let cave_addr = *syms.get("mycave").expect("mycave symbol registered");
+
+    let table = Table::parse(
+        r#"<CheatTable><CheatEntries>
+        <CheatEntry><ID>1</ID><Description>"CaveVal"</Description><VariableType>4 Bytes</VariableType><Address>mycave</Address></CheatEntry>
+        </CheatEntries></CheatTable>"#
+            .into(),
+    )
+    .unwrap();
+    let plan = table.watch(0).unwrap();
+
+    // Reading, writing, and freezing a value inside a session-owned script cave all work!
+    assert_eq!(
+        session.observe(&[&plan], &syms).unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .value,
+        "10"
+    );
+    session.write_watch(&plan, &syms, "4242").unwrap();
+    assert_eq!(
+        session.observe(&[&plan], &syms).unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .value,
+        "4242"
+    );
+    let freezer = Freezer::new(Arc::clone(&session), Freezer::DEFAULT_INTERVAL).unwrap();
+    freezer.set_symbols(syms.clone());
+    freezer.set(1, plan.clone(), "9001".into()).unwrap();
+    assert_eq!(
+        session.observe(&[&plan], &syms).unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .value,
+        "9001"
+    );
+    freezer.stop();
+
+    // Clean up cave and verify deallocated cave is no longer writable.
+    run_aa_record_session(
+        &session,
+        1,
+        script,
+        false,
+        WritePolicy::CodePatch,
+        &mut syms,
+    )
+    .unwrap();
+    assert!(session.write_bytes(cave_addr, &[1, 2, 3, 4]).is_err());
+    t.quit();
+}

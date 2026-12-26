@@ -10,7 +10,7 @@ pub use edit::ValueSettings;
 mod tree;
 pub use tree::{Arrange, Outline};
 pub mod scan;
-pub use record::{Address, Record, TableRecord};
+pub use record::{Address, DropDownItem, DropDownList, Hotkey, Packed, Record, TableRecord};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -27,7 +27,7 @@ use tempfile::NamedTempFile;
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Field {
     pub value: String,
     original: String,
@@ -109,13 +109,15 @@ impl EntryOptions {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     // Stable across moves, even when a CT has duplicate or missing IDs.
     key: usize,
     // Copies reuse the original XML template but get independent edits and IDs.
     template: Option<usize>,
     original_value: Option<Box<edit::OriginalValue>>,
+    original_script: Option<String>,
+    original_hotkeys: Option<Option<std::sync::Arc<[record::Hotkey]>>>,
     original_parent: Option<usize>,
     pub id: String,
     pub description: Field,
@@ -143,12 +145,20 @@ impl Entry {
         self.options
     }
 
+    pub fn hotkeys(&self) -> &[record::Hotkey] {
+        self.hotkeys.as_deref().unwrap_or(&[])
+    }
+
     pub fn key(&self) -> usize {
         self.key
     }
 
     pub fn changed(&self) -> bool {
-        self.description.changed() || self.address.changed() || self.original_value.is_some()
+        self.description.changed()
+            || self.address.changed()
+            || self.original_value.is_some()
+            || self.original_script.is_some()
+            || self.original_hotkeys.is_some()
     }
     pub fn matches(&self, lowercase_query: &str) -> bool {
         [
@@ -171,7 +181,7 @@ pub struct LuaTab {
     pub bytes: Range<usize>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Table {
     source: std::sync::Arc<String>,
     saved_len: usize,
@@ -182,6 +192,7 @@ pub struct Table {
     pub entries: Vec<Entry>,
     /// Table script preview. Separate tabs are joined by a single newline.
     pub lua: Option<String>,
+    original_lua: Option<Option<String>>,
     lua_tabs: Vec<LuaTab>,
 }
 
@@ -229,6 +240,8 @@ fn collect_entries(
             key: index,
             template: Some(index),
             original_value: None,
+            original_script: None,
+            original_hotkeys: None,
             original_parent: parent,
             id: child(node, "ID").map(text).unwrap_or_default(),
             description: Field::read(node, "Description", source),
@@ -365,6 +378,7 @@ impl Table {
             entries,
             lua_tabs,
             lua,
+            original_lua: None,
         })
     }
 
@@ -372,8 +386,40 @@ impl Table {
         &self.lua_tabs
     }
 
+    pub fn can_edit_lua(&self) -> bool {
+        self.lua_tabs.is_empty()
+    }
+
+    pub fn set_lua(&mut self, next: Option<String>) -> Result<bool> {
+        ensure!(
+            self.lua_tabs.is_empty(),
+            "Multi-tab <LuaScriptEntry> scripts cannot be edited in-place"
+        );
+        let next = next.filter(|s| !s.is_empty());
+        if self.lua == next {
+            return Ok(false);
+        }
+        let prev_lua = self.lua.clone();
+        let prev_orig = self.original_lua.clone();
+        if self.original_lua.is_none() {
+            self.original_lua = Some(prev_lua.clone());
+        }
+        self.lua = next;
+        if self.original_lua.as_ref() == Some(&self.lua) {
+            self.original_lua = None;
+        }
+        if let Err(err) = self.to_xml() {
+            self.lua = prev_lua;
+            self.original_lua = prev_orig;
+            return Err(err);
+        }
+        Ok(true)
+    }
+
     pub fn changed(&self) -> bool {
-        self.structure_changed() || self.entries.iter().any(Entry::changed)
+        self.structure_changed()
+            || self.original_lua.is_some()
+            || self.entries.iter().any(Entry::changed)
     }
 
     /// Initial presentation only. The editor can still reveal and edit

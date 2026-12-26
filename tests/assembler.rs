@@ -332,3 +332,143 @@ Demo+Index: dd 1
     assert_eq!((module.base.as_str(), module.offset), ("\"demo\"", 4));
     assert_eq!(r.findings[0].line, 5);
 }
+
+#[test]
+fn ce_unmodified_templates_64bit_and_32bit_with_implicit_labels_and_multi_hit_aob() {
+    use cheat_star::{compat::run_aa_script_image, scan::MemoryImage};
+    use std::collections::BTreeMap;
+
+    let hex_bytes = |bs: &[u8]| -> String {
+        bs.iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    // 1. 64-bit CE template: non-unique AOB (2 hits -> picks first), implicit labels
+    //    (no `label()`), `nop 2`, `mov [rbx+10], (float)100`, `vmovss`, `sqrtss`.
+    let mut text64 = vec![0x90u8; 0x200];
+    let pat = [0xF3, 0x0F, 0x10, 0x43, 0x10, 0x90, 0x90];
+    text64[0x20..0x27].copy_from_slice(&pat);
+    text64[0x80..0x87].copy_from_slice(&pat); // duplicate hit
+    let cave64 = vec![0u8; 0x100];
+    let json64 = format!(
+        r#"{{"pointer_size":8,"modules":[{{"name":"game.exe","base":"140001000","size":"200"}}],"segments":[{{"address":"140001000","protection":"WX","bytes":"{}"}},{{"address":"140002000","protection":"WX","bytes":"{}"}}]}}"#,
+        hex_bytes(&text64),
+        hex_bytes(&cave64),
+    );
+    let img64 = MemoryImage::parse(json64.as_bytes()).unwrap();
+    let script64 = r#"
+[ENABLE]
+aobscanmodule(INJECT, game.exe, F3 0F 10 43 10 90 90)
+registersymbol(INJECT)
+registersymbol(my_flag)
+
+140002000:
+  cmp [my_flag], 0
+  je originalcode
+  mov [rbx+10], (float)100
+  mov [rbx+14], 1
+  vmovss xmm0, [rbx+10]
+  sqrtss xmm0, xmm0
+originalcode:
+  jmp return
+my_flag:
+  dd 1
+
+INJECT:
+  jmp 140002000
+  nop 2
+return:
+
+[DISABLE]
+INJECT:
+  db F3 0F 10 43 10 90 90
+unregistersymbol(INJECT)
+unregistersymbol(my_flag)
+"#;
+    let mut syms64 = BTreeMap::new();
+    let mut live64 = img64.clone();
+    let res64 = run_aa_script_image(&mut live64, script64, true, &mut syms64).unwrap();
+    // Picks the FIRST AOB hit (`0x140001020`), not the duplicate at `0x140001080`.
+    assert_eq!(syms64["inject"], 0x0001_4000_1020);
+    assert!(syms64["my_flag"] > 0x0001_4000_2000);
+    // `jmp 140002000` (5 bytes) + `nop 2` (2 bytes `66 90`) = 7 bytes at INJECT.
+    let hook64 = res64
+        .patches
+        .iter()
+        .find(|p| p.address == 0x0001_4000_1020)
+        .expect("hook patch at INJECT");
+    assert_eq!(hook64.bytes.len(), 7);
+    assert_eq!(hook64.bytes[0], 0xE9);
+    assert_eq!(&hook64.bytes[5..7], &[0x66, 0x90]);
+    // Disable cleanly restores original 7 bytes.
+    let dis64 = run_aa_script_image(&mut live64, script64, false, &mut syms64).unwrap();
+    let restore64 = dis64
+        .patches
+        .iter()
+        .find(|p| p.address == 0x0001_4000_1020)
+        .expect("restore patch at INJECT");
+    assert_eq!(restore64.bytes, pat);
+
+    // 2. 32-bit CE template: pushad/fld/fstp/popad, short `inc eax`/`mov eax,[addr]`,
+    //    implicit labels, `nop 2`.
+    let text32 = vec![0x90u8; 0x200];
+    let cave32 = vec![0u8; 0x100];
+    let json32 = format!(
+        r#"{{"pointer_size":4,"modules":[{{"name":"game32.exe","base":"401000","size":"200"}}],"segments":[{{"address":"401000","protection":"WX","bytes":"{}"}},{{"address":"402000","protection":"WX","bytes":"{}"}}]}}"#,
+        hex_bytes(&text32),
+        hex_bytes(&cave32),
+    );
+    let img32 = MemoryImage::parse(json32.as_bytes()).unwrap();
+    let script32 = r#"
+[ENABLE]
+00402000:
+  pushad
+  fld dword ptr [ebx+10]
+  fadd dword ptr [bonus]
+  fstp dword ptr [ebx+10]
+  popad
+  inc eax
+  mov eax, [00402080]
+  jmp return
+bonus:
+  dd (float)50
+
+game32.exe+40:
+  jmp 00402000
+  nop 2
+return:
+"#;
+    let mut syms32 = BTreeMap::new();
+    let mut live32 = img32.clone();
+    let res32 = run_aa_script_image(&mut live32, script32, true, &mut syms32).unwrap();
+    let hook32 = res32
+        .patches
+        .iter()
+        .find(|p| p.address == 0x0040_1040)
+        .expect("hook patch at game32.exe+40");
+    assert_eq!(hook32.bytes.len(), 7);
+    assert_eq!(hook32.bytes[0], 0xE9);
+    assert_eq!(&hook32.bytes[5..7], &[0x66, 0x90]);
+}
+
+#[test]
+fn shared_lua_local_functions_work_in_enable_and_disable() {
+    let source = r#"{$lua}
+if syntaxcheck then return end
+local factor = 3
+local function double_it(x)
+  return x * factor
+end
+
+[ENABLE]
+print('on', double_it(4))
+
+[DISABLE]
+print('off', double_it(5))
+"#;
+    let t = table(source);
+    let run = t.run_lua(Some(42)).unwrap();
+    assert_eq!(run.output, ["on\t12", "off\t15"]);
+}

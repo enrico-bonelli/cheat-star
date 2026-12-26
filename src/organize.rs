@@ -9,7 +9,9 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 pub enum Command {
     Arrange(Arrange),
     NewGroup,
+    NewScript,
     Duplicate,
+    Delete,
     Edit,
     Undo,
 }
@@ -22,9 +24,10 @@ pub struct Snapshot {
 }
 
 enum Undo {
-    Structure(Snapshot, Option<Box<Entry>>),
+    Structure(Snapshot, Vec<Entry>),
     Value(usize, Box<Entry>),
     Fields(usize, String, String),
+    TableLua(Option<String>),
 }
 
 #[derive(Default)]
@@ -46,8 +49,10 @@ impl State {
         let mut keep = 0;
         for change in self.history.iter().rev() {
             cost += match change {
-                Undo::Structure(snapshot, _) => {
-                    snapshot.collapsed.len() * 32 + snapshot.extra.len() * 32
+                Undo::Structure(snapshot, removed) => {
+                    snapshot.collapsed.len() * 32
+                        + snapshot.extra.len() * 32
+                        + removed.len() * std::mem::size_of::<Entry>()
                 }
                 Undo::Value(_, e) => {
                     std::mem::size_of::<Entry>()
@@ -56,6 +61,7 @@ impl State {
                         + e.offsets.iter().map(String::len).sum::<usize>()
                 }
                 Undo::Fields(_, desc, addr) => desc.len() + addr.len(),
+                Undo::TableLua(text) => text.as_ref().map_or(0, String::len),
             };
             if keep == 64 || (keep > 0 && cost > 16 * 1024 * 1024) {
                 break;
@@ -87,7 +93,15 @@ impl State {
     }
 
     pub fn remember(&mut self, before: Snapshot, removed: Option<Entry>) {
-        self.push(Undo::Structure(before, removed.map(Box::new)));
+        self.push(Undo::Structure(before, removed.into_iter().collect()));
+    }
+
+    pub fn remember_deleted(&mut self, before: Snapshot, removed: Vec<Entry>) {
+        self.push(Undo::Structure(before, removed));
+    }
+
+    pub fn remember_lua(&mut self, previous: Option<String>) {
+        self.push(Undo::TableLua(previous));
     }
 
     pub fn reset_selection(&mut self) {
@@ -152,8 +166,22 @@ impl State {
             self.pending = Some(Command::Edit);
             ui.close();
         }
+        if self.extra.is_empty()
+            && table.entries[index].script.is_some()
+            && ui
+                .button(tr("Edit script"))
+                .on_hover_text("Ctrl+E")
+                .clicked()
+        {
+            self.pending = Some(Command::Edit);
+            ui.close();
+        }
         if ui.button(tr("Duplicate")).on_hover_text("Ctrl+D").clicked() {
             self.pending = Some(Command::Duplicate);
+            ui.close();
+        }
+        if ui.button(tr("Delete")).on_hover_text("Del").clicked() {
+            self.pending = Some(Command::Delete);
             ui.close();
         }
         for (title, action, hint) in [
@@ -225,6 +253,14 @@ impl State {
                 self.pending = Some(Command::NewGroup);
                 ui.close();
             }
+            if ui
+                .button(tr("New script"))
+                .on_hover_text(tr("Create a new Auto Assembler or Lua script entry"))
+                .clicked()
+            {
+                self.pending = Some(Command::NewScript);
+                ui.close();
+            }
             ui.separator();
             self.actions(ui, table, selected);
         })
@@ -259,6 +295,8 @@ impl State {
                     self.pending = Some(Command::Duplicate);
                 } else if input.consume_key(Modifiers::COMMAND, Key::E) {
                     self.pending = Some(Command::Edit);
+                } else if input.consume_key(Modifiers::NONE, Key::Delete) {
+                    self.pending = Some(Command::Delete);
                 }
                 for (mods, key, action) in [
                     (Modifiers::COMMAND, Key::G, Arrange::Group),
@@ -311,10 +349,18 @@ impl Editor {
             if self.organization.extra.is_empty()
                 && let Some(i) = self.selected
             {
-                self.dialog = self.table.entries[i]
-                    .settings()
-                    .map(|settings| crate::desktop::value_editor::Dialog::new(i, settings));
+                if self.table.entries[i].script.is_some() {
+                    self.open_script_editor(i);
+                } else {
+                    self.dialog = self.table.entries[i]
+                        .settings()
+                        .map(|settings| crate::desktop::value_editor::Dialog::new(i, settings));
+                }
             }
+            return Ok(());
+        }
+        if matches!(command, Command::NewScript) {
+            self.open_new_script_editor();
             return Ok(());
         }
         if self.selected.is_none() && !matches!(command, Command::NewGroup) {
@@ -328,8 +374,33 @@ impl Editor {
             .chain(self.organization.extra.iter().copied())
             .collect();
         let mut copies = Vec::new();
+        let mut deleted = Vec::new();
+        let first_selected = indices.iter().copied().min();
         match command {
             Command::Duplicate => copies = self.table.duplicate(&indices)?,
+            Command::Delete => {
+                // Prevent orphaning live patches by refusing deletion while a
+                // script inside the selected subtrees is active or running.
+                for &root in &indices {
+                    if let Some(entry) = self.table.entries.get(root) {
+                        for i in root..entry.end {
+                            let key = self.table.entries[i].key();
+                            anyhow::ensure!(
+                                !self.scripts.is_active(key) && !self.scripts.is_running(key),
+                                "Deactivate active scripts before deleting them"
+                            );
+                        }
+                    }
+                }
+                for &root in &indices {
+                    if let Some(entry) = self.table.entries.get(root) {
+                        for i in root..entry.end {
+                            self.watches.unfreeze(self.table.entries[i].key());
+                        }
+                    }
+                }
+                deleted = self.table.delete(&indices)?;
+            }
             Command::NewGroup => {
                 self.table.arrange(&[], Arrange::Group)?;
             }
@@ -338,7 +409,7 @@ impl Editor {
                     return Ok(());
                 }
             }
-            Command::Undo | Command::Edit => unreachable!(),
+            Command::Undo | Command::Edit | Command::NewScript => unreachable!(),
         }
         let positions: HashMap<_, _> = self
             .table
@@ -350,11 +421,24 @@ impl Editor {
         self.collapsed = self.table.initial_folds();
         self.support = None;
         for (old, key) in keys.iter().enumerate() {
-            self.collapsed[positions[key]] = before.collapsed[old];
+            if let Some(&pos) = positions.get(key) {
+                self.collapsed[pos] = before.collapsed[old];
+            }
         }
         self.watches.remap(&keys, &self.table);
         self.scripts.remap(&self.table);
         self.organization.reset_selection();
+        if matches!(command, Command::Delete) {
+            self.selected = self
+                .table
+                .entries
+                .len()
+                .checked_sub(1)
+                .map(|last| first_selected.unwrap_or(0).min(last));
+            self.organization.remember_deleted(before, deleted);
+            self.reveal_selection();
+            return Ok(());
+        }
         if let Some((&first, others)) = copies.split_first() {
             self.selected = Some(first);
             self.organization.extra.extend(others.iter().copied());
@@ -390,8 +474,7 @@ impl Editor {
         match change {
             Undo::Structure(snapshot, removed) => {
                 let keys: Vec<_> = self.table.entries.iter().map(Entry::key).collect();
-                self.table
-                    .restore(snapshot.outline, removed.map(|entry| *entry))?;
+                self.table.restore_entries(snapshot.outline, removed)?;
                 self.collapsed = snapshot.collapsed;
                 self.selected = snapshot.selected;
                 self.organization.extra = snapshot.extra;
@@ -411,6 +494,10 @@ impl Editor {
                 self.watches.revalidate(&self.table);
                 self.selected = Some(index);
                 self.organization.extra.clear();
+            }
+            Undo::TableLua(previous) => {
+                let _ = self.table.set_lua(previous);
+                self.scripts.remap(&self.table);
             }
         }
         self.reveal_selection();

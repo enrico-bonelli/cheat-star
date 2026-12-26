@@ -3,7 +3,7 @@ use super::{Filter, MemoryImage, Process, Progress, ScanOptions, Snapshot, searc
 use anyhow::{Result, ensure};
 use std::{fs::File, io, os::unix::fs::FileExt};
 
-pub(super) trait Source {
+pub(super) trait Source: Sync {
     fn chunk(&self, out: &mut [u8], at: u64) -> io::Result<usize>;
     fn fill(&self, mut out: &mut [u8], mut at: u64) -> io::Result<()> {
         while !out.is_empty() {

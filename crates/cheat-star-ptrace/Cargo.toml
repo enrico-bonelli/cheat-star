@@ -1,6 +1,6 @@
 [package]
 name = "cheat-star-ptrace"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 license = "MIT"
 description = "Isolated Linux ptrace backend for Cheat Star"

@@ -4,10 +4,12 @@
 //! Execution requires both an attached `AccessMode::ReadWrite` session and an
 //! explicit per-session user opt-in (`allow_scripts`), which resets automatically
 //! on disconnect, process switch, read-only downgrade, or table reload.
+mod background;
 mod profiler;
 use crate::desktop::{ACCENT, AMBER, MUTED, TEXT, focus_text, primary};
 use crate::desktop::{i18n::tr, settings::LuaTimeout};
 use anyhow::{Context as _, Result, ensure};
+pub(super) use background::Background;
 use cheat_star::{
     Entry, EntryOptions, Table,
     compat::{Script, run_aa_record_session},
@@ -28,7 +30,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -90,7 +92,7 @@ pub(super) fn is_toggleable(table: &Table, index: usize) -> bool {
 
 #[derive(Clone, Debug)]
 struct Step {
-    index: usize,
+    /// Record position in the table the VM was started from.
     vm_index: usize,
     key: usize,
     description: String,
@@ -100,7 +102,6 @@ struct Step {
 impl Step {
     fn from_entry(index: usize, entry: &Entry) -> Self {
         Self {
-            index,
             vm_index: index,
             key: entry.key(),
             description: if entry.description.value.is_empty() {
@@ -140,6 +141,162 @@ struct ScriptJobOutcome {
     started_vm_map: Option<VmKeyMap>,
     /// Lua `print` / `showMessage` output emitted during this job.
     output: Vec<String>,
+}
+
+impl ScriptJobOutcome {
+    fn update_active(&self, active: &mut BTreeSet<usize>, translate: impl Fn(usize) -> usize) {
+        for &key in &self.cleared_keys {
+            active.remove(&translate(key));
+        }
+        for &key in &self.committed_keys {
+            if self.enable {
+                active.insert(translate(key));
+            } else {
+                active.remove(&translate(key));
+            }
+        }
+    }
+}
+
+/// A planned toggle that can run on any thread.
+struct Job {
+    root_key: usize,
+    enable: bool,
+    steps: Vec<Step>,
+    table_has_lua: bool,
+    session: Arc<Session>,
+    symbols: BTreeMap<String, u64>,
+    vm: Option<Arc<PersistentLiveLua>>,
+    /// Set only when this job has to start the VM.
+    table: Option<Table>,
+    vm_map: Option<VmKeyMap>,
+    bridge: Option<Arc<dyn UiBridge>>,
+    cancel: Arc<AtomicBool>,
+    profiles: cheat_star::lua::LuaProfiles,
+    lua_timeout: Duration,
+}
+
+impl Job {
+    fn plan(table: &Table, index: usize, enable: bool, ready: &background::Ready) -> Self {
+        let steps = if enable {
+            plan_activate_steps(table, &ready.active, index)
+        } else {
+            plan_deactivate_steps(table, &ready.active, index)
+        };
+        Self {
+            root_key: table.entries[index].key(),
+            enable,
+            steps,
+            table_has_lua: table.lua.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            session: Arc::clone(&ready.session),
+            symbols: ready.symbols.clone(),
+            vm: ready.vm.clone(),
+            table: None,
+            vm_map: None,
+            bridge: None,
+            cancel: Arc::clone(&ready.cancel),
+            profiles: ready.profiles.clone(),
+            lua_timeout: ready.lua_timeout,
+        }
+    }
+
+    fn uses_vm(&self, step: &Step) -> bool {
+        step.script
+            .as_deref()
+            .is_some_and(|s| self.table_has_lua || Script::has_lua(s))
+    }
+
+    /// Point each step at its record in the running VM, so entry reorders
+    /// never execute the wrong script. Returns false when the VM was started
+    /// from a table that no longer matches.
+    fn resolve_slots(&mut self, vm_map: &VmKeyMap) -> bool {
+        for i in 0..self.steps.len() {
+            if !self.uses_vm(&self.steps[i]) {
+                continue;
+            }
+            let step = &mut self.steps[i];
+            match vm_map.get(&step.key) {
+                Some((slot, script)) if *script == step.script => step.vm_index = *slot,
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn needs_vm(&self) -> bool {
+        self.vm.is_none() && (self.table_has_lua || self.steps.iter().any(|s| self.uses_vm(s)))
+    }
+
+    fn start_vm(&mut self, table: &Table, bridge: Arc<dyn UiBridge>) {
+        self.table = Some(table.clone());
+        self.vm_map = Some(snapshot_vm_key_map(table));
+        self.bridge = Some(bridge);
+    }
+
+    /// Returns `None` when the session ended before the job did.
+    fn run(self) -> Option<ScriptJobOutcome> {
+        let Self {
+            root_key,
+            enable,
+            steps,
+            table_has_lua,
+            session,
+            symbols,
+            mut vm,
+            mut table,
+            vm_map,
+            mut bridge,
+            cancel,
+            profiles,
+            lua_timeout,
+        } = self;
+        let mut started_vm = None;
+        let mut output = Vec::new();
+        let mut outcome =
+            execute_transaction(root_key, enable, &steps, symbols, |step, enable, syms| {
+                if cancel.load(SeqCst) {
+                    anyhow::bail!("Script execution cancelled");
+                }
+                run_live_step(
+                    &session,
+                    &mut vm,
+                    &mut started_vm,
+                    &mut table,
+                    &mut bridge,
+                    &cancel,
+                    table_has_lua,
+                    step,
+                    enable,
+                    syms,
+                    &mut output,
+                    &profiles,
+                    lua_timeout,
+                )
+            });
+        if cancel.load(SeqCst) {
+            if let Some(vm) = started_vm {
+                vm.shutdown();
+            }
+            return None;
+        }
+        if started_vm.is_some() {
+            outcome.started_vm_map = vm_map;
+        }
+        outcome.started_vm = started_vm;
+        outcome.output = output;
+        Some(outcome)
+    }
+}
+
+/// Let the VM thread fire real-time timers without help from the window.
+fn pump_timers(vm: &PersistentLiveLua, ctx: Option<&Context>) {
+    let ctx = ctx.cloned();
+    // A disconnected worker has no timers left to fire.
+    let _ = vm.enable_auto_timers(TIMER_PULSE_INTERVAL, move || {
+        if let Some(ctx) = &ctx {
+            ctx.request_repaint();
+        }
+    });
 }
 
 struct PendingScriptJob {
@@ -263,6 +420,8 @@ pub(super) struct ScriptRunner {
     errors: BTreeMap<usize, String>,
     symbols: BTreeMap<String, u64>,
     pending: Option<PendingScriptJob>,
+    /// Toggles started by hotkeys, which also run while the window is hidden.
+    background: Arc<Background>,
     live_vm: Option<Arc<PersistentLiveLua>>,
     vm_key_to_index: VmKeyMap,
     session_cancel: Arc<AtomicBool>,
@@ -272,7 +431,6 @@ pub(super) struct ScriptRunner {
     timer_error: Option<String>,
     profiler: profiler::ProfilePanel,
     lua_timeout: LuaTimeout,
-    last_timer_pulse: Option<Instant>,
     pending_pulse: Option<mpsc::Receiver<Result<LivePulseReport>>>,
 }
 
@@ -312,9 +470,15 @@ impl ScriptRunner {
         if let Some(rx) = self.ui_rx.take() {
             rx.cancel_all();
         }
+        for job in std::mem::take(&mut self.background).close() {
+            let translate = |key| job.key_remap.get(&key).copied().unwrap_or(key);
+            job.outcome.update_active(&mut self.active, translate);
+            if let Some(vm) = job.outcome.started_vm {
+                vm.shutdown();
+            }
+        }
         self.pending = None;
         self.pending_pulse = None;
-        self.last_timer_pulse = None;
         self.timer_error = None;
         self.profiler = Default::default();
         self.vm_key_to_index.clear();
@@ -381,6 +545,42 @@ impl ScriptRunner {
         }
     }
 
+    pub(super) fn background(&self) -> &Arc<Background> {
+        &self.background
+    }
+
+    /// Let hotkeys toggle scripts from the current state until the window
+    /// changes it. Call after [`Self::poll`] on every frame with hotkeys on.
+    pub(super) fn publish_to_hotkeys(&self, table: &Table) {
+        if !table
+            .entries
+            .iter()
+            .enumerate()
+            .any(|(i, e)| !e.hotkeys().is_empty() && is_toggleable(table, i))
+        {
+            return;
+        }
+        let ready = match self.session.upgrade() {
+            Some(session) if self.can_execute() => Ok(self.ready(session)),
+            _ if self.modal_open() => Err(tr("Script execution in progress")),
+            _ => Err(self.disabled_hint()),
+        };
+        self.background.publish(table, ready);
+    }
+
+    fn ready(&self, session: Arc<Session>) -> background::Ready {
+        background::Ready {
+            session,
+            active: self.active.clone(),
+            symbols: self.symbols.clone(),
+            vm: self.live_vm.clone(),
+            vm_map: self.vm_key_to_index.clone(),
+            cancel: Arc::clone(&self.session_cancel),
+            profiles: self.profiler.history.clone(),
+            lua_timeout: self.lua_timeout.duration(),
+        }
+    }
+
     pub(super) fn connected(&self) -> bool {
         self.session.upgrade().is_some()
     }
@@ -419,7 +619,7 @@ impl ScriptRunner {
 
     /// Whether leaving now would skip a `[DISABLE]`.
     pub(super) fn engaged(&self) -> bool {
-        self.connected() && (!self.active.is_empty() || self.pending.is_some())
+        self.connected() && (!self.active.is_empty() || self.busy())
     }
 
     fn activated(&mut self, key: usize, at: usize) {
@@ -436,7 +636,7 @@ impl ScriptRunner {
         table: &Table,
         current: &mut Option<usize>,
     ) -> Stopping {
-        if self.pending.is_some() {
+        if self.busy() {
             return Stopping::Running;
         }
         if let Some(key) = current.take()
@@ -461,11 +661,11 @@ impl ScriptRunner {
     }
 
     pub(super) fn can_execute(&self) -> bool {
-        self.allow_scripts() && self.pending.is_none() && self.active_modal.is_none()
+        self.allow_scripts() && !self.busy() && self.active_modal.is_none()
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.background.busy()
     }
 
     pub(super) fn modal_open(&self) -> bool {
@@ -484,6 +684,7 @@ impl ScriptRunner {
         self.pending
             .as_ref()
             .is_some_and(|job| job.in_flight.contains(&key))
+            || self.background.is_running(key)
     }
 
     #[cfg(test)]
@@ -526,7 +727,7 @@ impl ScriptRunner {
         self.vm_key_to_index.retain(|k, _| present.contains(k));
         if self.live_vm.is_some()
             && self.active.is_empty()
-            && self.pending.is_none()
+            && !self.busy()
             && self.active_timers() == 0
         {
             let matches = self.vm_key_to_index.len() == table.entries.len()
@@ -552,6 +753,7 @@ impl ScriptRunner {
         if let Some(session) = self.session.upgrade() {
             session.rekey_caves(&key_map);
         }
+        self.background.rekey(&key_map);
         self.active = self
             .active
             .iter()
@@ -612,62 +814,29 @@ impl ScriptRunner {
         if !self.allow_scripts {
             return Err("Scripts are disabled");
         }
+        if !self.background.claim() {
+            return Err("Script execution in progress");
+        }
         let root_key = entry.key();
         let enable = !self.active.contains(&root_key);
-        let mut steps = if enable {
-            plan_activate_steps(table, &self.active, index)
-        } else {
-            plan_deactivate_steps(table, &self.active, index)
-        };
-        if steps.is_empty() {
+        let mut job = Job::plan(table, index, enable, &self.ready(Arc::clone(&session)));
+        if job.steps.is_empty() {
             return Ok(());
         }
-
-        let table_has_lua = table.lua.as_deref().is_some_and(|s| !s.trim().is_empty());
-        let steps_have_lua = steps
-            .iter()
-            .any(|s| s.script.as_deref().is_some_and(Script::has_lua));
-
-        // Resolve each step's key against the cached persistent VM table so
-        // entry reorders never execute the wrong script and newly added/edited
-        // entries cleanly reload or report a clear error.
-        if self.live_vm.is_some() && (steps_have_lua || table_has_lua) {
-            let mut mismatch = false;
-            for step in &mut steps {
-                let uses_vm = step
-                    .script
-                    .as_deref()
-                    .is_some_and(|s| table_has_lua || Script::has_lua(s));
-                if !uses_vm {
-                    continue;
-                }
-                match self.vm_key_to_index.get(&step.key) {
-                    Some((vm_idx, cached_script)) if *cached_script == step.script => {
-                        step.vm_index = *vm_idx;
-                    }
-                    _ => {
-                        mismatch = true;
-                        break;
-                    }
-                }
+        if self.live_vm.is_some() && !job.resolve_slots(&self.vm_key_to_index) {
+            if !self.active.is_empty() {
+                self.errors.insert(
+                    root_key,
+                    tr("Table structure changed while scripts are active; deactivate active scripts to reload Lua").into(),
+                );
+                return Err("Table structure changed while scripts are active");
             }
-            if mismatch {
-                if self.active.is_empty() {
-                    self.shutdown_vm();
-                    for step in &mut steps {
-                        step.vm_index = step.index;
-                    }
-                } else {
-                    self.errors.insert(
-                        root_key,
-                        tr("Table structure changed while scripts are active; deactivate active scripts to reload Lua").into(),
-                    );
-                    return Err("Table structure changed while scripts are active");
-                }
-            }
+            self.shutdown_vm();
+            // Plan again for the VM this job is about to start.
+            job = Job::plan(table, index, enable, &self.ready(session));
         }
 
-        let in_flight: BTreeSet<usize> = steps.iter().map(|s| s.key).collect();
+        let in_flight: BTreeSet<usize> = job.steps.iter().map(|s| s.key).collect();
         let mut key_remap: BTreeMap<usize, usize> =
             table.entries.iter().map(|e| (e.key(), e.key())).collect();
         for &key in &in_flight {
@@ -675,73 +844,23 @@ impl ScriptRunner {
             self.errors.remove(&key);
         }
 
-        let needs_vm = self.live_vm.is_none() && (steps_have_lua || table_has_lua);
-        let table_snapshot = needs_vm.then(|| table.clone());
-        let vm_map_snapshot = needs_vm.then(|| snapshot_vm_key_map(table));
-        let existing_vm = self.live_vm.clone();
-        let job_cancel = Arc::clone(&self.session_cancel);
-        let profiles = self.profiler.history.clone();
-        let lua_timeout = self.lua_timeout.duration();
-        let ui_bridge: Option<Arc<dyn UiBridge>> = if needs_vm {
+        let needs_vm = job.needs_vm();
+        if needs_vm {
             let wake_ctx = ctx.clone();
             let (bridge, rx) = ui_channel(Some(Box::new(move || wake_ctx.request_repaint())));
             self.ui_rx = Some(rx);
-            Some(Arc::new(bridge.with_clipboard_confirmation()))
-        } else {
-            None
-        };
+            job.start_vm(table, Arc::new(bridge.with_clipboard_confirmation()));
+        }
 
-        let symbols = self.symbols.clone();
         let (tx, rx) = mpsc::channel();
         let worker_ctx = ctx.clone();
-
         let spawned = thread::Builder::new()
             .name("script-runner".into())
             .spawn(move || {
-                let mut vm = existing_vm;
-                let mut started_vm: Option<Arc<PersistentLiveLua>> = None;
-                let mut table_for_start = table_snapshot;
-                let mut bridge_for_start = ui_bridge;
-                let mut lua_output = Vec::new();
-                let mut outcome = execute_transaction(
-                    root_key,
-                    enable,
-                    &steps,
-                    symbols,
-                    |step, phase_enable, syms| {
-                        if job_cancel.load(SeqCst) {
-                            anyhow::bail!("Script execution cancelled");
-                        }
-                        run_live_step(
-                            &session,
-                            &mut vm,
-                            &mut started_vm,
-                            &mut table_for_start,
-                            &mut bridge_for_start,
-                            &job_cancel,
-                            table_has_lua,
-                            step,
-                            phase_enable,
-                            syms,
-                            &mut lua_output,
-                            &profiles,
-                            lua_timeout,
-                        )
-                    },
-                );
-                if job_cancel.load(SeqCst) {
-                    if let Some(new_vm) = started_vm.take() {
-                        new_vm.shutdown();
-                    }
-                    return;
+                if let Some(outcome) = job.run() {
+                    let _ = tx.send(outcome);
+                    worker_ctx.request_repaint();
                 }
-                if started_vm.is_some() {
-                    outcome.started_vm_map = vm_map_snapshot;
-                }
-                outcome.started_vm = started_vm;
-                outcome.output = lua_output;
-                let _ = tx.send(outcome);
-                worker_ctx.request_repaint();
             });
 
         match spawned {
@@ -797,9 +916,42 @@ impl ScriptRunner {
     /// callers can refresh watches and visible memory.
     pub(super) fn poll(&mut self, ctx: &Context, table: &Table, collapsed: &mut [bool]) -> bool {
         let mut changed = false;
-        let ran_job = self.pending.is_some();
-        let had_work = self.pending.is_some() || self.pending_pulse.is_some();
+        let mut ran_job = self.pending.is_some();
+        if let Some(rx) = self.background.take_ui_rx() {
+            self.ui_rx = Some(rx);
+        }
+        for job in self.background.take_done() {
+            self.finish_job(ctx, job.outcome, &job.key_remap, table, collapsed);
+            ran_job = true;
+            changed = true;
+        }
+        let mut had_work = self.pending.is_some() || self.pending_pulse.is_some();
         self.poll_ui_prompts(ctx);
+
+        // Drain timer pulses executed autonomously on the worker thread (these
+        // keep running even when the GUI window is minimized or covered on X11).
+        if let Some(vm) = &self.live_vm {
+            let auto_reports = vm.take_auto_timer_reports();
+            if !auto_reports.is_empty() {
+                had_work = true;
+                for report in auto_reports {
+                    if let Some(syms) = report.symbols {
+                        self.symbols = syms;
+                    }
+                    self.push_lua_output(report.output);
+                    if !report.errors.is_empty() {
+                        self.timer_error = Some(report.errors.join("; "));
+                        for err in &report.errors {
+                            self.push_lua_line(format!("[timer error] {err}"));
+                        }
+                    }
+                    if report.fired > 0 {
+                        changed = true;
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
 
         // A pending pulse predates any queued toggle. Apply reports in VM order.
         if let Some(pulse_rx) = &self.pending_pulse {
@@ -839,23 +991,9 @@ impl ScriptRunner {
             && let Some(job) = &self.pending
         {
             match job.rx.try_recv() {
-                Ok(mut outcome) => {
+                Ok(outcome) => {
                     let job = self.pending.take().unwrap();
-                    if let Some(vm) = outcome.started_vm.take() {
-                        // Preferences can change while the initial job runs.
-                        let _ = vm.set_command_timeout(self.lua_timeout.duration());
-                        self.live_vm = Some(vm);
-                        if let Some(raw_map) = outcome.started_vm_map.take() {
-                            self.vm_key_to_index = raw_map
-                                .into_iter()
-                                .map(|(k, v)| (job.key_remap.get(&k).copied().unwrap_or(k), v))
-                                .collect();
-                        }
-                    }
-                    let out_lines = std::mem::take(&mut outcome.output);
-                    self.push_lua_output(out_lines);
-                    self.apply_outcome(outcome, &job.key_remap, table, collapsed);
-                    ctx.request_repaint();
+                    self.finish_job(ctx, outcome, &job.key_remap, table, collapsed);
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -873,14 +1011,16 @@ impl ScriptRunner {
             }
         }
 
-        // A request can change other records, or even turn itself off.
-        // Reconcile only after the whole desktop transaction has finished.
-        if had_work
-            && self.pending.is_none()
+        // A request or autonomous timer can change other records, or even turn
+        // itself off. Reconcile whenever no desktop command is in flight.
+        let _ = had_work;
+        if self.pending.is_none()
             && self.pending_pulse.is_none()
+            && !self.background.running()
             && let Some(vm) = &self.live_vm
         {
-            let updates = vm.take_entry_changes();
+            let mut updates = self.background.take_changes();
+            updates.extend(vm.take_entry_changes());
             if !updates.is_empty() {
                 for (idx, entry) in table.entries.iter().enumerate() {
                     let key = entry.key();
@@ -913,43 +1053,7 @@ impl ScriptRunner {
             }
         }
 
-        // Only pulse when real-time timers are actually armed — zero idle wakeups!
-        if self.allow_scripts()
-            && self.pending.is_none()
-            && self.pending_pulse.is_none()
-            && self.active_modal.is_none()
-            && let Some(vm) = &self.live_vm
-            && vm.has_active_timers()
-        {
-            let now = Instant::now();
-            match self.last_timer_pulse {
-                None => {
-                    self.trigger_timer_pulse(ctx, now);
-                }
-                Some(last) => {
-                    let elapsed = now.saturating_duration_since(last);
-                    if elapsed >= TIMER_PULSE_INTERVAL {
-                        self.trigger_timer_pulse(ctx, now);
-                    } else {
-                        ctx.request_repaint_after(TIMER_PULSE_INTERVAL - elapsed);
-                    }
-                }
-            }
-        }
-
         changed
-    }
-
-    fn trigger_timer_pulse(&mut self, ctx: &Context, now: Instant) {
-        let Some(vm) = &self.live_vm else {
-            return;
-        };
-        let wake_ctx = ctx.clone();
-        if let Ok(rx) = vm.try_pulse_timers(Some(Box::new(move || wake_ctx.request_repaint()))) {
-            self.pending_pulse = Some(rx);
-            self.last_timer_pulse = Some(now);
-            ctx.request_repaint_after(TIMER_PULSE_INTERVAL);
-        }
     }
 
     /// Render any active interactive Lua modal (`inputQuery`, `messageDialog`,
@@ -1180,6 +1284,32 @@ impl ScriptRunner {
         }
     }
 
+    fn finish_job(
+        &mut self,
+        ctx: &Context,
+        mut outcome: ScriptJobOutcome,
+        key_remap: &BTreeMap<usize, usize>,
+        table: &Table,
+        collapsed: &mut [bool],
+    ) {
+        if let Some(vm) = outcome.started_vm.take() {
+            // Preferences can change while the initial job runs.
+            let _ = vm.set_command_timeout(self.lua_timeout.duration());
+            pump_timers(&vm, Some(ctx));
+            self.live_vm = Some(vm);
+            if let Some(raw_map) = outcome.started_vm_map.take() {
+                self.vm_key_to_index = raw_map
+                    .into_iter()
+                    .map(|(k, v)| (key_remap.get(&k).copied().unwrap_or(k), v))
+                    .collect();
+            }
+        }
+        let lines = std::mem::take(&mut outcome.output);
+        self.push_lua_output(lines);
+        self.apply_outcome(outcome, key_remap, table, collapsed);
+        ctx.request_repaint();
+    }
+
     fn apply_outcome(
         &mut self,
         outcome: ScriptJobOutcome,
@@ -1219,7 +1349,8 @@ impl ScriptRunner {
 
         for (raw_key, msg) in outcome.errors {
             let key = translate(raw_key);
-            self.errors.insert(key, msg);
+            // Hotkey jobs run on threads that do not know the UI language.
+            self.errors.insert(key, tr(&msg).into());
         }
     }
 
@@ -1235,7 +1366,7 @@ impl ScriptRunner {
         let mut action = HeaderAction::None;
         ui.horizontal_wrapped(|ui| {
             let mut allow = self.allow_scripts && writable;
-            let checkbox_enabled = self.pending.is_none() || self.active_modal.is_some();
+            let checkbox_enabled = !self.busy() || self.active_modal.is_some();
             let resp = ui
                 .add_enabled(
                     checkbox_enabled,
@@ -1260,7 +1391,7 @@ impl ScriptRunner {
             }
             if !writable {
                 ui.colored_label(MUTED, tr("Read-only session"));
-            } else if self.pending.is_some() {
+            } else if self.busy() {
                 ui.spinner();
                 ui.colored_label(AMBER, tr("Running script…"));
             } else if self.allow_scripts {
@@ -1389,7 +1520,7 @@ impl ScriptRunner {
 
     /// Compact bottom status bar summary.
     pub(super) fn status(&self, ui: &mut Ui) {
-        if self.pending.is_some() {
+        if self.busy() {
             ui.colored_label(AMBER, tr("Running script…"));
         } else if !self.active.is_empty() {
             let n = self.active.len();
@@ -1776,6 +1907,7 @@ mod tests {
     use super::*;
     use crate::desktop::tests::{click, frame, label};
     use crate::desktop::{App, Editor, style};
+    use std::time::Instant;
 
     #[test]
     fn native_profile_copies_while_collapsed_and_expands_in_narrow_panel() {
@@ -1896,11 +2028,19 @@ print('C on')
         runner.set_allow_scripts(true);
         let wait = |runner: &mut ScriptRunner| {
             let deadline = Instant::now() + Duration::from_secs(3);
-            while runner.busy() || runner.pending_pulse.is_some() || runner.active_timers() > 0 {
+            while runner.busy()
+                || runner.pending_pulse.is_some()
+                || runner.active_timers() > 0
+                || runner
+                    .live_vm
+                    .as_ref()
+                    .is_some_and(|vm| vm.auto_pulse_pending())
+            {
                 assert!(Instant::now() < deadline, "script or timer did not finish");
                 runner.poll(&ctx, &table, &mut [false; 3]);
                 thread::sleep(Duration::from_millis(3));
             }
+            runner.poll(&ctx, &table, &mut [false; 3]);
         };
         runner.set_lua_timeout(serde_json::from_str("3").unwrap());
         runner.toggle(&ctx, &table, 0).unwrap();

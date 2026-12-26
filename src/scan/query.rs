@@ -158,6 +158,51 @@ impl MemoryImage {
         self.query(request, None, progress)
     }
 
+    pub fn aob_scan_first(
+        &self,
+        pattern: &str,
+        range: Range<u64>,
+        protection: &str,
+        progress: &Progress,
+    ) -> Result<Option<u64>> {
+        progress.check()?;
+        let request = Request {
+            option: 1,
+            vartype: 8,
+            low: pattern.to_owned(),
+            range,
+            flags: protection.to_owned(),
+            ..Default::default()
+        };
+        let mut plan = prepare(&request, None, None)?;
+        plan.limit = Some(1);
+        let prior = self.search_plan(
+            &request.range,
+            &plan,
+            None,
+            &mut Budget::cancellable(progress),
+            Some(progress),
+        )?;
+        progress.finish_query()?;
+        Ok(prior.addresses.first().copied())
+    }
+
+    pub fn aob_scan_module_first(
+        &self,
+        module: &str,
+        pattern: &str,
+        protection: &str,
+        progress: &Progress,
+    ) -> Result<Option<u64>> {
+        let info = self.module(module)?;
+        ensure!(info.size > 0, "Module ‘{}’ has no declared size", info.name);
+        let end = info
+            .base
+            .checked_add(info.size)
+            .context("Module address range overflow")?;
+        self.aob_scan_first(pattern, info.base..end, protection, progress)
+    }
+
     pub fn aob_scan_unique(
         &self,
         pattern: &str,
@@ -737,6 +782,32 @@ impl Session {
             ..Default::default()
         };
         self.query_with_limits(request, None, progress, limit, None)
+    }
+
+    pub fn aob_scan_first(
+        &self,
+        pattern: &str,
+        range: Range<u64>,
+        protection: &str,
+        progress: &Progress,
+    ) -> Result<Option<u64>> {
+        let hits = self.aob_scan_limited(pattern, range, protection, Some(1), progress)?;
+        Ok(hits.rows.first().map(|row| row.address))
+    }
+
+    pub fn aob_scan_module_first(
+        &self,
+        module: &str,
+        pattern: &str,
+        protection: &str,
+        progress: &Progress,
+    ) -> Result<Option<u64>> {
+        let info = self.module(module)?;
+        let end = info
+            .base
+            .checked_add(info.size)
+            .context("Module address range overflow")?;
+        self.aob_scan_first(pattern, info.base..end, protection, progress)
     }
 
     pub fn aob_scan_unique(

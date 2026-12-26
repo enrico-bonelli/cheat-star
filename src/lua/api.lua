@@ -994,13 +994,13 @@ local function execute(index, wanted)
       current = {index=index, part=part.index, label=part.label, cycle=cycles[index]}
       host.bind(index, part.index)
       env.memrec, env.syntaxcheck = record, false
-      chunks = chunks + 1
+      chunks = chunks + (part.chunks or 1)
       if program.localData then cycle.localLine = part.line end
       ok, result = callAs(current, part.run)
     end
     host.check(not ok and result)
     if not ok or scope.failure then scope.raise(part.label, result) end
-    if result ~= nil then
+    if result ~= nil and result ~= '' then
       if not host.execLuaAA then
         error('Auto Assembler output from Lua is unsupported', 0)
       end

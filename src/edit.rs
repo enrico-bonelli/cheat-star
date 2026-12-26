@@ -1,7 +1,7 @@
 //! Edits to data entries. Pointer steps are presented in evaluation order.
 use crate::partial_escape;
 use crate::{
-    Address, Entry, Table, child,
+    Address, Entry, Hotkey, Packed, Table, child,
     record::{Layout, ce_type},
     scan::{DisplayMode, Kind},
 };
@@ -11,11 +11,12 @@ use std::ops::Range;
 
 pub(super) type Patch = (Range<usize>, String);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct OriginalValue {
     kind: String,
     custom_type: Option<String>,
-    layout: Layout,
+    layout: Option<Layout>,
+    packed: Option<Packed>,
     offsets: Vec<String>,
 }
 
@@ -24,6 +25,8 @@ pub struct ValueSettings {
     pub kind: Kind,
     /// Bytes for UTF-8, code units for UTF-16LE. Ignored for numbers.
     pub units: usize,
+    /// Optional packed format (`Array of byte` or `Binary`) overriding `kind`.
+    pub packed: Option<Packed>,
     pub address: String,
     /// Signed hexadecimal offsets, first dereference first.
     pub steps: Vec<String>,
@@ -65,17 +68,23 @@ fn unique<'a, 'b>(node: Node<'a, 'b>, name: &str) -> Result<Option<Node<'a, 'b>>
 
 impl Entry {
     pub fn can_configure(&self) -> bool {
-        self.layout.is_some() && self.script.is_none() && self.address.editable()
+        (self.layout.is_some() || self.packed.is_some())
+            && self.script.is_none()
+            && self.address.editable()
     }
 
     pub fn settings(&self) -> Option<ValueSettings> {
-        let layout = self.layout?;
         if !self.can_configure() {
             return None;
         }
+        let (kind, units) = match self.layout {
+            Some(layout) => (layout.kind, layout.units),
+            None => (Kind::U8, 1),
+        };
         Some(ValueSettings {
-            kind: layout.kind,
-            units: layout.units,
+            kind,
+            units,
+            packed: self.packed,
             address: self.address.value.clone(),
             steps: self.offsets.iter().rev().cloned().collect(),
         })
@@ -87,8 +96,15 @@ impl Entry {
         if let Some(old) = self.original_value.take() {
             self.kind = old.kind;
             self.custom_type = old.custom_type;
-            self.layout = Some(old.layout);
+            self.layout = old.layout;
+            self.packed = old.packed;
             self.offsets = old.offsets;
+        }
+        if let Some(old) = self.original_script.take() {
+            self.script = Some(old);
+        }
+        if let Some(old) = self.original_hotkeys.take() {
+            self.hotkeys = old;
         }
     }
 
@@ -97,37 +113,50 @@ impl Entry {
             Box::new(OriginalValue {
                 kind: self.kind.clone(),
                 custom_type: self.custom_type.clone(),
-                layout: self.layout.unwrap(),
+                layout: self.layout,
+                packed: self.packed,
                 offsets: self.offsets.clone(),
             })
         });
         self.address.value = value.address;
         self.offsets = value.steps.into_iter().rev().collect();
-        if value.kind == old.layout.kind {
-            self.kind.clone_from(&old.kind);
-            self.custom_type.clone_from(&old.custom_type);
-            self.layout = Some(Layout {
-                units: if value.kind.text() {
-                    value.units
-                } else {
-                    old.layout.units
-                },
-                ..old.layout
-            });
-        } else {
-            self.kind = ce_type(value.kind).into();
+        if let Some(packed) = value.packed {
+            self.kind = packed.type_name().into();
             self.custom_type = None;
-            self.layout = Some(Layout {
-                kind: value.kind,
-                units: if value.kind.text() { value.units } else { 1 },
-                display: if ce_type(value.kind) == ce_type(old.layout.kind) {
-                    old.layout.display
-                } else {
-                    DisplayMode::Standard
-                },
-            });
+            self.layout = None;
+            self.packed = Some(packed);
+        } else {
+            self.packed = None;
+            if old.layout.is_some_and(|l| l.kind == value.kind) {
+                let orig = old.layout.unwrap();
+                self.kind.clone_from(&old.kind);
+                self.custom_type.clone_from(&old.custom_type);
+                self.layout = Some(Layout {
+                    units: if value.kind.text() {
+                        value.units
+                    } else {
+                        orig.units
+                    },
+                    ..orig
+                });
+            } else {
+                self.kind = ce_type(value.kind).into();
+                self.custom_type = None;
+                let prev_same_ce = old
+                    .layout
+                    .is_some_and(|l| ce_type(value.kind) == ce_type(l.kind));
+                self.layout = Some(Layout {
+                    kind: value.kind,
+                    units: if value.kind.text() { value.units } else { 1 },
+                    display: if prev_same_ce {
+                        old.layout.unwrap().display
+                    } else {
+                        DisplayMode::Standard
+                    },
+                });
+            }
         }
-        if self.layout == Some(old.layout) && self.offsets == old.offsets {
+        if self.layout == old.layout && self.packed == old.packed && self.offsets == old.offsets {
             self.original_value = None;
         }
     }
@@ -182,11 +211,43 @@ impl Entry {
                 }
             }
         }
+        if self.original_script.is_some() {
+            let n = unique(node, "AssemblerScript")?.context("Missing <AssemblerScript> field")?;
+            simple(n)?;
+            let body = partial_escape(self.script.as_deref().unwrap_or(""));
+            edits.push((
+                n.range(),
+                format!("<AssemblerScript>{body}</AssemblerScript>"),
+            ));
+        }
+        if self.original_hotkeys.is_some() {
+            let xml = self
+                .hotkeys
+                .as_deref()
+                .map(Hotkey::list_xml)
+                .unwrap_or_default();
+            if let Some(n) = unique(node, "Hotkeys")? {
+                edits.push((n.range(), xml));
+            } else if !xml.is_empty() {
+                let span = node.range();
+                let raw = &source[span.clone()];
+                let at = span.start + raw.rfind("</").context("Missing closing tag")?;
+                edits.push((at..at, xml));
+            }
+        }
         let Some(old) = &self.original_value else {
             return Ok(edits);
         };
-        let layout = self.layout.context("Missing layout")?;
-        if layout.kind != old.layout.kind {
+        let type_changed =
+            self.packed != old.packed || self.layout.map(|l| l.kind) != old.layout.map(|l| l.kind);
+        if type_changed {
+            let new_xml = if let Some(packed) = self.packed {
+                packed.xml()
+            } else {
+                self.layout.context("Missing layout")?.xml()
+            };
+            let keep_hex =
+                self.packed.is_none() && self.layout.is_some_and(|l| l.display == DisplayMode::Hex);
             for name in [
                 "VariableType",
                 "CustomType",
@@ -196,8 +257,12 @@ impl Entry {
                 "Unicode",
                 "CodePage",
                 "ZeroTerminate",
+                "ByteLength",
+                "BitStart",
+                "BitLength",
+                "ShowAsBinary",
             ] {
-                if name == "ShowAsHex" && layout.display == DisplayMode::Hex {
+                if name == "ShowAsHex" && keep_hex {
                     continue;
                 }
                 if let Some(n) = unique(node, name)? {
@@ -205,14 +270,16 @@ impl Entry {
                     edits.push((
                         n.range(),
                         if name == "VariableType" {
-                            layout.xml()
+                            new_xml.clone()
                         } else {
                             String::new()
                         },
                     ));
                 }
             }
-        } else if layout.units != old.layout.units {
+        } else if let (Some(layout), Some(old_layout)) = (self.layout, old.layout)
+            && layout.units != old_layout.units
+        {
             let n = unique(node, "Length")?.context("Missing text length")?;
             simple(n)?;
             edits.push((n.range(), format!("<Length>{}</Length>", layout.units)));
@@ -242,17 +309,124 @@ impl Entry {
 }
 
 impl Table {
+    /// Update an existing Auto Assembler script entry atomically. Returns the
+    /// previous entry for undo when changed.
+    pub fn set_script(&mut self, index: usize, script: String) -> Result<Option<Entry>> {
+        let entry = self.entries.get(index).context("Missing entry")?;
+        ensure!(entry.script.is_some(), "This entry has no script");
+        if entry.script.as_deref() == Some(script.as_str()) {
+            return Ok(None);
+        }
+        let before = entry.clone();
+        let entry = &mut self.entries[index];
+        if entry.original_script.is_none() {
+            entry.original_script = entry.script.clone();
+        }
+        entry.script = Some(script);
+        if entry.original_script.as_deref() == entry.script.as_deref() {
+            entry.original_script = None;
+        }
+        if let Err(err) = self.to_xml() {
+            self.entries[index] = before;
+            return Err(err);
+        }
+        Ok(Some(before))
+    }
+
+    /// Append a new top-level Auto Assembler script entry.
+    pub fn add_script(&mut self, description: String, script: String) -> Result<usize> {
+        let id = self.next_id();
+        ensure!(id <= u32::MAX as u64, "No more entry IDs available");
+        let description = if description.trim().is_empty() {
+            "Auto Assemble script".into()
+        } else {
+            description
+        };
+        let index = self.entries.len();
+        let key = self.next_key;
+        self.next_key += 1;
+        self.entries.push(Entry {
+            key,
+            template: None,
+            color: 0,
+            no_checkbox: false,
+            options: Default::default(),
+            hotkeys: None,
+            dropdown: None,
+            source_string: None,
+            packed: None,
+            original_value: None,
+            original_script: None,
+            original_hotkeys: None,
+            original_parent: None,
+            id: id.to_string(),
+            description: crate::Field::new_value(description),
+            address: crate::Field::new_value(String::new()),
+            kind: "Auto Assembler Script".into(),
+            custom_type: None,
+            layout: None,
+            offsets: Vec::new(),
+            script: Some(script),
+            parent: None,
+            depth: 0,
+            end: index + 1,
+        });
+        if let Err(err) = self.to_xml() {
+            self.entries.pop();
+            self.next_key -= 1;
+            return Err(err);
+        }
+        Ok(index)
+    }
+
+    /// Update an entry's `<Hotkeys>` list atomically. Returns the previous entry for undo.
+    pub fn set_hotkeys(&mut self, index: usize, hotkeys: Vec<Hotkey>) -> Result<Option<Entry>> {
+        let entry = self.entries.get(index).context("Missing entry")?;
+        for hk in &hotkeys {
+            ensure!(
+                (1..=5).contains(&hk.keys.len()) && hk.keys.iter().all(|&k| k != 0),
+                "Each hotkey must have 1–5 non-zero keys"
+            );
+        }
+        let next: Option<std::sync::Arc<[Hotkey]>> = if hotkeys.is_empty() {
+            None
+        } else {
+            Some(hotkeys.into())
+        };
+        if entry.hotkeys == next {
+            return Ok(None);
+        }
+        let before = entry.clone();
+        let entry = &mut self.entries[index];
+        if entry.original_hotkeys.is_none() {
+            entry.original_hotkeys = Some(entry.hotkeys.clone());
+        }
+        entry.hotkeys = next;
+        if entry.original_hotkeys.as_ref() == Some(&entry.hotkeys) {
+            entry.original_hotkeys = None;
+        }
+        if let Err(err) = self.to_xml() {
+            self.entries[index] = before;
+            return Err(err);
+        }
+        Ok(Some(before))
+    }
+
     /// Apply a draft atomically. Return the previous entry for undo.
     pub fn configure(&mut self, index: usize, mut value: ValueSettings) -> Result<Option<Entry>> {
         let entry = self.entries.get(index).context("Missing entry")?;
         let current = entry.settings().context("This entry is read-only")?;
-        if !value.kind.text() {
-            value.units = 1;
+        if let Some(packed) = value.packed {
+            packed.byte_count()?;
+        } else {
+            if !value.kind.text() {
+                value.units = 1;
+            }
+            Address::size(value.kind, value.units)?;
         }
         if current == value {
             return Ok(None);
         }
-        Address::size(value.kind, value.units)?;
         let before = entry.clone();
         self.entries[index].set_value(value);
         if let Err(err) = self.watch(index).and_then(|_| self.to_xml()) {

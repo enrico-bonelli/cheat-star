@@ -825,3 +825,231 @@ getAddress('seen')
     assert_eq!(report.lua.calls.len(), 1);
     assert_eq!(report.lua.calls[0].entry, Some(1));
 }
+
+#[test]
+fn delete_saved_entries_preserves_xml_and_supports_full_undo() {
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<CheatTable CheatEngineTableVersion="45">
+  <!-- keep comment -->
+  <CheatEntries>
+    <CheatEntry>
+      <ID>1</ID>
+      <Description>"Group A"</Description>
+      <GroupHeader>1</GroupHeader>
+      <CheatEntries>
+        <CheatEntry><ID>2</ID><Description>"Child"</Description><VariableType>4 Bytes</VariableType><Address>1000</Address></CheatEntry>
+      </CheatEntries>
+    </CheatEntry>
+    <CheatEntry><ID>3</ID><Description>"Keeper"</Description><VariableType>4 Bytes</VariableType><Address>2000</Address></CheatEntry>
+  </CheatEntries>
+</CheatTable>"#;
+    let mut table = Table::parse(xml.into()).unwrap();
+    let before = table.outline();
+    let removed = table.delete(&[0]).unwrap();
+    assert_eq!(removed.len(), 2);
+    assert_eq!(table.entries.len(), 1);
+    assert_eq!(table.entries[0].description.value, "Keeper");
+    assert!(table.changed());
+    let out = table.to_xml().unwrap();
+    assert!(out.contains("<!-- keep comment -->"));
+    assert!(!out.contains("Group A"));
+    assert!(!out.contains("Child"));
+    assert!(out.contains("Keeper"));
+    let reparsed = Table::parse(out).unwrap();
+    assert_eq!(reparsed.entries.len(), 1);
+    assert_eq!(reparsed.entries[0].description.value, "Keeper");
+    table.restore_entries(before, removed).unwrap();
+    assert!(!table.changed());
+    assert_eq!(table.to_xml().unwrap(), xml);
+}
+
+#[test]
+fn edit_and_add_scripts_and_table_lua_roundtrip_xml_and_validate() {
+    let xml = r#"<CheatTable CheatEngineTableVersion="45">
+  <CheatEntries>
+    <CheatEntry>
+      <ID>1</ID>
+      <Description>"God Mode"</Description>
+      <VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript>[ENABLE]
+nop
+[DISABLE]
+nop</AssemblerScript>
+    </CheatEntry>
+  </CheatEntries>
+  <LuaScript>local x = 1</LuaScript>
+</CheatTable>"#;
+    let mut table = Table::parse(xml.into()).unwrap();
+    assert!(table.can_edit_lua());
+    let new_script = "[ENABLE]\n{$lua}\nlocal a = 1 + 2\n{$asm}\n[DISABLE]\n";
+    assert!(cheat_star::lua::validate_entry_script(new_script).is_ok());
+    assert!(cheat_star::lua::validate_entry_script("{$lua}\nlocal = broken\n").is_err());
+    assert!(cheat_star::lua::validate_lua_chunk("return 1 + 2").is_ok());
+    assert!(cheat_star::lua::validate_lua_chunk("if then").is_err());
+
+    let prev = table.set_script(0, new_script.into()).unwrap();
+    assert!(prev.is_some());
+    assert!(table.changed());
+    let added = table
+        .add_script("Helper".into(), "[ENABLE]\n[DISABLE]\n".into())
+        .unwrap();
+    assert_eq!(added, 1);
+    assert!(table.set_lua(Some("local x = 42".into())).unwrap());
+
+    let saved = Table::parse(table.to_xml().unwrap()).unwrap();
+    assert_eq!(saved.entries.len(), 2);
+    assert_eq!(saved.entries[0].script.as_deref(), Some(new_script));
+    assert_eq!(saved.entries[1].description.value, "Helper");
+    assert_eq!(saved.lua.as_deref(), Some("local x = 42"));
+}
+
+#[test]
+fn aob_binary_and_pointer_entries_watch_encode_and_configure_losslessly() {
+    use cheat_star::{Address, Packed, TableRecord, scan::Kind, scan::MemoryImage};
+    let xml = r#"<CheatTable CheatEngineTableVersion="45">
+  <CheatEntries>
+    <CheatEntry>
+      <ID>1</ID>
+      <Description>"Bytes"</Description>
+      <VariableType>Array of byte</VariableType>
+      <ByteLength>4</ByteLength>
+      <ShowAsHex>1</ShowAsHex>
+      <Address>1000</Address>
+    </CheatEntry>
+    <CheatEntry>
+      <ID>2</ID>
+      <Description>"Flags"</Description>
+      <VariableType>Binary</VariableType>
+      <BitStart>2</BitStart>
+      <BitLength>3</BitLength>
+      <ShowAsBinary>1</ShowAsBinary>
+      <Address>1000</Address>
+    </CheatEntry>
+  </CheatEntries>
+</CheatTable>"#;
+    let mut table = Table::parse(xml.into()).unwrap();
+    let image = MemoryImage::parse(
+        br#"{"pointer_size":8,"segments":[{"address":"1000","bytes":"DE AD BE EF"}]}"#,
+    )
+    .unwrap();
+    let w_aob = table.watch(0).unwrap();
+    let w_bin = table.watch(1).unwrap();
+    assert_eq!(w_aob.packed, Some(Packed::Bytes { size: 4, hex: true }));
+    assert_eq!(
+        w_bin.packed,
+        Some(Packed::Bits {
+            start: 2,
+            size: 3,
+            binary: true,
+        })
+    );
+    let readings = image.observe(&[&w_aob, &w_bin], &Default::default());
+    assert_eq!(readings[0].as_ref().unwrap().value, "DE AD BE EF");
+    // 0xDE = 0b1101_1110 -> bits 2..5 = 0b111 = "111"
+    assert_eq!(readings[1].as_ref().unwrap().value, "111");
+
+    // Encode with wildcard for AOB and read-modify-write for Binary.
+    let aob_encoded = w_aob
+        .packed
+        .unwrap()
+        .encode_with_current(&[0xDE, 0xAD, 0xBE, 0xEF], "11 ?? 33 44")
+        .unwrap();
+    assert_eq!(aob_encoded, vec![0x11, 0xAD, 0x33, 0x44]);
+    let bin_encoded = w_bin
+        .packed
+        .unwrap()
+        .encode_with_current(&[0xDE], "010")
+        .unwrap();
+    // 0b1101_1110 with bits 2..5 set to 0b010 -> 0b1100_1010 = 0xCA
+    assert_eq!(bin_encoded, vec![0xCA]);
+
+    // Configure existing AOB entry to Binary and append a new AOB pointer row.
+    let mut settings = table.entries[0].settings().unwrap();
+    settings.packed = Some(Packed::Bits {
+        start: 1,
+        size: 4,
+        binary: false,
+    });
+    table.configure(0, settings).unwrap();
+    table
+        .append(vec![TableRecord {
+            description: "Ptr AOB".into(),
+            address: Address {
+                location: 1,
+                kind: Kind::U8,
+                bytes: 2,
+            },
+            base: Some("1000".into()),
+            offsets: vec!["10".into()],
+            packed: Some(Packed::Bytes { size: 2, hex: true }),
+        }])
+        .unwrap();
+    let reparsed = Table::parse(table.to_xml().unwrap()).unwrap();
+    assert_eq!(reparsed.entries.len(), 3);
+    assert_eq!(
+        reparsed.watch(0).unwrap().packed,
+        Some(Packed::Bits {
+            start: 1,
+            size: 4,
+            binary: false,
+        })
+    );
+    assert_eq!(
+        reparsed.watch(2).unwrap().packed,
+        Some(Packed::Bytes { size: 2, hex: true })
+    );
+    assert_eq!(reparsed.entries[2].offsets, vec!["10"]);
+}
+
+#[test]
+fn dropdown_list_direct_and_linked_formatting_and_cycle_guard() {
+    let xml = r#"<CheatTable><CheatEntries>
+      <CheatEntry>
+        <ID>1</ID><Description>"Weapon"</Description><VariableType>4 Bytes</VariableType><Address>1000</Address>
+        <DropDownList ReadOnly="1" DescriptionOnly="1" DisplayValueAsItem="1">0:None
+1:Sword
+*:Unknown
+</DropDownList>
+      </CheatEntry>
+      <CheatEntry>
+        <ID>2</ID><Description>"Offhand"</Description><VariableType>4 Bytes</VariableType><Address>1004</Address>
+        <DropDownListLink>Weapon</DropDownListLink>
+      </CheatEntry>
+      <CheatEntry>
+        <ID>3</ID><Description>"CycleA"</Description><VariableType>4 Bytes</VariableType><Address>1008</Address>
+        <DropDownListLink>CycleB</DropDownListLink>
+      </CheatEntry>
+      <CheatEntry>
+        <ID>4</ID><Description>"CycleB"</Description><VariableType>4 Bytes</VariableType><Address>100C</Address>
+        <DropDownListLink>CycleA</DropDownListLink>
+      </CheatEntry>
+    </CheatEntries></CheatTable>"#;
+    let table = Table::parse(xml.into()).unwrap();
+    let dd0 = table.dropdown(0).unwrap();
+    assert!(dd0.read_only && dd0.description_only && dd0.display_as_item);
+    assert_eq!(dd0.format_value("1").as_deref(), Some("Sword"));
+    assert_eq!(dd0.format_value("99").as_deref(), Some("Unknown"));
+    let dd1 = table.dropdown(1).unwrap();
+    assert_eq!(dd1, dd0);
+    assert!(table.dropdown(2).is_none());
+}
+
+#[test]
+fn entry_hotkeys_roundtrip_xml_and_revert() {
+    use cheat_star::Hotkey;
+    let mut table = Table::parse(TOUR.into()).unwrap();
+    let hk = Hotkey {
+        id: Some(0),
+        keys: vec![17, 112],
+        action: Some(5),
+        value: "999".into(),
+        description: "Max Energy".into(),
+    };
+    table.set_hotkeys(1, vec![hk.clone()]).unwrap();
+    assert!(table.changed());
+    let saved = Table::parse(table.to_xml().unwrap()).unwrap();
+    assert_eq!(saved.entries[1].hotkeys(), &[hk]);
+    table.entries[1].revert();
+    assert!(!table.changed());
+    assert!(table.entries[1].hotkeys().is_empty());
+}

@@ -2,11 +2,13 @@ use crate::desktop::i18n::tr;
 #[macro_use]
 mod i18n;
 mod capabilities;
+mod hotkeys;
 mod memory;
 mod organize;
 mod report;
 mod sampling;
 mod scanner;
+mod script_editor;
 mod settings;
 mod value_editor;
 mod watch;
@@ -166,6 +168,8 @@ enum ConsentAction {
     EditScanValue { address: u64, kind: Kind },
     EditTableValue { key: usize },
     FreezeTableValue { key: usize },
+    EditMultipleTableValues { keys: Vec<usize> },
+    FreezeMultipleTableValues { keys: Vec<usize> },
 }
 
 struct QuickConsent {
@@ -188,6 +192,7 @@ struct App {
     project_dialog: Option<settings::projects::Dialog>,
     workspace: workspace::Workspace,
     scanner: scanner::Scanner,
+    hotkeys: hotkeys::Manager,
     doc: Option<Editor>,
     pending: Option<Pending>,
     active_scripts: ActiveScripts,
@@ -368,15 +373,20 @@ impl App {
             Pending::Open(path) => self.open(path),
             Pending::OpenIn(path, project) => self.open_in(path, Some(project)),
             Pending::Example => self.example(),
-            Pending::ReadOnly => self
-                .scanner
-                .change_access(ctx, cheat_star::scan::AccessMode::ReadOnly),
+            Pending::ReadOnly => {
+                self.hotkeys.disable();
+                self.scanner
+                    .change_access(ctx, cheat_star::scan::AccessMode::ReadOnly);
+            }
             Pending::DisallowScripts => {
                 if let Some(doc) = &mut self.doc {
                     doc.scripts.set_allow_scripts(false);
                 }
             }
-            Pending::Process(process) => self.scanner.select(process),
+            Pending::Process(process) => {
+                self.hotkeys.disable();
+                self.scanner.select(process);
+            }
             Pending::Project(change) => self.change_project(change),
             Pending::New => {
                 self.home = None;
@@ -559,6 +569,24 @@ impl App {
                     }
                 }
             }
+            ConsentAction::EditMultipleTableValues { keys } => {
+                if let Some(doc) = &mut self.doc {
+                    doc.watches.bind(self.scanner.session.as_ref());
+                    doc.open_batch_edit(keys);
+                    ctx.request_repaint();
+                }
+            }
+            ConsentAction::FreezeMultipleTableValues { keys } => {
+                if let Some(doc) = &mut self.doc
+                    && let Some(session) = self.scanner.session.as_ref()
+                {
+                    doc.watches.bind(Some(session));
+                    if let Err(err) = doc.freeze_keys(&keys) {
+                        self.error = Some(err);
+                    }
+                    ctx.request_repaint();
+                }
+            }
         }
     }
 
@@ -661,6 +689,32 @@ impl App {
                             }
                         }
                         if let Some(doc) = &mut self.doc {
+                            let hk_count = hotkeys::count_table_hotkeys(&doc.table);
+                            let mut hk_on = self.hotkeys.enabled();
+                            let hk_label = if hk_count > 0 {
+                                format!("{} ({hk_count})", tr("Hotkeys"))
+                            } else {
+                                tr("Hotkeys").into()
+                            };
+                            let hk_tip = if !writable {
+                                tr("Enable writes to activate table hotkeys").into()
+                            } else if hk_on {
+                                let backend = self.hotkeys.backend().label();
+                                localized_format!(
+                                    "Active · {backend} · Add your user to the 'input' group for Wayland global capture",
+                                    "Attive · {backend} · Aggiungi l’utente al gruppo 'input' per la cattura globale su Wayland"
+                                )
+                            } else {
+                                tr("Enable global & in-app table hotkeys for this session").into()
+                            };
+                            if ui
+                                .add_enabled(writable, egui::Checkbox::new(&mut hk_on, hk_label))
+                                .on_hover_text(&hk_tip)
+                                .on_disabled_hover_text(hk_tip)
+                                .changed()
+                            {
+                                self.hotkeys.set_enabled(hk_on, ctx);
+                            }
                             doc.scripts.bind(Some(&session));
                             let mut allow = doc.scripts.allow_scripts();
                             let enabled = !doc.scripts.busy() || doc.scripts.modal_open();
@@ -737,7 +791,12 @@ impl App {
                 ),
                 tr("Enable & activate"),
             ),
-            (ConsentAction::EditScanValue { .. } | ConsentAction::EditTableValue { .. }, _) => (
+            (
+                ConsentAction::EditScanValue { .. }
+                | ConsentAction::EditTableValue { .. }
+                | ConsentAction::EditMultipleTableValues { .. },
+                _,
+            ) => (
                 tr("Enable writes?"),
                 localized_format!(
                     "Enable writes for {} to edit this value?",
@@ -746,7 +805,11 @@ impl App {
                 ),
                 tr("Enable writes & edit"),
             ),
-            (ConsentAction::FreezeTableValue { .. }, _) => (
+            (
+                ConsentAction::FreezeTableValue { .. }
+                | ConsentAction::FreezeMultipleTableValues { .. },
+                _,
+            ) => (
                 tr("Enable writes?"),
                 localized_format!(
                     "Enable writes for {} to freeze this value?",
@@ -807,6 +870,14 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.request(Pending::Close, &ctx);
         }
+        if !self
+            .scanner
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_writable())
+        {
+            self.hotkeys.disable();
+        }
         let active = !self.scanner.range_open()
             && !self.scanner.pointers_open()
             && !self.settings.open
@@ -816,7 +887,12 @@ impl App {
             && self.consent.is_none()
             && self.draft.is_none()
             && self.doc.as_ref().is_none_or(|doc| {
-                doc.dialog.is_none() && doc.report.is_none() && !doc.scripts.modal_open()
+                doc.dialog.is_none()
+                    && doc.script_dialog.is_none()
+                    && doc.hotkey_dialog.is_none()
+                    && doc.batch_edit.is_none()
+                    && doc.report.is_none()
+                    && !doc.scripts.modal_open()
             });
         if active && self.home.is_none() && self.scanner.busy() {
             self.scanner.shortcuts(&ctx);
@@ -965,6 +1041,15 @@ impl App {
                         }
                         doc.watches.status(ui);
                         doc.scripts.status(ui);
+                        if self.hotkeys.enabled() {
+                            let backend = self.hotkeys.backend().label();
+                            ui.colored_label(ACCENT, format!("{} · {backend}", tr("Hotkeys")));
+                            if let Some((msg, at)) = &self.hotkeys.last_event
+                                && at.elapsed() < std::time::Duration::from_secs(4)
+                            {
+                                ui.colored_label(AMBER, msg);
+                            }
+                        }
                     });
                 });
         }
@@ -1079,13 +1164,22 @@ impl App {
                     self.scanner.visible.invalidate();
                 }
                 doc.watches.tick(&panes.table.list);
+                doc.sync_and_dispatch_hotkeys(
+                    &ctx,
+                    self.scanner.session.as_ref(),
+                    &mut self.hotkeys,
+                    active && doc.hotkey_dialog.is_none(),
+                );
                 if active {
                     doc.organization.shortcuts(&ctx);
                 }
                 doc.draw(
                     &mut panes.table,
                     find,
-                    active && !self.scanner.viewer.is_open() && !self.scanner.watchpoint.is_open(),
+                    active
+                        && !self.scanner.viewer.is_open()
+                        && !self.scanner.watchpoint.is_open()
+                        && !self.scanner.structure.is_open(),
                 );
                 if let Some(command) = doc.organization.pending.take() {
                     if let Err(err) = doc.execute_command(command) {
@@ -1095,6 +1189,9 @@ impl App {
                 }
                 if let Some((at, kind)) = doc.browse.take() {
                     self.scanner.viewer.browse(at, kind);
+                }
+                if let Some(at) = doc.dissect.take() {
+                    self.scanner.structure.open_at(at);
                 }
                 if let Some((at, kind)) = doc.find_pointers.take() {
                     self.scanner.open_pointer_scanner(at, kind);
@@ -1116,6 +1213,10 @@ impl App {
                     pending_consent = Some(ConsentAction::EditTableValue { key });
                 } else if let Some(key) = doc.request_value_freeze.take() {
                     pending_consent = Some(ConsentAction::FreezeTableValue { key });
+                } else if let Some(keys) = doc.request_batch_edit.take() {
+                    pending_consent = Some(ConsentAction::EditMultipleTableValues { keys });
+                } else if let Some(keys) = doc.request_batch_freeze.take() {
+                    pending_consent = Some(ConsentAction::FreezeMultipleTableValues { keys });
                 }
                 add_requested = std::mem::take(&mut doc.add_requested);
                 disallow_scripts = std::mem::take(&mut doc.request_disallow_scripts);
@@ -1168,7 +1269,10 @@ impl App {
             && self.consent.is_none()
             && self.draft.is_none()
             && self.doc.as_ref().is_none_or(|doc| {
-                doc.dialog.is_none() && doc.report.is_none() && !doc.scripts.modal_open()
+                doc.dialog.is_none()
+                    && doc.script_dialog.is_none()
+                    && doc.report.is_none()
+                    && !doc.scripts.modal_open()
             })
             && self.scanner.session.is_some()
             && let Some(insn_addr) = self.scanner.watchpoint.draw(&ctx)
@@ -1183,7 +1287,10 @@ impl App {
             && self.consent.is_none()
             && self.draft.is_none()
             && self.doc.as_ref().is_none_or(|doc| {
-                doc.dialog.is_none() && doc.report.is_none() && !doc.scripts.modal_open()
+                doc.dialog.is_none()
+                    && doc.script_dialog.is_none()
+                    && doc.report.is_none()
+                    && !doc.scripts.modal_open()
             })
             && let Some(session) = self.scanner.session.as_ref()
             && let Some(record) = self.scanner.viewer.draw(&ctx, session)
@@ -1195,6 +1302,27 @@ impl App {
         }
         if let Some(draft) = self.scanner.viewer.draft.take() {
             self.draft = Some(draft);
+        }
+        if let Some(base) = self.scanner.viewer.dissect.take() {
+            self.scanner.structure.open_at(base);
+        }
+        if !self.settings.open
+            && self.project_dialog.is_none()
+            && self.library.is_none()
+            && self.pending.is_none()
+            && self.consent.is_none()
+            && self.draft.is_none()
+            && self.doc.as_ref().is_none_or(|doc| {
+                doc.dialog.is_none()
+                    && doc.script_dialog.is_none()
+                    && doc.batch_edit.is_none()
+                    && doc.report.is_none()
+                    && !doc.scripts.modal_open()
+            })
+            && let Some(session) = self.scanner.session.as_ref()
+            && let Some(record) = self.scanner.structure.draw(&ctx, session)
+        {
+            self.transfer(vec![record]);
         }
         if std::mem::take(&mut self.scanner.viewer.request_writes) {
             self.scanner
@@ -1214,7 +1342,8 @@ impl App {
             self.draft = None;
             if let watch::Action::Add(record) = action {
                 let address = record.address;
-                if self.transfer(vec![record]) {
+                let remember = record.packed.is_none();
+                if self.transfer(vec![record]) && remember {
                     self.remember_draft_kind(&address);
                 }
             }
@@ -1228,6 +1357,9 @@ impl App {
                 doc.report = Some(report::Dialog::new(&doc.table));
             }
             doc.draw_dialog(&ctx);
+            doc.draw_script_dialog(&ctx);
+            doc.draw_hotkey_dialog(&ctx);
+            doc.draw_batch_edit(&ctx);
             doc.draw_report(&ctx);
             doc.scripts.draw_dialogs(&ctx);
         }
@@ -1277,6 +1409,9 @@ impl eframe::App for App {
 
 struct Editor {
     dialog: Option<value_editor::Dialog>,
+    script_dialog: Option<script_editor::Dialog>,
+    hotkey_dialog: Option<hotkeys::Dialog>,
+    batch_edit: Option<editor::BatchEdit>,
     report: Option<report::Dialog>,
     organization: organize::State,
     rename: bool,
@@ -1291,6 +1426,7 @@ struct Editor {
     scripts: scripts::ScriptRunner,
     add_requested: bool,
     browse: Option<(u64, Kind)>,
+    dissect: Option<u64>,
     find_pointers: Option<(u64, Kind)>,
     find_access: Option<(u64, Kind, cheat_star::scan::WatchAccess)>,
     request_script_toggle: Option<usize>,
@@ -1298,6 +1434,8 @@ struct Editor {
     request_disallow_scripts: bool,
     request_value_edit: Option<usize>,
     request_value_freeze: Option<usize>,
+    request_batch_edit: Option<Vec<usize>>,
+    request_batch_freeze: Option<Vec<usize>>,
     reveal_added: bool,
 }
 

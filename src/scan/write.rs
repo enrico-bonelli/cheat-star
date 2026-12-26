@@ -118,15 +118,18 @@ impl Session {
             .checked_add(bytes.len() as u64)
             .context("Address overflow")?;
         self.process.check()?;
-        let ranges = super::writable_ranges(&self.process.maps()?, policy);
+        let maps = self.process.maps()?;
+        let ranges = super::writable_ranges(&maps, policy);
         let index = ranges.partition_point(|r| r.end <= address);
-        ensure!(
-            address != 0
-                && ranges
-                    .get(index)
-                    .is_some_and(|r| r.start <= address && end <= r.end),
-            AccessError::Missing(address)
-        );
+        let in_policy = address != 0
+            && ranges
+                .get(index)
+                .is_some_and(|r| r.start <= address && end <= r.end);
+        let in_owned_cave = !in_policy
+            && policy == WritePolicy::PrivateData
+            && self.in_remote_allocation(address, end)
+            && super::is_private_writable_cave(&maps, address, end);
+        ensure!(in_policy || in_owned_cave, AccessError::Missing(address));
         if let Some(expected) = expected {
             let mut current = vec![0; expected.len()];
             super::Source::fill(&self.memory, &mut current, address)
@@ -162,11 +165,16 @@ impl Session {
             return Ok(false);
         };
         self.process.check()?;
-        let ranges = super::writable_ranges(&self.process.maps()?, policy);
+        let maps = self.process.maps()?;
+        let ranges = super::writable_ranges(&maps, policy);
         let index = ranges.partition_point(|r| r.end <= address);
-        let ok = ranges
+        let in_policy = ranges
             .get(index)
             .is_some_and(|r| r.start <= address && end <= r.end);
+        let ok = in_policy
+            || (policy == WritePolicy::PrivateData
+                && self.in_remote_allocation(address, end)
+                && super::is_private_writable_cave(&maps, address, end));
         self.process.check()?;
         Ok(ok)
     }
@@ -197,6 +205,15 @@ impl Session {
         value: &str,
     ) -> Result<(u64, Vec<u8>)> {
         ensure!(self.mode == AccessMode::ReadWrite, AccessError::ReadOnly);
+        if let Some(packed) = watch.packed {
+            let size = packed.byte_count()?;
+            ensure!(size == watch.bytes, "Invalid data size");
+            let address = self.resolve_watch_fresh(watch, symbols)?;
+            let current = self.read_bytes(address, size)?;
+            let bytes = packed.encode_with_current(&current, value)?;
+            self.write_bytes(address, &bytes)?;
+            return Ok((address, bytes));
+        }
         let bytes = encode_watch_value(watch, value)?;
         let address = self.resolve_watch_fresh(watch, symbols)?;
         self.write_bytes(address, &bytes)?;

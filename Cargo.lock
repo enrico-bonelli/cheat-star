@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "cheat-star"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "cheat-star-ptrace",
@@ -309,11 +309,12 @@ dependencies = [
  "sha2",
  "tempfile",
  "winit",
+ "x11rb",
 ]
 
 [[package]]
 name = "cheat-star-ptrace"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "libc",
 ]
