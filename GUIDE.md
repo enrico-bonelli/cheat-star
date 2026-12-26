@@ -604,6 +604,23 @@ Editing the entry changes how its data is read. It never writes to the game. Wat
 
 Groups, scripts, unsupported types and addresses with protected markup have no type editor. A type conversion replaces the old type-specific flags. Changes to pointers alone preserve the imported type, including supported custom names. Cheat Star rejects edits that would discard attributes or nested markup inside the fields being replaced.
 
+## Tables for another game version
+
+Scripts that write to a fixed address break when an update moves the game's code. Before a script is activated, Cheat Star compares the code at its fixed addresses with the instructions that the script itself gives as the original: those in `[DISABLE]` and in `assert`. If they differ, nothing is written and a window shows what the script expects and what the game has. **Activate anyway** runs it and stops asking about that script until you disconnect. A script started by a hotkey is checked too, and the window appears once Cheat Star draws again. Scripts that find their place with `aobscan`, that change data, or that other scripts turn on are not checked.
+
+**Look for the new addresses** in that window, or **Organize → Repair for this game version…**, searches the game for the original code of every script with a fixed address. Besides `[DISABLE]` and `assert`, it uses the code listings that Cheat Engine puts into script comments and the bytes saved in the table's code list. No script and no Lua runs during the search. Each script gets one of these results:
+
+- **Found**: every address was found, either because its code occurs only once or because the code around it or a neighbouring script confirms it. These scripts are selected.
+- **Probably found**: several places have the same code, or it is very short, and the nearest was taken. Select these yourself and save your game before you try them.
+- **Not found**: some address has no clue, or its code no longer exists. The script stays as it is.
+- **Found, but the game’s code has changed there**: the script would write back code that no longer fits.
+
+**Update selected** changes the addresses in the open table and leaves comments alone. **Ctrl+Z** reverts all of them at once, and your file only changes when you save a copy. Patterns of `aobscan` are not repaired.
+
+Values whose pointer starts at a fixed place in a module are searched too, up to 64 KiB around the old place. Cheat Star looks for a start from which every pointer of the chain can still be followed, so **load a saved game first**: in the main menu most chains lead nowhere. The window shows the value found, which you can compare with the game. A value counts as **Found** when only one start works and the chain has at least three pointers, or when another value confirms the same start. **Leads to a value** means that the chain works, not that the value is the right one. If the game also changed its offsets, use the pointer scan. Values at a fixed address without a pointer cannot be checked.
+
+`cheat-star --repair-table TABLE.CT --pid PID` prints the same report as JSON. `--exe PROGRAM.exe` reads a Windows program or DLL from disk instead, without starting the game, and cannot search for pointers. `--output NEW.CT` also saves a copy with the scripts and values whose result is `repaired`.
+
 ## Organize a table
 
 Use **Organize** above the list, or right-click a selected row. The wider layout also shows **Group** and **Undo edit** directly on the toolbar.

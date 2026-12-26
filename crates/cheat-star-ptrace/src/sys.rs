@@ -407,6 +407,82 @@ pub(crate) fn ptrace_geteventmsg(tid: u32) -> Result<u64, PtraceError> {
     }
 }
 
+/// `si_code` of the `SIGTRAP` sent for a hit in `DR0`–`DR3`.
+const TRAP_HWBKPT: libc::c_int = 4;
+
+fn is_hardware_trap(info: &libc::siginfo_t) -> bool {
+    info.si_signo == libc::SIGTRAP && info.si_code == TRAP_HWBKPT
+}
+
+/// Returns `true` if `tid` is stopped to receive the `SIGTRAP` of a hardware
+/// breakpoint.
+pub(crate) fn stopped_by_hardware_trap(tid: u32) -> Result<bool, PtraceError> {
+    let raw_tid = to_pid_t(tid)?;
+    let mut info = MaybeUninit::<libc::siginfo_t>::uninit();
+    // SAFETY: `info` is writable storage for the one record the kernel returns.
+    let rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETSIGINFO,
+            raw_tid,
+            std::ptr::null_mut::<c_void>(),
+            info.as_mut_ptr(),
+        )
+    };
+    if rc == -1 {
+        return match last_errno() {
+            // A group-stop has no signal information.
+            libc::EINVAL => Ok(false),
+            errno => Err(PtraceError::from_errno(errno)),
+        };
+    }
+    // SAFETY: the kernel initialised `info` when the call succeeded.
+    Ok(is_hardware_trap(unsafe { info.assume_init_ref() }))
+}
+
+/// Returns `true` if the stopped `tid` still has the `SIGTRAP` of a hardware
+/// breakpoint waiting in its own signal queue.
+pub(crate) fn hardware_trap_queued(tid: u32) -> Result<bool, PtraceError> {
+    #[repr(C)]
+    struct PeekArgs {
+        off: u64,
+        flags: u32,
+        nr: i32,
+    }
+    const BATCH: usize = 16;
+    let raw_tid = to_pid_t(tid)?;
+    let mut off = 0;
+    loop {
+        let args = PeekArgs {
+            off,
+            flags: 0,
+            nr: BATCH as i32,
+        };
+        let mut queued = [const { MaybeUninit::<libc::siginfo_t>::uninit() }; BATCH];
+        // SAFETY: `args` matches `struct ptrace_peeksiginfo_args`, and `queued`
+        // has room for the `nr` records that the kernel may write.
+        let count = unsafe {
+            libc::ptrace(
+                libc::PTRACE_PEEKSIGINFO,
+                raw_tid,
+                &args as *const PeekArgs as *mut c_void,
+                queued.as_mut_ptr() as *mut c_void,
+            )
+        };
+        if count < 0 {
+            return Err(PtraceError::from_errno(last_errno()));
+        }
+        let count = (count as usize).min(BATCH);
+        let found = queued[..count].iter().any(|info| {
+            // SAFETY: the kernel initialised the first `count` records.
+            is_hardware_trap(unsafe { info.assume_init_ref() })
+        });
+        if found || count < BATCH {
+            return Ok(found);
+        }
+        off += count as u64;
+    }
+}
+
 /// Queries Linux 6.4+ Syscall User Dispatch configuration (`PTRACE_GET_SUD`).
 pub(crate) fn ptrace_get_sud(tid: u32) -> Result<SudConfig, PtraceError> {
     let raw_tid = to_pid_t(tid)?;

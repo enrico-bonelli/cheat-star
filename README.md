@@ -7,7 +7,7 @@
 ![Rust: Edition 2024](https://img.shields.io/badge/Rust-Edition%202024-orange)
 ![Core Safety: forbid(unsafe_code)](https://img.shields.io/badge/Core-forbid(unsafe__code)-brightgreen)
 
-[English Guide](GUIDE.md) · [Guida Italiana](GUIDA.md) · [Compatibility Matrix](COMPATIBILITY.md) · [Linux Releases & AppImage](RELEASE.md) · [Roadmap](ROADMAP.md)
+[English Guide](GUIDE.md) · [Guida Italiana](GUIDA.md) · [Compatibility Matrix](COMPATIBILITY.md) · [Linux Releases & AppImage](RELEASE.md)
 
 ---
 
@@ -33,6 +33,7 @@ Cheat Star lets you inspect, edit, and run Cheat Engine XML tables (`.CT`) nativ
 - **Hardware Watchpoints (`DR0–DR3` — "Find what writes / accesses"):** Up to 4 simultaneous hardware watchpoints across all threads (`PTRACE_SEIZE` + `PTRACE_O_TRACECLONE` + `PTRACE_O_TRACEEXEC` + `PTRACE_LISTEN`), per-hit `CS` 32/64-bit trap-RIP decoding, register inspector, and 1-click jump to Disassembly.
 
 ### Auto Assembler, Code Caves & Persistent Lua 5.3
+- **Tables for other game versions:** Warns before a script overwrites code it was not written for, and finds the new addresses from the original instructions kept in the table ([guide](GUIDE.md#tables-for-another-game-version)).
 - **Group scan and speedhack:** Finds several neighbouring values with Cheat Engine's group syntax. Changes the game speed under Wine and Proton, 32-bit and 64-bit.
 - **Windows of Lua tables:** Forms that a table creates with `createForm` open as real windows.
 - **Multi-pass Auto Assembler engine:** Supports `define`, `aobscan`/`aobscanmodule`, `assert`, `readmem`, `reassemble`, `label`, `registersymbol`/`unregistersymbol`, embedded `{$lua}`→AA splicing, and `alloc`/`globalalloc`/`dealloc` code caves (±2 GiB near-allocation via `MAP_FIXED_NOREPLACE`) with side-effect-free dry runs (`autoAssembleCheck`), RIP-guarded patching, and automatic rollback on failure.
@@ -64,15 +65,15 @@ Cheat Star lets you inspect, edit, and run Cheat Engine XML tables (`.CT`) nativ
 Download the latest `Cheat_Star-*-x86_64.AppImage` (linked against Debian 12 `GLIBC_2.36` ceiling) and run:
 
 ```sh
-chmod +x Cheat_Star-0.8.3-x86_64.AppImage
-./Cheat_Star-0.8.3-x86_64.AppImage
+chmod +x Cheat_Star-0.8.4-x86_64.AppImage
+./Cheat_Star-0.8.4-x86_64.AppImage
 ```
 
 Optional desktop menu integration:
 
 ```sh
-./Cheat_Star-0.8.3-x86_64.AppImage --install-desktop
-./Cheat_Star-0.8.3-x86_64.AppImage --uninstall-desktop
+./Cheat_Star-0.8.4-x86_64.AppImage --install-desktop
+./Cheat_Star-0.8.4-x86_64.AppImage --uninstall-desktop
 ```
 
 See [RELEASE.md](RELEASE.md) for checksum verification and clean-room build details.

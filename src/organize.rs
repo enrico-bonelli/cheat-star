@@ -10,6 +10,7 @@ pub enum Command {
     Arrange(Arrange),
     NewGroup,
     NewScript,
+    Repair,
     Duplicate,
     Delete,
     Edit,
@@ -26,6 +27,7 @@ pub struct Snapshot {
 enum Undo {
     Structure(Snapshot, Vec<Entry>),
     Value(usize, Box<Entry>),
+    Values(Vec<(usize, Entry)>),
     Fields(usize, String, String),
     TableLua(Option<String>),
 }
@@ -60,6 +62,12 @@ impl State {
                         + e.address.value.len() * 2
                         + e.offsets.iter().map(String::len).sum::<usize>()
                 }
+                Undo::Values(entries) => entries
+                    .iter()
+                    .map(|(_, e)| {
+                        std::mem::size_of::<Entry>() + e.script.as_ref().map_or(0, String::len)
+                    })
+                    .sum(),
                 Undo::Fields(_, desc, addr) => desc.len() + addr.len(),
                 Undo::TableLua(text) => text.as_ref().map_or(0, String::len),
             };
@@ -231,7 +239,12 @@ impl State {
         });
     }
 
-    pub fn menu(&mut self, ui: &mut Ui, table: &Table, selected: Option<usize>) {
+    /// Undo changes to several scripts at once.
+    pub fn remember_values(&mut self, before: Vec<(usize, Entry)>) {
+        self.push(Undo::Values(before));
+    }
+
+    pub fn menu(&mut self, ui: &mut Ui, table: &Table, selected: Option<usize>, connected: bool) {
         let wide = ui.available_width() >= 640.;
         if wide {
             ui.strong(tr("Address table"));
@@ -259,6 +272,20 @@ impl State {
                 .clicked()
             {
                 self.pending = Some(Command::NewScript);
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    connected,
+                    egui::Button::new(tr("Repair for this game version…")),
+                )
+                .on_hover_text(tr(
+                    "Find where the scripts and pointers of this table lead in this game",
+                ))
+                .on_disabled_hover_text(tr("Select a process first"))
+                .clicked()
+            {
+                self.pending = Some(Command::Repair);
                 ui.close();
             }
             ui.separator();
@@ -409,7 +436,9 @@ impl Editor {
                     return Ok(());
                 }
             }
-            Command::Undo | Command::Edit | Command::NewScript => unreachable!(),
+            Command::Undo | Command::Edit | Command::NewScript | Command::Repair => {
+                unreachable!()
+            }
         }
         let positions: HashMap<_, _> = self
             .table
@@ -486,6 +515,13 @@ impl Editor {
                 self.watches.revalidate(&self.table);
                 self.selected = Some(index);
                 self.organization.extra.clear();
+            }
+            Undo::Values(entries) => {
+                for (index, old) in entries {
+                    self.table.entries[index] = old;
+                }
+                self.scripts.remap(&self.table);
+                self.watches.revalidate(&self.table);
             }
             Undo::Fields(index, desc, addr) => {
                 let e = &mut self.table.entries[index];

@@ -507,11 +507,9 @@ mod tests {
 
     #[test]
     fn a_group_adds_its_picked_values_to_the_table() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let session = Process::by_pid(child.id()).unwrap().attach().unwrap();
+        // Waits until the new program has replaced the copy of this one.
+        let child = cheat_star::scan::Launched::command("sleep", &["30".into()]).unwrap();
+        let session = child.attach().unwrap();
         // The auxiliary vector starts a few words above the stack pointer.
         // AT_PAGESZ (6) and its value 4096 are next to each other in it.
         let regions = session.readable_regions().unwrap();
@@ -534,8 +532,6 @@ mod tests {
         };
         assert_eq!(address.location, hits.rows[0].address + 8);
         assert_eq!((address.kind, address.bytes), (Kind::U64, 8));
-        child.kill().unwrap();
-        child.wait().unwrap();
     }
 
     #[test]

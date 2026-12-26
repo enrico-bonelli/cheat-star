@@ -1,20 +1,20 @@
 # Cheat Star · Guida italiana
 
-[README](README.md) · [Roadmap](ROADMAP.md) · [English guide](GUIDE.md)
+[README](README.md) · [English guide](GUIDE.md)
 
 ## AppImage per Linux x86_64
 
 Per avviare la versione portatile, apri un terminale nella cartella del pacchetto. Se hai scaricato entrambi gli archivi e `SHA256SUMS`, verifica i file con `sha256sum -c SHA256SUMS`.
 
 ```sh
-chmod +x Cheat_Star-0.8.3-x86_64.AppImage
-./Cheat_Star-0.8.3-x86_64.AppImage --appimage-extract-and-run
+chmod +x Cheat_Star-0.8.4-x86_64.AppImage
+./Cheat_Star-0.8.4-x86_64.AppImage --appimage-extract-and-run
 ```
 
 Con FUSE puoi anche eseguire il file direttamente. Per aggiungere **Cheat Star** al menu delle applicazioni usa il comando seguente. Installa una copia locale che funziona anche se sposti l’AppImage.
 
 ```sh
-./Cheat_Star-0.8.3-x86_64.AppImage --appimage-extract-and-run --install-desktop
+./Cheat_Star-0.8.4-x86_64.AppImage --appimage-extract-and-run --install-desktop
 ```
 
 Ripeti il comando per aggiornare la copia. Per rimuoverla sostituisci `--install-desktop` con `--uninstall-desktop`. Le preferenze e le tabelle restano sul disco.
@@ -77,6 +77,7 @@ Dopo una scansione, la colonna **Attuale** rilegge una volta al secondo le righe
    - Lo scanner numerico esegue le prime scansioni ≥ 8 MiB in parallelo fino a 8 thread; le ricerche `Float`/`Double` usano per default il confronto **Arrotondato** in stile Cheat Engine (disattivabile con la relativa casella) e rispettano il limite di memoria configurato in modo condiviso tra tutti i thread.
 9. Su qualsiasi sessione Linux live, fai clic destro su un risultato dello scanner o su una voce risolta della tabella e scegli **Trova cosa scrive a questo indirizzo** oppure **Trova cosa accede a questo indirizzo** per aprire la finestra non bloccante **Watchpoint hardware**. Basato sui registri di debug multi-slot `DR0–DR3` in `cheat-star-ptrace` (fino a 4 watchpoint simultanei tramite `Session::watch_access_multi` e Lua `debug_setBreakpoint`), raccoglie gli eventi su tutti i thread correnti e futuri, risolve istruzione e offset del modulo, mostra i **Registri** della riga selezionata e offre **Apri nel disassemblatore**, **Copia** e **Ferma**. Chiudere la finestra, disconnettersi o cambiare processo azzera automaticamente i registri di debug e si scollega in modo pulito.
 10. **Esecuzione opt-in degli script `.CT` e VM Lua live persistente nella GUI:** aprire una tabella non avvia mai gli script automaticamente e il collegamento parte sempre in sola lettura con gli script disattivati. Fai clic sulla casella `[ ]` della riga, fai clic destro e scegli **Attiva script**, oppure attiva **Consenti script** nella barra di sessione o nei Dettagli: se la sessione è in sola lettura o gli script non sono ancora consentiti, una conferma rapida ti permette di abilitare le scritture e attivare lo script in un solo passaggio (senza mai eseguire nulla prima della conferma). Le voci script (`[ENABLE]`/`[DISABLE]`) e le opzioni di gruppo (`moActivateChildrenAsWell`, `moDeactivateChildrenAsWell`, `moHideChildren`, `moAlwaysHideChildren`) girano in modo asincrono con rollback automatico in ordine inverso su errore. Gli script Lua e misti condividono una sola VM Lua 5.3 live persistente (`PersistentLiveLua`) per `(sessione, tabella)`, conservando gli inizializzatori `<LuaScript>`, le variabili globali, le funzioni di supporto, lo stato `AddressList`, `disableInfo` e i timer `createTimer` in tempo reale (che continuano a funzionare sul thread worker anche con la finestra minimizzata o coperta dal gioco), con finestre interattive per `inputQuery`, `messageDialog` e `showSelectionList` (sospendendo il timeout cooperativo durante l’attesa dell’utente), ponte clipboard e log **Output Lua** nei Dettagli. Disconnessione, cambio processo, ritorno a sola lettura, disattivazione di **Consenti script** o ricaricamento della tabella chiudono subito eventuali finestre aperte e arrestano in modo pulito la VM (ripristinando eventuali processi in pausa e scollegando i watchpoint hardware).
+11. **Tabelle per un’altra versione del gioco:** prima di attivare uno script con indirizzi fissi, Cheat Star confronta il codice del gioco con le istruzioni originali indicate dallo script (`[DISABLE]` e `assert`). Se non coincidono non scrive nulla e mostra le differenze. **Cerca i nuovi indirizzi**, oppure **Organizza → Ripara per questa versione del gioco…**, ritrova il codice spostato e propone le correzioni: quelle certe sono già selezionate, quelle probabili le scegli tu. Il file cambia solo quando salvi una copia. Cerca anche i puntatori (per esempio Salute): carica prima una partita, perché nel menu iniziale di solito non portano a nulla, e confronta il valore mostrato con quello del gioco. I modelli `aobscan` non si riparano. Da terminale: `cheat-star --repair-table tabella.CT --pid PID` oppure `--exe GIOCO.exe`, con `--output NUOVA.CT` per salvare.
 
    Quando uno script autorizzato registra un simbolo, la GUI monitora in sola lettura le righe che lo usano, fino al limite complessivo di 256 voci. Tipo e offset provengono dalla tabella. Le associazioni manuali hanno la precedenza. Se cambia l’indirizzo, la GUI aggiorna i valori senza riavviare il monitoraggio interrotto dall’utente. Quando il simbolo viene rimosso o la sessione termina, le relative voci automatiche smettono di essere monitorate.
 

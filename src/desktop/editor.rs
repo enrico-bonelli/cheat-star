@@ -40,6 +40,7 @@ impl Editor {
             script_dialog: None,
             hotkey_dialog: None,
             batch_edit: None,
+            repair: None,
             report: None,
             organization: Default::default(),
             show_lua: false,
@@ -420,7 +421,9 @@ impl Editor {
 
     fn table_toolbar(&mut self, ui: &mut Ui, find: bool) -> Vec<usize> {
         ui.horizontal(|ui| {
-            self.organization.menu(ui, &self.table, self.selected);
+            let connected = self.scripts.connected();
+            self.organization
+                .menu(ui, &self.table, self.selected, connected);
             let id = ui.make_persistent_id("table-filter");
             let focused = ui.memory(|m| m.has_focus(id));
             let key = |mods, key| focused && ui.input_mut(|i| i.consume_key(mods, key));

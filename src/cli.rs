@@ -58,6 +58,48 @@ fn deadline(
     done
 }
 
+/// Find where the code that a table patches is in another game version.
+fn repair_table(args: Vec<std::ffi::OsString>, usage: &str) {
+    use cheat_star::compat::repair::{Outcome, Program, ProgramFile, repair_table};
+    let mut args = args.into_iter();
+    let (table, mut program, mut output) = (args.next(), None, None);
+    while let (Some(flag), Some(value)) = (args.next(), args.next()) {
+        match flag.to_str() {
+            Some(kind @ ("--pid" | "--exe")) if program.is_none() => {
+                program = Some((kind == "--pid", value));
+            }
+            Some("--output") if output.is_none() => output = Some(PathBuf::from(value)),
+            _ => program = None,
+        }
+    }
+    let (Some(table), Some((live, target))) = (table, program) else {
+        eprintln!("{usage}");
+        std::process::exit(2);
+    };
+    let result = (|| -> anyhow::Result<()> {
+        let mut table = Table::open(&PathBuf::from(table))?;
+        let program: Box<dyn Program> = if live {
+            let pid = target.to_str().and_then(|s| s.parse().ok());
+            let pid = pid.ok_or_else(|| anyhow::anyhow!("Expected PID"))?;
+            Box::new(cheat_star::scan::Process::by_pid(pid)?.attach()?)
+        } else {
+            Box::new(ProgramFile::open(&PathBuf::from(target))?)
+        };
+        let report = repair_table(program.as_ref(), &table)?;
+        write_json(&report);
+        if let Some(path) = output {
+            let count = report.apply(&mut table, |o| o == Outcome::Repaired)?;
+            table.save_copy(&path)?;
+            eprintln!("{count} entries repaired: {}", path.display());
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        eprintln!("{e:#}");
+        std::process::exit(1);
+    }
+}
+
 pub fn dispatch() -> Action {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
@@ -67,7 +109,7 @@ pub fn dispatch() -> Action {
         ""
     };
     let usage = format!(
-        "Usage: cheat-star {desktop}--session (--pid PID [--allow-write] | --image IMAGE.json | --launch [--allow-write] -- PROGRAM [ARGS...]) | --capabilities TABLE.CT [--memory IMAGE.json] | --check-table TABLE.CT | --check-aa TABLE.CT [--memory IMAGE.json] | --check-mixed TABLE.CT [--local-data] | --check-hotkeys TABLE.CT | --check-lua TABLE.CT | --audit-lua TABLE.CT... | --run-lua TABLE.CT [ID[@ENTRY]] [--memory IMAGE.json [--simulate-writes] | --pid PID [--allow-write] | --launch [--allow-write] -- PROGRAM [ARGS...]] [--allow-record ID[@ENTRY]]... [--local-data ID[@ENTRY]]... [--allow-hotkey ID[@ENTRY]]... [--advance-ms N] [--responses INPUT.json] | --compare-tables BEFORE.CT AFTER.CT | --version | --help\nCHEAT_STAR_LUA_TIMEOUT sets the watchdog in seconds (1..3600, default 5)"
+        "Usage: cheat-star {desktop}--session (--pid PID [--allow-write] | --image IMAGE.json | --launch [--allow-write] -- PROGRAM [ARGS...]) | --capabilities TABLE.CT [--memory IMAGE.json] | --check-table TABLE.CT | --check-aa TABLE.CT [--memory IMAGE.json] | --check-mixed TABLE.CT [--local-data] | --check-hotkeys TABLE.CT | --check-lua TABLE.CT | --audit-lua TABLE.CT... | --run-lua TABLE.CT [ID[@ENTRY]] [--memory IMAGE.json [--simulate-writes] | --pid PID [--allow-write] | --launch [--allow-write] -- PROGRAM [ARGS...]] [--allow-record ID[@ENTRY]]... [--local-data ID[@ENTRY]]... [--allow-hotkey ID[@ENTRY]]... [--advance-ms N] [--responses INPUT.json] | --repair-table TABLE.CT (--pid PID | --exe PROGRAM.exe) [--output NEW.CT] | --compare-tables BEFORE.CT AFTER.CT | --version | --help\nCHEAT_STAR_LUA_TIMEOUT sets the watchdog in seconds (1..3600, default 5)"
     );
     let path = match first.as_deref().and_then(|arg| arg.to_str()) {
         Some("--session") => {
@@ -255,6 +297,10 @@ pub fn dispatch() -> Action {
             if !check.errors.is_empty() {
                 std::process::exit(1);
             }
+            return Action::Done;
+        }
+        Some("--repair-table") => {
+            repair_table(args.collect(), &usage);
             return Action::Done;
         }
         Some("--audit-lua") if args.len() > 1 => {

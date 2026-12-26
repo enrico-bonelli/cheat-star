@@ -60,6 +60,20 @@ impl Watch {
         }
     }
 
+    /// What is added after following each pointer, in reading order. Empty when
+    /// the address does not start with a pointer.
+    pub(crate) fn pointer_offsets(&self) -> Vec<i64> {
+        let mut offsets = Vec::new();
+        for step in &self.steps {
+            match (step, offsets.last_mut()) {
+                (Step::Pointer, _) => offsets.push(0),
+                (Step::Add(n), Some(last)) => *last = i64::wrapping_add(*last, *n),
+                (Step::Add(_), None) => {}
+            }
+        }
+        offsets
+    }
+
     /// A quoted module must be resolved from its mapped filename.
     pub fn module(&self) -> Option<&str> {
         match &self.base {

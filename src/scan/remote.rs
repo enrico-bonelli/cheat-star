@@ -653,6 +653,26 @@ impl Session {
         }
     }
 
+    /// What every active script replaced, whoever owns it.
+    pub(crate) fn hook_originals(&self) -> Vec<(u64, Vec<u8>)> {
+        let named = self.lock_named();
+        named
+            .hooks
+            .iter()
+            .map(|(&(_, address), bytes)| (address, bytes.clone()))
+            .collect()
+    }
+
+    /// Executable mappings inside `span`.
+    pub fn code_ranges(&self, span: std::ops::Range<u64>) -> Result<Vec<std::ops::Range<u64>>> {
+        let maps = self.process.maps()?;
+        Ok(super::readable(&maps)
+            .filter(|r| r.permissions.contains('x'))
+            .map(|r| r.span.start.max(span.start)..r.span.end.min(span.end))
+            .filter(|r| r.start < r.end)
+            .collect())
+    }
+
     pub(crate) fn hook_original(&self, owner: CaveOwner, address: u64) -> Option<Vec<u8>> {
         self.lock_named().hooks.get(&(owner, address)).cloned()
     }

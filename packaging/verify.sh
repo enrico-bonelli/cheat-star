@@ -14,8 +14,6 @@ unset DISPLAY WAYLAND_DISPLAY
 tar -C "$testdir" -xzf "$archive"
 src=$testdir/cheat-star-$version
 cmp LICENSE "$src/LICENSE"
-cmp ROADMAP.md "$src/ROADMAP.md"
-cmp pianificazione.md "$src/pianificazione.md"
 cmp GUIDE.md "$src/GUIDE.md"
 cmp COMPATIBILITY.md "$src/COMPATIBILITY.md"
 cmp packaging/desktop-check.sh "$src/packaging/desktop-check.sh"
@@ -48,8 +46,8 @@ cargo metadata --offline --locked --no-deps --format-version 1 --manifest-path "
 (
     cd "$testdir"
     "$image" --appimage-extract 'usr/bin/*' >/dev/null
-    "$image" --appimage-extract 'usr/share/doc/cheat-star/pianificazione.md' >/dev/null
-    cmp "$src/pianificazione.md" squashfs-root/usr/share/doc/cheat-star/pianificazione.md
+    "$image" --appimage-extract 'usr/share/doc/cheat-star/GUIDA.md' >/dev/null
+    cmp "$src/GUIDA.md" squashfs-root/usr/share/doc/cheat-star/GUIDA.md
     test -x squashfs-root/usr/bin/cheat-star
     test ! -e squashfs-root/usr/bin/cheat-star-fixture
 )
@@ -662,7 +660,7 @@ cmp LICENSE "$dir/LICENSE"
 grep -Fq 'epaint_default_fonts' "$dir/THIRD-PARTY.txt"
 grep -Fq 'iced-x86' "$dir/THIRD-PARTY.txt"
 grep -Fq 'rustix' "$dir/THIRD-PARTY.txt"
-for doc in LICENSE README.md GUIDE.md GUIDA.md ROADMAP.md pianificazione.md COMPATIBILITY.md RELEASE.md; do
+for doc in LICENSE README.md GUIDE.md GUIDA.md COMPATIBILITY.md RELEASE.md; do
     cmp "$src/$doc" "$dir/$doc"
 done
 [[ $("$dir/cheat-star" --version) == "Cheat Star $version" ]]

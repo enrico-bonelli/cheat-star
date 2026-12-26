@@ -99,6 +99,51 @@ pub fn tr(s: &str) -> &str {
         "Error" => "Errore",
         "1 script active" => "1 script attivo",
         "Script error" => "Errore script",
+        "Leads to a value" => "Porta a un valore",
+        "Probably found: compare the value with the game" => {
+            "Probabile: confronta il valore con il gioco"
+        }
+        "Not found: load a saved game and search again" => {
+            "Non trovato: carica una partita e cerca di nuovo"
+        }
+        "Cannot be checked: there is no pointer to follow" => {
+            "Non verificabile: non c’è un puntatore da seguire"
+        }
+        "Already right for this version" => "Già giusto per questa versione",
+        "Found" => "Trovato",
+        "Probably found: several places have the same code" => {
+            "Probabile: più punti hanno lo stesso codice"
+        }
+        "Not found" => "Non trovato",
+        "Found, but the game’s code has changed there" => {
+            "Trovato, ma lì il codice del gioco è cambiato"
+        }
+        "Cannot be checked: the original code is not known" => {
+            "Non verificabile: il codice originale non è noto"
+        }
+        "Repair the table for this version" => "Ripara la tabella per questa versione",
+        "Looking for the original code in the game…" => "Cerco il codice originale nel gioco…",
+        "The search stopped unexpectedly" => "La ricerca si è interrotta in modo imprevisto",
+        "Made for another version of the game?" => "Fatto per un’altra versione del gioco?",
+        "Script expects" => "Lo script si aspetta",
+        "Game has" => "Il gioco ha",
+        "Look for the new addresses" => "Cerca i nuovi indirizzi",
+        "Activate anyway" => "Attiva comunque",
+        "Nothing here uses a fixed address in this game, so there is nothing to repair." => {
+            "Nessuna voce usa un indirizzo fisso di questo gioco, quindi non c’è nulla da riparare."
+        }
+        "Choose what to update. Your file does not change until you save a copy." => {
+            "Scegli cosa aggiornare. Il tuo file non cambia finché non salvi una copia."
+        }
+        "Deactivate the active scripts first." => "Prima disattiva gli script attivi.",
+        "Repair for this game version…" => "Ripara per questa versione del gioco…",
+        "Find where the scripts and pointers of this table lead in this game" => {
+            "Trova dove portano in questo gioco gli script e i puntatori della tabella"
+        }
+        "Select a process first" => "Prima seleziona un processo",
+        "Not activated: made for another version of the game" => {
+            "Non attivato: fatto per un’altra versione del gioco"
+        }
         "Copy error" => "Copia errore",
         "Lua profiler" => "Profiler Lua",
         "Copy JSON" => "Copia JSON",

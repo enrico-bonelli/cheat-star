@@ -1047,6 +1047,39 @@ fn live_hwwatcher_start_racing_thread_spawner() {
     assert_eq!(child.cmd("ping"), "pong");
 }
 
+/// A hit can happen while the watcher is detaching. Its `SIGTRAP` must never
+/// reach the game, where it would be fatal.
+#[test]
+fn live_hwwatcher_detaching_during_hits_never_kills_the_target() {
+    let mut child = TargetChild::spawn();
+    assert_eq!(child.cmd("tight_writer_start"), "tight_writer_started");
+    for round in 0..150 {
+        let mut watcher = HwWatcher::start(
+            child.pid,
+            WatchConfig {
+                address: child.watched,
+                kind: WatchKind::Write,
+                size: WatchSize::Byte4,
+                max_unique_rips: 16,
+            },
+        )
+        .unwrap_or_else(|e| panic!("round {round}: {e}"));
+        let paused = round % 2 == 1;
+        if paused {
+            send_signal(child.pid, libc::SIGSTOP);
+            thread::sleep(Duration::from_millis(2));
+        }
+        watcher
+            .stop()
+            .unwrap_or_else(|e| panic!("round {round}: {e}"));
+        if paused {
+            send_signal(child.pid, libc::SIGCONT);
+        }
+    }
+    assert_eq!(child.cmd("tight_writer_stop"), "tight_writer_stopped");
+    assert_eq!(child.cmd("ping"), "pong");
+}
+
 fn send_signal(pid: u32, sig: libc::c_int) {
     // SAFETY: `pid` is a valid positive child PID owned by this test and `sig`
     // is a standard POSIX signal number.

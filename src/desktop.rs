@@ -1182,7 +1182,11 @@ impl App {
                         && !self.scanner.structure.is_open(),
                 );
                 if let Some(command) = doc.organization.pending.take() {
-                    if let Err(err) = doc.execute_command(command) {
+                    if matches!(command, organize::Command::Repair) {
+                        if let Some(session) = doc.scripts.session() {
+                            doc.search_repairs(&ctx, session);
+                        }
+                    } else if let Err(err) = doc.execute_command(command) {
                         self.error = Some(i18n::engine(&err));
                     }
                     ctx.request_repaint();
@@ -1368,6 +1372,7 @@ impl App {
             doc.draw_script_dialog(&ctx);
             doc.draw_hotkey_dialog(&ctx);
             doc.draw_batch_edit(&ctx);
+            doc.draw_repair(&ctx);
             doc.draw_report(&ctx);
             doc.scripts.draw_dialogs(&ctx);
         }
@@ -1420,6 +1425,7 @@ struct Editor {
     script_dialog: Option<script_editor::Dialog>,
     hotkey_dialog: Option<hotkeys::Dialog>,
     batch_edit: Option<editor::BatchEdit>,
+    repair: Option<repair::Dialog>,
     report: Option<report::Dialog>,
     organization: organize::State,
     rename: bool,
@@ -1451,6 +1457,8 @@ struct Editor {
 mod editor;
 #[path = "desktop/forms.rs"]
 mod forms;
+#[path = "desktop/repair.rs"]
+mod repair;
 #[path = "desktop/scripts.rs"]
 mod scripts;
 #[cfg(test)]

@@ -19,6 +19,7 @@ pub(super) struct Ready {
     pub vm: Option<Arc<PersistentLiveLua>>,
     pub vm_map: VmKeyMap,
     pub cancel: Arc<AtomicBool>,
+    pub versions: SharedVersions,
     pub profiles: cheat_star::lua::LuaProfiles,
     pub lua_timeout: Duration,
 }

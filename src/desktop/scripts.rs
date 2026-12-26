@@ -13,7 +13,11 @@ use anyhow::{Context as _, Result, ensure};
 pub(super) use background::Background;
 use cheat_star::{
     Entry, EntryOptions, Table,
-    compat::{Script, run_aa_record_session},
+    compat::{
+        Script,
+        repair::{Mismatch, VersionCheck},
+        run_aa_record_session,
+    },
     lua::{
         LivePulseReport, PersistentLiveLua, UiAnswer, UiBridge, UiPrompt, UiPromptReceiver,
         UiRequest, ui_channel,
@@ -26,7 +30,7 @@ use eframe::egui::{
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering::SeqCst},
         mpsc,
     },
@@ -159,6 +163,29 @@ impl ScriptJobOutcome {
     }
 }
 
+/// A script that was not enabled, because the game has other code than the
+/// script was written for.
+pub(super) struct Refused {
+    /// The record whose toggle was refused.
+    pub root: usize,
+    pub description: String,
+    pub script: String,
+    pub mismatches: Vec<Mismatch>,
+}
+
+#[derive(Default)]
+struct Versions {
+    /// Scripts the user enabled despite the warning, in this session.
+    accepted: BTreeSet<String>,
+    refused: Option<Refused>,
+}
+
+type SharedVersions = Arc<Mutex<Versions>>;
+
+fn lock(versions: &Mutex<Versions>) -> std::sync::MutexGuard<'_, Versions> {
+    versions.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A planned toggle that can run on any thread.
 struct Job {
     root_key: usize,
@@ -173,6 +200,7 @@ struct Job {
     vm_map: Option<VmKeyMap>,
     bridge: Option<Arc<dyn UiBridge>>,
     cancel: Arc<AtomicBool>,
+    versions: SharedVersions,
     profiles: cheat_star::lua::LuaProfiles,
     lua_timeout: Duration,
 }
@@ -196,6 +224,7 @@ impl Job {
             vm_map: None,
             bridge: None,
             cancel: Arc::clone(&ready.cancel),
+            versions: Arc::clone(&ready.versions),
             profiles: ready.profiles.clone(),
             lua_timeout: ready.lua_timeout,
         }
@@ -248,15 +277,37 @@ impl Job {
             vm_map,
             mut bridge,
             cancel,
+            versions,
             profiles,
             lua_timeout,
         } = self;
+        // Without an answer about the game's modules, scripts still run.
+        let check = enable
+            .then(|| {
+                let scripts = steps.iter().filter_map(|s| s.script.as_deref());
+                VersionCheck::new(&*session, scripts).ok()
+            })
+            .flatten();
         let mut started_vm = None;
         let mut output = Vec::new();
         let mut outcome =
             execute_transaction(root_key, enable, &steps, symbols, |step, enable, syms| {
                 if cancel.load(SeqCst) {
                     anyhow::bail!("Script execution cancelled");
+                }
+                if let (true, Some(check), Some(script)) = (enable, &check, &step.script)
+                    && !lock(&versions).accepted.contains(script)
+                {
+                    let mismatches = check.mismatches(script);
+                    if !mismatches.is_empty() {
+                        lock(&versions).refused = Some(Refused {
+                            root: root_key,
+                            description: step.description.clone(),
+                            script: script.clone(),
+                            mismatches,
+                        });
+                        anyhow::bail!("Not activated: made for another version of the game");
+                    }
                 }
                 run_live_step(
                     &session,
@@ -426,6 +477,7 @@ pub(super) struct ScriptRunner {
     live_vm: Option<Arc<PersistentLiveLua>>,
     vm_key_to_index: VmKeyMap,
     session_cancel: Arc<AtomicBool>,
+    versions: SharedVersions,
     ui_rx: Option<UiPromptReceiver>,
     active_modal: Option<ActiveUiModal>,
     windows: Windows,
@@ -528,6 +580,7 @@ impl ScriptRunner {
             self.process = session.map(|s| s.process().clone());
             self.writable = session.is_some_and(|s| s.is_writable());
             self.allow_scripts = false;
+            self.versions = Default::default();
             self.errors.clear();
             self.lua_log.clear();
             if effects_remain {
@@ -578,9 +631,24 @@ impl ScriptRunner {
             vm: self.live_vm.clone(),
             vm_map: self.vm_key_to_index.clone(),
             cancel: Arc::clone(&self.session_cancel),
+            versions: Arc::clone(&self.versions),
             profiles: self.profiler.history.clone(),
             lua_timeout: self.lua_timeout.duration(),
         }
+    }
+
+    pub(super) fn session(&self) -> Option<Arc<Session>> {
+        self.session.upgrade()
+    }
+
+    /// A script that was refused since the last call, by any thread.
+    pub(super) fn take_refused(&mut self) -> Option<Refused> {
+        lock(&self.versions).refused.take()
+    }
+
+    /// Stop warning about this script in this session.
+    pub(super) fn accept_version(&mut self, script: String) {
+        lock(&self.versions).accepted.insert(script);
     }
 
     pub(super) fn connected(&self) -> bool {
@@ -2151,6 +2219,155 @@ print('C on')
             crate::desktop::tests::frame(ctx, app, vec![]);
             thread::sleep(Duration::from_millis(3));
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_repaired_pointer_is_shown_updated_and_undone() {
+        use crate::desktop::tests::{click, frame, label};
+        use cheat_star::compat::repair::{Certainty, Move, Outcome, TableRepair, ValueRepair};
+        let (_child, session, ctx, mut app) = app_with_active_scripts(&[]);
+        let module = session.modules().unwrap().remove(0).name;
+        let (old, new) = (format!("\"{module}\"+10"), format!("\"{module}\"+20"));
+        let source = format!(
+            "<CheatTable><CheatEntries><CheatEntry><ID>7</ID><Description>\"Health\"</Description><VariableType>4 Bytes</VariableType><Address>{old}</Address><Offsets><Offset>8</Offset></Offsets></CheatEntry></CheatEntries></CheatTable>"
+        );
+        let doc = app.doc.as_mut().unwrap();
+        doc.table = cheat_star::Table::parse(source).unwrap();
+        let value = ValueRepair {
+            entry: 0,
+            description: "Health".into(),
+            outcome: Outcome::Repaired,
+            step: Some(Move {
+                from: old.clone(),
+                to: new.clone(),
+                certainty: Certainty::Sure,
+                matches: 1,
+            }),
+            value: Some("1470".into()),
+            address: Some(new.clone()),
+        };
+        doc.repair = Some(crate::desktop::repair::Dialog::Found {
+            repair: TableRepair {
+                scripts: vec![],
+                values: vec![value],
+            },
+            chosen: BTreeSet::from([0]),
+        });
+        frame(&ctx, &mut app, vec![]);
+        let shown = frame(&ctx, &mut app, vec![]);
+        assert!(label(&shown, "Value now: 1470").is_some());
+        click(&ctx, &mut app, "Update selected (1)");
+        let doc = app.doc.as_mut().unwrap();
+        assert_eq!(doc.table.entries[0].address.value, new);
+        doc.execute_command(crate::desktop::organize::Command::Undo)
+            .unwrap();
+        assert_eq!(doc.table.entries[0].address.value, old);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_script_for_another_version_asks_before_it_runs_and_can_be_repaired() {
+        use crate::desktop::tests::{click, frame, label};
+        let (_child, session, ctx, mut app) = app_with_active_scripts(&[]);
+        let module = session.modules().unwrap().remove(0);
+        let code = session
+            .code_ranges(module.base..module.base + module.size)
+            .unwrap()
+            .remove(0);
+        // A place whose code occurs only once, and a script that is 32 bytes off.
+        let bytes = session.read_bytes(code.start, 0x1000).unwrap();
+        let mut decoder = iced_x86::Decoder::with_ip(64, &bytes, 0, iced_x86::DecoderOptions::NONE);
+        let at =
+            std::iter::from_fn(|| decoder.can_decode().then(|| decoder.decode().ip() as usize))
+                .filter(|at| (0x200..0xF00).contains(at))
+                .find(|&at| {
+                    let here = &bytes[at..at + 12];
+                    here.iter().collect::<BTreeSet<_>>().len() > 8
+                        && bytes.windows(12).filter(|w| *w == here).count() == 1
+                        && !here.contains(&0xE8)
+                })
+                .unwrap();
+        let real = code.start + at as u64 - module.base;
+        let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02X} ")).collect::<String>();
+        let original = hex(&bytes[at..at + 12]);
+        let script = |place: u64| {
+            let name = &module.name;
+            format!(
+                "[ENABLE]\n\"{name}\"+{place:X}:\ndb {original}\n[DISABLE]\n\"{name}\"+{place:X}:\ndb {original}\n"
+            )
+        };
+        let wrong = script(real - 32);
+        let doc = app.doc.as_mut().unwrap();
+        let index = doc.table.add_script("Cheat".into(), wrong.clone()).unwrap();
+        let key = doc.table.entries[index].key();
+        let toggle = |app: &mut crate::desktop::App| {
+            let doc = app.doc.as_mut().unwrap();
+            doc.scripts.toggle(&ctx, &doc.table, index).unwrap();
+            frames_until(&ctx, app, |app| !app.doc.as_ref().unwrap().scripts.busy());
+            frame(&ctx, app, vec![]);
+        };
+        let active = |app: &crate::desktop::App| app.doc.as_ref().unwrap().scripts.is_active(key);
+
+        // Nothing is written until the user decides.
+        let before = session.read_bytes(code.start, 0x1000).unwrap();
+        toggle(&mut app);
+        assert!(!active(&app));
+        assert_eq!(session.read_bytes(code.start, 0x1000).unwrap(), before);
+        assert!(
+            label(
+                &frame(&ctx, &mut app, vec![]),
+                "Made for another version of the game?"
+            )
+            .is_some()
+        );
+
+        click(&ctx, &mut app, "Look for the new addresses");
+        frames_until(&ctx, &mut app, |app| {
+            matches!(
+                app.doc.as_ref().unwrap().repair,
+                Some(crate::desktop::repair::Dialog::Found { .. })
+            )
+        });
+        frame(&ctx, &mut app, vec![]);
+        if let Some(crate::desktop::repair::Dialog::Found { repair, .. }) =
+            &app.doc.as_ref().unwrap().repair
+        {
+            assert_eq!(
+                repair.scripts[0].outcome,
+                cheat_star::compat::repair::Outcome::Repaired,
+                "{repair:?}"
+            );
+        }
+        click(&ctx, &mut app, "Update selected (1)");
+        let text = |app: &crate::desktop::App| {
+            app.doc.as_ref().unwrap().table.entries[index]
+                .script
+                .clone()
+                .unwrap()
+        };
+        assert_eq!(text(&app), script(real));
+        toggle(&mut app);
+        assert!(
+            active(&app),
+            "{:?}",
+            app.doc.as_ref().unwrap().scripts.error(key)
+        );
+        toggle(&mut app);
+        assert!(!active(&app));
+
+        // One undo brings the old script back, and the user can insist on it.
+        let doc = app.doc.as_mut().unwrap();
+        doc.execute_command(crate::desktop::organize::Command::Undo)
+            .unwrap();
+        assert_eq!(text(&app), wrong);
+        toggle(&mut app);
+        assert!(!active(&app));
+        click(&ctx, &mut app, "Activate anyway");
+        frames_until(&ctx, &mut app, |app| {
+            !app.doc.as_ref().unwrap().scripts.busy()
+        });
+        assert!(active(&app));
     }
 
     const CAVE: &str = "[ENABLE]\nalloc(newmem, 64)\nnewmem:\n  nop\n[DISABLE]\ndealloc(newmem)\n";

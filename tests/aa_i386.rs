@@ -2,7 +2,11 @@
 //! i386 process that has the same instructions at the same addresses.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use cheat_star::{
-    compat::run_aa_script_session,
+    Table,
+    compat::{
+        repair::{Outcome, VersionCheck, repair_table},
+        run_aa_script_session,
+    },
     scan::{Process, RemoteProt, Session, WritePolicy},
 };
 use std::{
@@ -99,21 +103,22 @@ nop
 add dword ptr [esi+1c],ff
 ";
 
-/// A static ELF32 with one page per segment and no section headers.
+/// A static ELF32 with one page per segment and no section headers. As in real
+/// programs, the headers are mapped too, in the page before the first segment.
 fn elf32(entry: u32, segments: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
     let mut out = b"\x7fELF\x01\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
     out.extend([2, 0, 3, 0]); // ET_EXEC, EM_386
     for word in [1, entry, 52, 0, 0] {
         out.extend(u32::to_le_bytes(word));
     }
-    for half in [52, 32, segments.len() as u16, 40, 0, 0] {
+    for half in [52, 32, segments.len() as u16 + 1, 40, 0, 0] {
         out.extend(half.to_le_bytes());
     }
-    for (i, (address, flags, _)) in segments.iter().enumerate() {
-        let offset = 0x1000 * (i as u32 + 1);
-        for word in [
-            1, offset, *address, *address, 0x1000, 0x1000, *flags, 0x1000,
-        ] {
+    let header = (segments[0].0 - 0x1000, 4);
+    let mapped = segments.iter().map(|&(address, flags, _)| (address, flags));
+    for (i, (address, flags)) in std::iter::once(header).chain(mapped).enumerate() {
+        let offset = 0x1000 * i as u32;
+        for word in [1, offset, address, address, 0x1000, 0x1000, flags, 0x1000] {
             out.extend(word.to_le_bytes());
         }
     }
@@ -133,8 +138,9 @@ fn page(parts: &[(usize, &[u8])]) -> Vec<u8> {
     page
 }
 
-/// Hits the character for 10 of 100 health points, over and over.
-fn game() -> Vec<u8> {
+/// Hits the character for 10 of 100 health points, over and over. `moved` is
+/// how much further the code is than where the scripts expect it.
+fn game(moved: usize) -> Vec<u8> {
     let mut main = [
         &[0xBE][..], // mov esi,DATA
         &DATA.to_le_bytes(),
@@ -142,7 +148,7 @@ fn game() -> Vec<u8> {
         &[0xF3, 0x0F, 0x10, 0x9E, 0x08, 1, 0, 0], // movss xmm3,[esi+108]
         &[0x0F, 0x57, 0xD2],                      // xorps xmm2,xmm2
         &[0xE8],                                  // call 10834B0B
-        &(0xB0B_i32 - (0x100 + 5 + 8 + 8 + 3 + 5)).to_le_bytes(),
+        &(0xB0B_i32 + moved as i32 - (0x100 + 5 + 8 + 8 + 3 + 5)).to_le_bytes(),
         &[0xFF, 0x86, 0x00, 1, 0, 0], // inc dword [esi+100]
         &[0xB8, 162, 0, 0, 0],        // nanosleep([esi+110], 0)
         &[0x8D, 0x9E, 0x10, 1, 0, 0],
@@ -159,11 +165,13 @@ fn game() -> Vec<u8> {
     data[0x114..0x118].copy_from_slice(&500_000u32.to_le_bytes());
     let hit = page(&[
         (0x100, &main),
-        (0xB0B, &[0xF3, 0x0F, 0x5C, 0xC3, 0x0F, 0x2F, 0xC2]),
-        (0xB1B, &[0xF3, 0x0F, 0x11, 0x46, 0x0C, 0xC3]),
+        // The same instruction once more, so that it alone proves nothing.
+        (0xC1B, &[0xF3, 0x0F, 0x11, 0x46, 0x0C, 0xC3]),
+        (0xB0B + moved, &[0xF3, 0x0F, 0x5C, 0xC3, 0x0F, 0x2F, 0xC2]),
+        (0xB1B + moved, &[0xF3, 0x0F, 0x11, 0x46, 0x0C, 0xC3]),
     ]);
-    let mass = page(&[(0x1AA, &[0xF3, 0x0F, 0x5C, 0x81, 0xB8, 1, 0, 0])]);
-    let ammo = page(&[(0x05D, &[0x83, 0x46, 0x1C, 0xFF])]);
+    let mass = page(&[(0x1AA + moved, &[0xF3, 0x0F, 0x5C, 0x81, 0xB8, 1, 0, 0])]);
+    let ammo = page(&[(0x05D + moved, &[0x83, 0x46, 0x1C, 0xFF])]);
     elf32(
         HIT + 0x100,
         &[
@@ -191,6 +199,10 @@ impl Drop for Game {
 impl Game {
     /// `None` when the kernel cannot run 32-bit programs.
     fn start() -> Option<Self> {
+        Self::version(0)
+    }
+
+    fn version(moved: usize) -> Option<Self> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("game32");
         let mut options = OpenOptions::new();
@@ -200,7 +212,7 @@ impl Game {
             .mode(0o755)
             .open(&path)
             .unwrap();
-        file.write_all(&game()).unwrap();
+        file.write_all(&game(moved)).unwrap();
         drop(file);
         let deadline = Instant::now() + Duration::from_secs(5);
         let child = loop {
@@ -329,4 +341,85 @@ fn memory_for_32_bit_code_is_always_reachable() {
     }
     assert_eq!(game.maps(), before);
     assert_eq!(game.health(), 90.0);
+}
+
+#[test]
+fn scripts_for_another_version_are_recognised_and_repaired() {
+    let scripts = [GOD, KILL, NO_MASS_LOSS, NO_AMMO_LOSS];
+    let entry = |script: &&str| {
+        format!(
+            "<CheatEntry><ID>1</ID><Description>\"Cheat\"</Description><VariableType>Auto \
+             Assembler Script</VariableType><AssemblerScript>{script}</AssemblerScript></CheatEntry>"
+        )
+    };
+    let entries: String = scripts.iter().map(entry).collect();
+    let xml = format!("<CheatTable><CheatEntries>{entries}</CheatEntries></CheatTable>");
+    let mut table = Table::parse(xml).unwrap();
+
+    // The version they were written for. `add [esi+1c],ff` is assembled longer
+    // today, which is no difference.
+    let Some(game) = Game::start() else { return };
+    let check = VersionCheck::new(&game.session, scripts.into_iter()).unwrap();
+    for script in scripts {
+        assert_eq!(check.mismatches(script), [], "{script}");
+    }
+    let report = repair_table(&game.session, &table).unwrap();
+    assert_eq!(report.scripts.len(), 4, "{:?}", game.session.modules());
+    assert!(report.scripts.iter().all(|s| s.outcome == Outcome::Fits));
+    // Neither does an active script count as another version.
+    game.run(GOD, true);
+    assert_eq!(check.mismatches(GOD), []);
+    game.run(GOD, false);
+    drop(check);
+    drop(game);
+
+    let Some(game) = Game::version(0x40) else {
+        return;
+    };
+    let check = VersionCheck::new(&game.session, scripts.into_iter()).unwrap();
+    for script in scripts {
+        assert_eq!(check.mismatches(script).len(), 1, "{script}");
+    }
+    let found = &check.mismatches(GOD)[0];
+    assert!(found.address.ends_with("+572B0B"), "{found:?}");
+    assert_eq!(found.expected, "subss xmm0,xmm3; comiss xmm0,xmm2");
+    assert!(found.found.starts_with("nop"), "{found:?}");
+
+    let report = repair_table(&game.session, &table).unwrap();
+    let outcomes: Vec<_> = report.scripts.iter().map(|s| s.outcome).collect();
+    // The kill script finds its place through its neighbour, and four bytes
+    // that occur once are still only a likely match.
+    assert_eq!(
+        outcomes,
+        [
+            Outcome::Repaired,
+            Outcome::Repaired,
+            Outcome::Repaired,
+            Outcome::Likely
+        ],
+        "{report:#?}"
+    );
+    assert_eq!(
+        report.apply(&mut table, |o| o != Outcome::Missing).unwrap(),
+        4
+    );
+    let text = |i: usize| table.entries[i].script.clone().unwrap();
+    assert_eq!(text(0), GOD.replace("10834B0B", "10834B4B"));
+    assert_eq!(text(1), KILL.replace("10834B1B", "10834B5B"));
+    assert_eq!(text(2), NO_MASS_LOSS.replace("102c31aa", "102c31ea"));
+    assert_eq!(text(3), NO_AMMO_LOSS.replace("1047205d", "1047209d"));
+
+    // They do their job in the new version and leave no trace.
+    assert_eq!(game.health(), 90.0);
+    let player = 1u32.to_le_bytes();
+    game.session.write_bytes(IS_PLAYER, &player).unwrap();
+    game.run(&text(0), true);
+    assert_eq!(game.health(), 100.0);
+    game.run(&text(0), false);
+    assert_eq!(game.health(), 90.0);
+    for i in 1..4 {
+        game.run(&text(i), true);
+        game.run(&text(i), false);
+        assert_eq!(check.mismatches(&text(i)), []);
+    }
 }

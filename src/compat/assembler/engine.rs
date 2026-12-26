@@ -277,9 +277,9 @@ fn matches_long_close(bytes: &[u8], start: usize, eq: usize) -> bool {
     bytes.get(start + 1 + eq) == Some(&b']')
 }
 
-struct PreprocessedLine {
-    line: usize,
-    text: String,
+pub(super) struct PreprocessedLine {
+    pub(super) line: usize,
+    pub(super) text: String,
 }
 
 fn phase_selected(phase: Phase, enable: bool) -> bool {
@@ -428,7 +428,7 @@ fn push_aa_lines(
 
 /// Pass 1: select `[ENABLE]`/`[DISABLE]` sections, evaluate `{$lua}` blocks
 /// and splice returned AA strings, and expand `define(NAME, REPLACEMENT)`.
-fn pass1_preprocess(
+pub(super) fn pass1_preprocess(
     script: &str,
     enable: bool,
     backend: &mut dyn AaBackend,
@@ -622,7 +622,7 @@ fn pass1_preprocess(
     Ok(lines_out)
 }
 
-fn split_fields(args: &str) -> Vec<&str> {
+pub(super) fn split_fields(args: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut quoted = false;
@@ -640,7 +640,7 @@ fn split_fields(args: &str) -> Vec<&str> {
     out
 }
 
-fn split_directive(text: &str) -> Option<(&str, &str)> {
+pub(super) fn split_directive(text: &str) -> Option<(&str, &str)> {
     let open = text.find('(')?;
     let op = text[..open].trim();
     if op.is_empty() || !op.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -650,7 +650,7 @@ fn split_directive(text: &str) -> Option<(&str, &str)> {
     Some((op, args.trim()))
 }
 
-fn split_origin_line(text: &str) -> Option<(&str, &str)> {
+pub(super) fn split_origin_line(text: &str) -> Option<(&str, &str)> {
     let mut in_single = false;
     let mut in_double = false;
     let mut colon = None;
@@ -684,7 +684,7 @@ fn split_origin_line(text: &str) -> Option<(&str, &str)> {
     Some((prefix, text[colon + 1..].trim()))
 }
 
-fn resolve_address_expr(
+pub(super) fn resolve_address_expr(
     expr: &str,
     local_symbols: &BTreeMap<String, u64>,
     backend: &dyn AaBackend,
@@ -824,7 +824,7 @@ fn tokenize_data_args(rest: &str) -> Result<Vec<String>> {
     Ok(tokens)
 }
 
-fn emit_data_line(width: usize, rest: &str, items: &mut Vec<AsmItem>) -> Result<()> {
+pub(super) fn emit_data_line(width: usize, rest: &str, items: &mut Vec<AsmItem>) -> Result<()> {
     let tokens = tokenize_data_args(rest)?;
     for tok in tokens {
         if (tok.starts_with('\'') && tok.ends_with('\''))

@@ -194,9 +194,10 @@ mod imp {
     use crate::error::PtraceError;
     use crate::lock::PidGuard;
     use crate::sys::{
-        WaitOutcome, await_stop, is_group_stop_signal, pending_delivery_signal, ptrace_cont,
-        ptrace_detach, ptrace_get_debugreg, ptrace_geteventmsg, ptrace_getregs, ptrace_interrupt,
-        ptrace_listen, ptrace_seize, ptrace_set_debugreg, ptrace_setoptions, ptrace_setregs,
+        WaitOutcome, await_stop, hardware_trap_queued, is_group_stop_signal,
+        pending_delivery_signal, ptrace_cont, ptrace_detach, ptrace_get_debugreg,
+        ptrace_geteventmsg, ptrace_getregs, ptrace_interrupt, ptrace_listen, ptrace_seize,
+        ptrace_set_debugreg, ptrace_setoptions, ptrace_setregs, stopped_by_hardware_trap,
         waitpid_tid_nohang,
     };
 
@@ -282,6 +283,17 @@ mod imp {
             }
         }
         Ok(tids)
+    }
+
+    /// Whether a thread is gone or only waits to be reaped.
+    fn thread_ended(pid: u32, tid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")) {
+            // The name before the state may itself contain parentheses.
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with(['Z', 'X'])),
+            Err(e) => matches!(PtraceError::from_proc_io(e), PtraceError::ProcessExited),
+        }
     }
 
     /// Stops all tracked threads in parallel, clears `DR0`–`DR(n-1)`/`DR6`/`DR7`,
@@ -459,8 +471,9 @@ mod imp {
         }
 
         // Phase 3: Clear DR0..DR(n-1)/DR6/DR7 and detach every stopped thread.
-        for (tid, info) in ready {
-            if let Err(e) = clear_dr(tid, slot_count)
+        for (tid, mut info) in ready {
+            if let Err(e) =
+                clear_dr(tid, slot_count).and_then(|()| discard_queued_hits(tid, &mut info))
                 && !matches!(e, PtraceError::ProcessExited)
                 && first_err.is_none()
             {
@@ -480,6 +493,31 @@ mod imp {
         }
     }
 
+    /// Takes the `SIGTRAP` of our own breakpoint out of the queue of a stopped
+    /// thread whose debug registers are already clear.
+    ///
+    /// The kernel reports `PTRACE_INTERRUPT` and group-stops before queued
+    /// signals. A hit just before such a stop is therefore still queued, and
+    /// would kill the game once nobody traces it. The thread takes the signal
+    /// before it runs any more of its own code.
+    fn discard_queued_hits(tid: u32, info: &mut TrackedTid) -> Result<(), PtraceError> {
+        while hardware_trap_queued(tid)? {
+            // On detach the kernel itself puts the thread back into a
+            // group-stop, unless SIGCONT ended it in the meantime.
+            if std::mem::take(&mut info.group_stopped) {
+                info.pending_signal = 0;
+            }
+            ptrace_cont(tid, 0)?;
+            let status = await_stop(tid, STOP_TIMEOUT)?;
+            let signal = pending_delivery_signal(status);
+            info.group_stopped = (status >> 16) & 0xffff == libc::PTRACE_EVENT_STOP && signal != 0;
+            if signal != 0 && !stopped_by_hardware_trap(tid)? {
+                info.pending_signal = signal;
+            }
+        }
+        Ok(())
+    }
+
     /// Inspects a stop received while shutting down so that:
     /// 1. A hardware breakpoint `SIGTRAP` firing during teardown is swallowed
     ///    (never forwarded as a fatal `SIGTRAP` to the tracee!).
@@ -497,6 +535,7 @@ mod imp {
     ) {
         let event = (status >> 16) & 0xffff;
         let sig = libc::WSTOPSIG(status);
+        info.group_stopped = event == libc::PTRACE_EVENT_STOP && is_group_stop_signal(sig);
         if event == libc::PTRACE_EVENT_CLONE {
             if let Ok(child) = ptrace_geteventmsg(tid)
                 && let Ok(child_tid) = u32::try_from(child)
@@ -518,7 +557,7 @@ mod imp {
             info.pending_signal = 0;
         } else if event == 0 && sig == libc::SIGTRAP {
             let dr6 = ptrace_get_debugreg(tid, 6).unwrap_or(0);
-            if (dr6 & active_mask) != 0 {
+            if (dr6 & active_mask) != 0 || stopped_by_hardware_trap(tid).unwrap_or(false) {
                 // Our own hardware breakpoint triggered right during shutdown.
                 info.pending_signal = 0;
             } else {
@@ -553,6 +592,8 @@ mod imp {
                     match ptrace_seize(tid, 0) {
                         Ok(()) => {}
                         Err(PtraceError::ProcessExited) => continue,
+                        // The kernel also refuses a thread that is ending.
+                        Err(PtraceError::PermissionDenied) if thread_ended(pid, tid) => continue,
                         Err(e) => return Err(e),
                     }
                     tracked.insert(
@@ -881,6 +922,7 @@ mod imp {
                         if stopping() {
                             if let Some(info) = tracked.get_mut(&tid) {
                                 info.pending_signal = forward_sig;
+                                info.group_stopped = use_listen;
                             }
                             break;
                         }
