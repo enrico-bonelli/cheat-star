@@ -1238,9 +1238,12 @@ fn worker_main(
                 Ok(list)
             })?;
             api.bind("publishForms", move |_, list: mlua::Table| {
-                let views = list.sequence_values::<mlua::Table>();
-                let views = views.map(|view| forms::control(&view?, 0));
-                forms.publish(views.collect::<mlua::Result<_>>()?);
+                let mut budget = forms::MAX_SNAPSHOT_BYTES;
+                let mut views = Vec::new();
+                for view in list.sequence_values::<mlua::Table>() {
+                    views.push(forms::control(&view?, 0, &mut budget)?);
+                }
+                forms.publish(views);
                 Ok(())
             })?;
         }
@@ -1448,10 +1451,11 @@ fn worker_main(
         let clear_failure_fn: mlua::Function = live_ops.get("clearFailure")?;
         let publish_fn: mlua::Function = live_ops.get("publishForms")?;
         let display_fn: mlua::Function = live_ops.get("displayValues")?;
-        let publish = || {
-            if let Err(err) = publish_fn.call::<()>(()) {
-                output.borrow_mut().push(format!("[window error] {err}"));
-            }
+        let publish = || -> Option<String> {
+            publish_fn
+                .call::<()>(())
+                .err()
+                .map(|err| format!("[window error] {err}"))
         };
 
         // Run table-level <LuaScript> initializers once.
@@ -1465,10 +1469,13 @@ fn worker_main(
             timing,
             "initialization",
         );
-        let init_output = drain_output(&output, &output_bytes);
+        let mut init_output = drain_output(&output, &output_bytes);
         if let Some(err) = startup_err {
             let _ = init_tx.send(Err(err));
             return Ok(());
+        }
+        if let Some(err) = publish() {
+            init_output.push(err);
         }
         let init_symbols = offline.borrow().symbols.clone();
         if init_tx
@@ -1480,8 +1487,6 @@ fn worker_main(
         {
             return Ok(());
         }
-
-        publish();
 
         // Command loop: shares the same VM, globals, symbols, AddressList, and timers.
         let mut timeout = timeout;
@@ -1506,6 +1511,9 @@ fn worker_main(
                 )
                 .ok()
                 .and_then(|_| {
+                    // Display callbacks run on a 500 ms background timer and
+                    // must never open blocking modal dialogs.
+                    ui_prompts.set(usize::MAX);
                     let result = display_fn.call::<Option<BTreeMap<usize, String>>>(());
                     // Callbacks that hang are asked again after the next command.
                     let failed = result.is_err() || terminal_reason(&fatal, &progress).is_some();
@@ -1520,6 +1528,7 @@ fn worker_main(
                         &shutdown_flag,
                         failed,
                     );
+                    let _ = drain_output(&output, &output_bytes);
                     result.ok().flatten().filter(|_| !failed)
                 });
                 next_display = texts.is_some().then(|| Instant::now() + DISPLAY_INTERVAL);
@@ -1586,10 +1595,17 @@ fn worker_main(
                     &shutdown_flag,
                     timeout,
                 );
+                let pub_err = publish();
                 if let Ok(mut report) = res {
+                    if let Some(err) = pub_err {
+                        report.errors.push(err);
+                    }
                     if form_events.get() > 0 {
                         report.fired += form_events.get();
                         report.symbols = Some(offline.borrow().symbols.clone());
+                    }
+                    if report.fired > 0 {
+                        next_display = Some(Instant::now());
                     }
                     let interesting =
                         report.fired > 0 || !report.output.is_empty() || !report.errors.is_empty();
@@ -1631,7 +1647,7 @@ fn worker_main(
                     reply,
                     notify,
                 } => {
-                    let res = handle_execute_entry(
+                    let mut res = handle_execute_entry(
                         &lua,
                         &table,
                         &backend,
@@ -1658,7 +1674,11 @@ fn worker_main(
                         enable,
                         &external_symbols,
                     );
-                    publish();
+                    if let Some(err) = publish()
+                        && let Ok(report) = &mut res
+                    {
+                        report.output.push(err);
+                    }
                     next_display = Some(Instant::now());
                     let _ = reply.send(res);
                     if let Some(cb) = notify {
@@ -1666,7 +1686,7 @@ fn worker_main(
                     }
                 }
                 WorkerCmd::PulseTimers { reply, notify } => {
-                    let res = handle_pulse_timers(
+                    let mut res = handle_pulse_timers(
                         &backend,
                         &pump_fn,
                         &clear_failure_fn,
@@ -1685,7 +1705,14 @@ fn worker_main(
                         &shutdown_flag,
                         timeout,
                     );
-                    publish();
+                    if let Some(err) = publish()
+                        && let Ok(report) = &mut res
+                    {
+                        report.errors.push(err);
+                    }
+                    if res.as_ref().is_ok_and(|r| r.fired > 0) {
+                        next_display = Some(Instant::now());
+                    }
                     let _ = reply.send(res);
                     if let Some(cb) = notify {
                         cb();

@@ -187,6 +187,7 @@ pub struct Bridge {
     functions: BTreeMap<&'static str, u64>,
     worker: Worker,
     domain: u64,
+    assemblies: Vec<u64>,
     images: Vec<MonoImage>,
     /// Classes by image, which stay loaded as long as the game runs.
     classes: BTreeMap<u64, Vec<MonoClass>>,
@@ -304,14 +305,23 @@ impl Session {
         if slot.as_ref().is_some_and(|b| b.worker.gone(self)) {
             // It ended after a quiet time. What it told stays true.
             let old = slot.take().expect("checked above");
-            let mut bridge = Bridge::start(self, policy, Some((old.kind, old.functions)))?;
+            let started = Bridge::start(self, policy, Some((old.kind, old.functions)));
             old.worker.free(self);
+            let mut bridge = started?;
             bridge.classes = old.classes;
-            bridge.use_domain(self, old.domain)?;
+            if let Err(err) = bridge.use_domain(self, old.domain) {
+                bridge.worker.stop(self);
+                bridge.worker.free(self);
+                return Err(err);
+            }
             *slot = Some(bridge);
         } else if slot.is_none() {
             let mut bridge = Bridge::start(self, policy, None)?;
-            bridge.choose_domain(self)?;
+            if let Err(err) = bridge.choose_domain(self) {
+                bridge.worker.stop(self);
+                bridge.worker.free(self);
+                return Err(err);
+            }
             *slot = Some(bridge);
         }
         Ok(Mono {
@@ -337,40 +347,49 @@ impl Bridge {
             functions,
             worker,
             domain: 0,
+            assemblies: Vec::new(),
             images: Vec::new(),
             classes: BTreeMap::new(),
         };
-        let root = match kind {
-            MonoKind::Mono => bridge.call(session, "get_root_domain", &[])?,
-            MonoKind::Il2Cpp => bridge.call(session, "domain_get", &[])?,
-        };
-        ensure!(
-            root != 0,
-            AccessError::Busy("the game is still starting. Try again in a moment".into())
-        );
-        // A known thread has to say that it can be paused. Otherwise the next
-        // garbage collection waits for it, and the whole game with it. Both
-        // calls are in one list, so nothing can come between them.
-        let stack = bridge.worker.stack(session)?;
-        let mut calls = vec![Call::new(bridge.function("thread_attach")?, &[root])];
-        let enter = "threads_enter_gc_safe_region_unbalanced";
-        let leave = "threads_exit_gc_safe_region_unbalanced";
-        let pause = bridge.functions.get(enter).zip(bridge.functions.get(leave));
-        let leave = pause.map(|(&enter, &leave)| {
-            calls.push(Call::new(enter, &[stack]));
-            leave
-        });
-        let done = bridge.worker.run(session, &calls)?;
-        ensure!(done[0] != 0, "The game's runtime refused the helper thread");
-        let state = done.get(1).copied().unwrap_or(0);
-        bridge.worker.on_exit(
-            session,
-            [
-                [leave.unwrap_or(0), state, stack],
-                [bridge.function("thread_detach")?, done[0], 0],
-            ],
-        )?;
-        bridge.domain = root;
+        let initialized = (|| -> Result<()> {
+            let root = match kind {
+                MonoKind::Mono => bridge.call(session, "get_root_domain", &[])?,
+                MonoKind::Il2Cpp => bridge.call(session, "domain_get", &[])?,
+            };
+            ensure!(
+                root != 0,
+                AccessError::Busy("the game is still starting. Try again in a moment".into())
+            );
+            // A known thread has to say that it can be paused. Otherwise the next
+            // garbage collection waits for it, and the whole game with it. Both
+            // calls are in one list, so nothing can come between them.
+            let stack = bridge.worker.stack(session)?;
+            let mut calls = vec![Call::new(bridge.function("thread_attach")?, &[root])];
+            let enter = "threads_enter_gc_safe_region_unbalanced";
+            let leave = "threads_exit_gc_safe_region_unbalanced";
+            let pause = bridge.functions.get(enter).zip(bridge.functions.get(leave));
+            let leave = pause.map(|(&enter, &leave)| {
+                calls.push(Call::new(enter, &[stack]));
+                leave
+            });
+            let done = bridge.worker.run(session, &calls)?;
+            ensure!(done[0] != 0, "The game's runtime refused the helper thread");
+            let state = done.get(1).copied().unwrap_or(0);
+            bridge.worker.on_exit(
+                session,
+                [
+                    [leave.unwrap_or(0), state, stack],
+                    [bridge.function("thread_detach")?, done[0], 0],
+                ],
+            )?;
+            bridge.domain = root;
+            Ok(())
+        })();
+        if let Err(err) = initialized {
+            bridge.worker.stop(session);
+            bridge.worker.free(session);
+            return Err(err);
+        }
         Ok(bridge)
     }
 
@@ -437,6 +456,7 @@ impl Bridge {
             ensure!(set as u32 != 0, "The game has unloaded this domain");
         }
         self.domain = domain;
+        self.assemblies.clear();
         self.images.clear();
         Ok(())
     }
@@ -465,9 +485,10 @@ impl Bridge {
                 }
             }
         };
-        if self.images.len() == assemblies.len() {
+        if !self.assemblies.is_empty() && self.assemblies == assemblies {
             return Ok(self.images.clone());
         }
+        let raw_assemblies = assemblies.clone();
         let images = self.each(session, "assembly_get_image", &assemblies)?;
         let pairs = images.into_iter().zip(assemblies).filter(|(i, _)| *i != 0);
         let (images, assemblies): (Vec<u64>, Vec<u64>) = pairs.unzip();
@@ -483,6 +504,7 @@ impl Bridge {
             .collect();
         images.sort_by_cached_key(|i| i.name.to_lowercase());
         images.dedup_by_key(|i| i.image);
+        self.assemblies = raw_assemblies;
         self.images = images.clone();
         Ok(images)
     }
@@ -980,10 +1002,29 @@ impl Mono<'_> {
                 .map(|b| pointer(&b))
                 .unwrap_or(0);
         }
+        let Ok(Some(probe)) = session.read_available(class, 128) else {
+            anyhow::bail!("No object starts at {address:X}");
+        };
         ensure!(
-            class.is_multiple_of(4) && session.read_bytes(class, 64).is_ok(),
+            class != 0 && class.is_multiple_of(4) && probe.len() >= 64,
             "No object starts at {address:X}"
         );
+        // Never hand an unvalidated pointer to `mono_class_get_name`: verify
+        // that the class struct references a loaded image of this runtime
+        // (both `MonoClass` and `Il2CppClass` store their image pointer in the
+        // first 128 bytes) or matches a previously enumerated class handle.
+        let known_class = bridge
+            .classes
+            .values()
+            .any(|list| list.iter().any(|c| c.class == class));
+        if !known_class {
+            let images = bridge.images(session)?;
+            let has_image = probe
+                .chunks_exact(width)
+                .map(pointer)
+                .any(|word| images.iter().any(|img| img.image == word));
+            ensure!(has_image, "No object starts at {address:X}");
+        }
         Ok(class)
     }
 

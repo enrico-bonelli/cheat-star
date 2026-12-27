@@ -37,17 +37,81 @@ struct Comments {
     end: Option<&'static str>,
 }
 
+/// Finds the end index (exclusive) of a `luacall(...)` directive starting at
+/// the beginning of `text`, preserving Lua `{...}`, `//`, `/*`, `;`, and
+/// escaped quotes inside the balanced argument list.
+fn luacall_span(text: &str) -> Option<usize> {
+    let head = text.get(..7)?;
+    if !head.eq_ignore_ascii_case("luacall") {
+        return None;
+    }
+    let after = &text[7..];
+    let ws = after.len() - after.trim_start().len();
+    let bytes = text.as_bytes();
+    let open = 7 + ws;
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open;
+    let mut quote: Option<u8> = None;
+    let mut escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // Unclosed `luacall(` — preserve the rest of the line so the Lua parser
+    // reports the syntax error cleanly instead of stripping Lua tokens.
+    Some(bytes.len())
+}
+
+fn quoted_end(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let quote = *bytes.first()?;
+    let mut i = 1usize;
+    let mut escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape {
+            escape = false;
+        } else if b == b'\\' {
+            escape = true;
+        } else if b == quote {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
 impl Comments {
     // Preserve quoted strings as opaque tokens, so quoted directives never
     // become commands. A comment creates a token boundary.
     fn strip(&mut self, line: &str, out: &mut String) {
         out.clear();
         let mut rest = line;
-        // `;` starts an assembly comment, but separates Lua statements.
-        let lua = line
-            .trim_start()
-            .get(..7)
-            .is_some_and(|word| word.eq_ignore_ascii_case("luacall"));
         while !rest.is_empty() {
             if let Some(end) = self.end {
                 let Some((_, tail)) = rest.split_once(end) else {
@@ -58,16 +122,20 @@ impl Comments {
                 out.push(' ');
                 continue;
             }
+            if out.trim().is_empty() {
+                let trimmed = rest.trim_start();
+                let leading = rest.len() - trimmed.len();
+                if let Some(span) = luacall_span(trimmed) {
+                    out.push_str(&rest[..leading + span]);
+                    rest = &rest[leading + span..];
+                    continue;
+                }
+            }
             let n = rest.find(['/', '{', ';', '"', '\'']).unwrap_or(rest.len());
             out.push_str(&rest[..n]);
             rest = &rest[n..];
-            if rest.is_empty() || rest.starts_with("//") || !lua && rest.starts_with(';') {
+            if rest.is_empty() || rest.starts_with("//") || rest.starts_with(';') {
                 break;
-            }
-            if let Some(tail) = rest.strip_prefix(';') {
-                out.push(';');
-                rest = tail;
-                continue;
             }
             if let Some(tail) = rest.strip_prefix("/*") {
                 self.end = Some("*/");
@@ -84,13 +152,12 @@ impl Comments {
                 self.end = Some("}");
                 rest = tail;
             } else if rest.starts_with(['"', '\'']) {
-                let quote = rest.as_bytes()[0] as char;
-                let Some(n) = rest[1..].find(quote) else {
+                let Some(end) = quoted_end(rest) else {
                     out.push_str(rest);
                     break;
                 };
-                out.push_str(&rest[..n + 2]);
-                rest = &rest[n + 2..];
+                out.push_str(&rest[..end]);
+                rest = &rest[end..];
             } else {
                 out.push('/');
                 rest = &rest[1..];

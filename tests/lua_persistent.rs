@@ -2274,3 +2274,44 @@ print('two off')
     assert!(off.error.is_none(), "{:?}", off.error);
     assert_eq!(off.output, ["one off", "two off"]);
 }
+
+#[test]
+fn deleting_record_with_display_callback_keeps_other_display_values_working() {
+    let target = Target::start();
+    let table = Table::parse(
+        r#"<CheatTable><CheatEntries>
+        <CheatEntry><ID>1</ID><Description>"Temp"</Description><VariableType>4 Bytes</VariableType><Address>0</Address></CheatEntry>
+        <CheatEntry><ID>2</ID><Description>"Kept"</Description><VariableType>4 Bytes</VariableType><Address>0</Address></CheatEntry>
+        <CheatEntry><ID>3</ID><Description>"Run"</Description><VariableType>Auto Assembler Script</VariableType>
+        <AssemblerScript><![CDATA[{$lua}
+[ENABLE]
+local temp = getMemoryRecordByID(1)
+local kept = getMemoryRecordByID(2)
+temp.OnGetDisplayValue = function() return true, 'temp-text' end
+kept.OnGetDisplayValue = function() return true, 'kept-text' end
+temp.delete()
+[DISABLE]
+]]></AssemblerScript></CheatEntry>
+        </CheatEntries></CheatTable>"#
+            .to_owned(),
+    )
+    .unwrap();
+    let vm = PersistentLiveLua::start(
+        table,
+        target.attach_writable(),
+        WritePolicy::CodePatch,
+        Duration::from_secs(5),
+        None,
+    )
+    .unwrap();
+    vm.enable_auto_timers(Duration::from_millis(20), || {})
+        .unwrap();
+    let on = vm.execute_entry(2, true, &BTreeMap::new()).unwrap();
+    assert!(on.error.is_none(), "{:?}", on.error);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while vm.display_value(1).as_deref() != Some("kept-text") {
+        assert!(Instant::now() < deadline, "got {:?}", vm.display_value(1));
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(vm.display_value(0), None);
+}

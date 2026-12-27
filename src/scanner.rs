@@ -303,6 +303,7 @@ impl Scanner {
         self.viewer = Default::default();
         self.watchpoint.close();
         self.structure.reset();
+        self.classes.reset();
         self.visible.invalidate();
         self.results = None;
         self.history.clear();

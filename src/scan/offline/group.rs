@@ -155,6 +155,10 @@ impl Element {
             !ranged || kind.is_some() && !text,
             "Group scan: ‘{command}’ cannot have a range"
         );
+        ensure!(
+            !picked || kind.is_some(),
+            "Group scan: ‘{command}’ cannot be picked"
+        );
         let test = if kind.is_none() {
             width = value
                 .parse()
@@ -195,6 +199,11 @@ impl Element {
             };
             let ((low, minus), (high, also)) = (integer(low, width)?, integer(high, width)?);
             if minus || also {
+                let signed_max = (1u64 << (8 * width - 1)) - 1;
+                ensure!(
+                    (minus || low <= signed_max) && (also || high <= signed_max),
+                    "Group scan: signed range value exceeds {width}-byte limit"
+                );
                 kind = kind.map(|k| match k {
                     Kind::U8 => Kind::I8,
                     Kind::U16 => Kind::I16,
@@ -261,8 +270,16 @@ impl Group {
                 .with_context(|| format!("Group scan: expected type:value, not ‘{token}’"))?;
             let name = name.to_ascii_uppercase();
             match name.as_str() {
-                "BA" => group.stride = integer(value, 4)?.0,
-                "BS" => block = Some(integer(value, 4)?.0 as usize),
+                "BA" => {
+                    let (stride, minus) = integer(value, 4)?;
+                    ensure!(!minus, "Group scan: BA: must be positive");
+                    group.stride = stride;
+                }
+                "BS" => {
+                    let (size, minus) = integer(value, 4)?;
+                    ensure!(!minus, "Group scan: BS: must be positive");
+                    block = Some(size as usize);
+                }
                 "OOO" => {
                     group.any_order = true;
                     group.aligned = value.eq_ignore_ascii_case("A");

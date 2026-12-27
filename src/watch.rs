@@ -228,16 +228,15 @@ impl Watches {
     }
 
     pub fn remap(&mut self, old_keys: &[usize], table: &Table) {
-        if self.items.is_empty() && self.freezer.is_none() {
-            return;
-        }
-        let mut by_key: BTreeMap<_, _> = std::mem::take(&mut self.items)
-            .into_iter()
-            .map(|(i, item)| (old_keys[i], item))
-            .collect();
-        for (i, entry) in table.entries.iter().enumerate() {
-            if let Some(item) = by_key.remove(&entry.key()) {
-                self.items.insert(i, item);
+        if !self.items.is_empty() {
+            let mut by_key: BTreeMap<_, _> = std::mem::take(&mut self.items)
+                .into_iter()
+                .map(|(i, item)| (old_keys[i], item))
+                .collect();
+            for (i, entry) in table.entries.iter().enumerate() {
+                if let Some(item) = by_key.remove(&entry.key()) {
+                    self.items.insert(i, item);
+                }
             }
         }
         if let Some(edit_key) = self.edit_key

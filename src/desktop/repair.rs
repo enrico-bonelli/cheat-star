@@ -4,23 +4,52 @@ use super::{ACCENT, AMBER, Editor, MUTED, i18n, i18n::tr, primary, scripts::Refu
 use cheat_star::{
     Table,
     compat::repair::{
-        Certainty, Move, Outcome, ScriptRepair, TableRepair, ValueRepair, repair_table,
+        Certainty, Move, Outcome, Program, ScriptRepair, TableRepair, ValueRepair, repair_table,
     },
     scan::Session,
 };
 use eframe::egui::{self, Button, Color32, Context, RichText, ScrollArea, Ui};
 use std::{
     collections::BTreeSet,
-    sync::{Arc, mpsc},
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
 type Answer = Result<TableRepair, String>;
 
+struct CancellableProgram<'a>(&'a Session, &'a AtomicBool);
+
+impl Program for CancellableProgram<'_> {
+    fn bitness(&self) -> anyhow::Result<u32> {
+        Program::bitness(self.0)
+    }
+    fn modules(&self) -> anyhow::Result<Vec<(String, u64, u64)>> {
+        Program::modules(self.0)
+    }
+    fn read(&self, address: u64, len: usize) -> anyhow::Result<Vec<u8>> {
+        Program::read(self.0, address, len)
+    }
+    fn data(&self) -> anyhow::Result<Vec<(Range<u64>, bool)>> {
+        Program::data(self.0)
+    }
+    fn mapped_code(&self, module: Range<u64>) -> anyhow::Result<Vec<Range<u64>>> {
+        Program::mapped_code(self.0, module)
+    }
+    fn check_progress(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.1.load(Ordering::Relaxed), "Repair search cancelled");
+        Ok(())
+    }
+}
+
 pub(super) enum Dialog {
     /// A script was not enabled because the game has other code there.
     Refused(Refused),
-    Searching(mpsc::Receiver<Answer>),
+    Searching(mpsc::Receiver<Answer>, Arc<AtomicBool>),
     Found {
         repair: TableRepair,
         /// Entries to change.
@@ -148,20 +177,35 @@ fn value_row(ui: &mut Ui, value: &ValueRepair, chosen: &mut BTreeSet<usize>) {
 impl Editor {
     /// Look for the code of every script in the connected game.
     pub(super) fn search_repairs(&mut self, ctx: &Context, session: Arc<Session>) {
+        if let Some(Dialog::Searching(_, cancel)) = &self.repair {
+            cancel.store(true, Ordering::Relaxed);
+        }
         let table: Table = self.table.clone();
         let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
         let wake = ctx.clone();
         let spawned = std::thread::Builder::new()
             .name("table-repair".into())
             .spawn(move || {
-                let answer = repair_table(&*session, &table).map_err(|e| i18n::engine(&e));
+                let program = CancellableProgram(&session, &worker_cancel);
+                let answer = repair_table(&program, &table).map_err(|e| i18n::engine(&e));
                 let _ = tx.send(answer);
                 wake.request_repaint();
             });
         self.repair = Some(match spawned {
-            Ok(_) => Dialog::Searching(rx),
+            Ok(_) => Dialog::Searching(rx, cancel),
             Err(e) => Dialog::Failed(e.to_string()),
         });
+    }
+
+    pub(super) fn rekey_repair(&mut self, old_keys: &[usize]) {
+        if let Some(Dialog::Refused(refused)) = &mut self.repair
+            && let Some(at) = old_keys.iter().position(|&k| k == refused.root)
+            && let Some(entry) = self.table.entries.get(at)
+        {
+            refused.root = entry.key();
+        }
     }
 
     pub(super) fn draw_repair(&mut self, ctx: &Context) {
@@ -173,7 +217,7 @@ impl Editor {
         let Some(mut dialog) = self.repair.take() else {
             return;
         };
-        if let Dialog::Searching(rx) = &dialog {
+        if let Dialog::Searching(rx, _) = &dialog {
             match rx.try_recv() {
                 Ok(Ok(repair)) => {
                     let scripts = repair.scripts.iter().map(|s| (s.entry, s.outcome));
@@ -201,7 +245,7 @@ impl Editor {
             ui.set_max_width(620.);
             match &mut dialog {
                 Dialog::Refused(refused) => draw_refused(ui, refused, &mut click),
-                Dialog::Searching(_) => {
+                Dialog::Searching(_, _) => {
                     ui.heading(tr("Repair the table for this version"));
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -228,10 +272,15 @@ impl Editor {
         }
         match (click, dialog) {
             (None, dialog) => self.repair = Some(dialog),
-            (Some(Click::Search), dialog) => match self.scripts.session() {
-                Some(session) => self.search_repairs(ctx, session),
-                None => drop(dialog),
-            },
+            (Some(Click::Search), dialog) => {
+                if let Dialog::Searching(_, cancel) = &dialog {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                match self.scripts.session() {
+                    Some(session) => self.search_repairs(ctx, session),
+                    None => drop(dialog),
+                }
+            }
             (Some(Click::Enable), Dialog::Refused(refused)) => {
                 self.scripts.accept_version(refused.script);
                 let root = refused.root;
@@ -241,6 +290,9 @@ impl Editor {
             }
             (Some(Click::Apply), Dialog::Found { repair, chosen }) => {
                 self.apply_repairs(&repair, &chosen);
+            }
+            (Some(_), Dialog::Searching(_, cancel)) => {
+                cancel.store(true, Ordering::Relaxed);
             }
             (Some(_), _) => {}
         }

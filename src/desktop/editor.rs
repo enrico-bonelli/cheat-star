@@ -313,6 +313,8 @@ impl Editor {
             && self.hotkey_dialog.is_none()
             && self.batch_edit.is_none()
             && self.report.is_none()
+            && self.repair.is_none()
+            && !self.scripts.modal_open()
             && self.selected.is_some()
             && ui
                 .ctx()
@@ -357,6 +359,8 @@ impl Editor {
             && self.hotkey_dialog.is_none()
             && self.batch_edit.is_none()
             && self.report.is_none()
+            && self.repair.is_none()
+            && !self.scripts.modal_open()
             && self.repair.is_none()
             && !self.scripts.modal_open()
             && !ui.ctx().text_edit_focused()

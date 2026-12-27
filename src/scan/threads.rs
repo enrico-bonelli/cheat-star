@@ -46,13 +46,13 @@ const WAITS: [&str; 3] = [
 ];
 
 /// The same in the C library of a native game. Nobody calls them while holding
-/// a lock that creating a thread needs.
-const NATIVE_WAITS: [&str; 12] = [
+/// a lock that creating a thread needs. (`read` is omitted because POSIX signal
+/// handlers may call it while the interrupted thread holds a libc lock.)
+const NATIVE_WAITS: [&str; 11] = [
     "poll",
     "ppoll",
     "select",
     "epoll_wait",
-    "read",
     "usleep",
     "nanosleep",
     "clock_nanosleep",

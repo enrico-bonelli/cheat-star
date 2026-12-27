@@ -805,6 +805,32 @@ print(ok, calls, err)
 }
 
 #[test]
+fn luacall_preserves_lua_syntax_and_defers_past_failed_asserts() {
+    let table = Table::parse(
+        r#"<CheatTable><LuaScript><![CDATA[
+hits = 0
+local ok, info = autoAssemble(
+  "/* note */ luacall(local t = {1, 2, 3}; local q = 7 // 2; local s = 'it\\'s'; hits = #t + q + #s)"
+)
+assert(ok, tostring(info))
+assert(hits == 10, tostring(hits))
+
+-- A failed assert must prevent luacall side effects from executing.
+local before = hits
+local bad, err = autoAssemble("luacall(hits = hits + 100)\nassert(1000, FF FF FF FF)")
+assert(not bad, tostring(err))
+assert(hits == before, tostring(hits))
+print('ok')
+]]></LuaScript></CheatTable>"#
+            .into(),
+    )
+    .unwrap();
+    let img = sample_image();
+    let run = table.run_lua_simulated(None, &img, &[], 0).unwrap();
+    assert_eq!(run.output, ["ok"]);
+}
+
+#[test]
 fn a_region_scan_stays_between_its_ends() {
     let image = MemoryImage::parse(
         br#"{"pointer_size":8,"segments":[{"address":"1000","protection":"XW",

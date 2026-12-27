@@ -107,6 +107,9 @@ impl Speed {
                     }
                 });
                 if change.is_some() && self.change.is_none() {
+                    // Discard any in-flight initial speed probe so its reply
+                    // cannot clear this user-requested speed change.
+                    self.worker.invalidate();
                     (self.change, self.error) = (change, None);
                     ui.ctx().request_repaint();
                     ui.close();

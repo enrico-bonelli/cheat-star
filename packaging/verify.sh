@@ -16,6 +16,7 @@ src=$testdir/cheat-star-$version
 cmp LICENSE "$src/LICENSE"
 cmp GUIDE.md "$src/GUIDE.md"
 cmp COMPATIBILITY.md "$src/COMPATIBILITY.md"
+cmp COMPATIBILITY-IT.md "$src/COMPATIBILITY-IT.md"
 cmp packaging/desktop-check.sh "$src/packaging/desktop-check.sh"
 for file in x11-check.sh x11-keys.py portal-check.sh chooser.py windows-check.sh matrix.py; do
     cmp "packaging/$file" "$src/packaging/$file"
@@ -662,7 +663,7 @@ cmp LICENSE "$dir/LICENSE"
 grep -Fq 'epaint_default_fonts' "$dir/THIRD-PARTY.txt"
 grep -Fq 'iced-x86' "$dir/THIRD-PARTY.txt"
 grep -Fq 'rustix' "$dir/THIRD-PARTY.txt"
-for doc in LICENSE README.md GUIDE.md GUIDA.md COMPATIBILITY.md RELEASE.md; do
+for doc in LICENSE README.md GUIDE.md GUIDA.md COMPATIBILITY.md COMPATIBILITY-IT.md RELEASE.md; do
     cmp "$src/$doc" "$dir/$doc"
 done
 [[ $("$dir/cheat-star" --version) == "Cheat Star $version" ]]

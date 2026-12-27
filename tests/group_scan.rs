@@ -104,3 +104,24 @@ fn speedhack_explains_what_it_cannot_do() {
         );
     }
 }
+
+#[test]
+fn group_scan_rejects_signed_wrap_negative_stride_and_picked_wildcard() {
+    let image = MemoryImage::parse(
+        br#"{"pointer_size":8,"segments":[{"address":"1000","protection":"W","bytes":"01 02 03 04 05 06 07 08"}]}"#,
+    )
+    .unwrap();
+    for bad in ["1R:-5-200", "4:1 BA:-4", "4:1 BS:-8", "4:1 WP:4"] {
+        let script = format!(
+            "local ms = createMemScan(); ms.firstScan(soExactValue, vtGrouped, 0, '{bad}', '', 0, -1, '', 0, '', false, false, false, false)"
+        );
+        let table = Table::parse(format!(
+            "<CheatTable><LuaScript><![CDATA[{script}]]></LuaScript></CheatTable>"
+        ))
+        .unwrap();
+        assert!(
+            table.run_lua_simulated(None, &image, &[], 0).is_err(),
+            "expected error for `{bad}`"
+        );
+    }
+}

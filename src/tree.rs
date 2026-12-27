@@ -20,6 +20,12 @@ pub struct Outline {
     rows: Vec<(usize, Option<usize>)>,
 }
 
+impl Outline {
+    pub fn contains(&self, key: usize) -> bool {
+        self.rows.iter().any(|&(k, _)| k == key)
+    }
+}
+
 impl Table {
     pub(super) fn next_id(&self) -> u64 {
         self.entries

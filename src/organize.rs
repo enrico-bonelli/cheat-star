@@ -501,6 +501,31 @@ impl Editor {
     }
 
     fn undo(&mut self) -> anyhow::Result<()> {
+        let Some(next) = self.organization.history.back() else {
+            return Ok(());
+        };
+        let touches_live = |index: usize| {
+            self.table.entries.get(index).is_some_and(|e| {
+                let key = e.key();
+                self.scripts.is_active(key) || self.scripts.is_running(key)
+            })
+        };
+        let blocked = match next {
+            Undo::Value(index, _) => touches_live(*index),
+            Undo::Values(entries) => entries.iter().any(|(i, _)| touches_live(*i)),
+            Undo::Fields(index, _, _) => touches_live(*index),
+            Undo::TableLua(_) => self.scripts.engaged(),
+            Undo::Structure(snapshot, _) => self.table.entries.iter().any(|e| {
+                let key = e.key();
+                (self.scripts.is_active(key) || self.scripts.is_running(key))
+                    && !snapshot.outline.contains(key)
+            }),
+        };
+        anyhow::ensure!(
+            !blocked,
+            "{}",
+            tr("Deactivate active scripts before undoing this change.")
+        );
         let Some(change) = self.organization.history.pop_back() else {
             return Ok(());
         };
@@ -518,6 +543,7 @@ impl Editor {
             }
             Undo::Value(index, old) => {
                 self.table.entries[index] = *old;
+                self.scripts.remap(&self.table);
                 self.watches.revalidate(&self.table);
                 self.selected = Some(index);
                 self.organization.extra.clear();

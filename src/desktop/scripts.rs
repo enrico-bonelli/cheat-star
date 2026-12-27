@@ -633,6 +633,11 @@ impl ScriptRunner {
         self.session.upgrade()
     }
 
+    /// Whether a refused script warning is waiting to be shown.
+    pub(super) fn has_refused(&self) -> bool {
+        lock(&self.versions).refused.is_some()
+    }
+
     /// A script that was refused since the last call, by any thread.
     pub(super) fn take_refused(&mut self) -> Option<Refused> {
         lock(&self.versions).refused.take()

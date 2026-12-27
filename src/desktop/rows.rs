@@ -96,7 +96,10 @@ impl Editor {
         let Some(mut batch) = self.batch.take() else {
             return;
         };
-        let waiting = self.scripts.busy() || self.scripts.modal_open() || self.repair.is_some();
+        let waiting = self.scripts.busy()
+            || self.scripts.modal_open()
+            || self.scripts.has_refused()
+            || self.repair.is_some();
         if waiting {
             self.batch = Some(batch);
             ctx.request_repaint_after(std::time::Duration::from_millis(50));

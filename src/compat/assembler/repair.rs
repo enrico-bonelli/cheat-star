@@ -19,7 +19,9 @@ use crate::{
     scan::{Session, asm::AsmItem, assemble_block},
 };
 use anyhow::{Context, Result, bail, ensure};
-use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter, OpKind, Register};
+use iced_x86::{
+    Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter, Mnemonic, OpKind, Register,
+};
 pub use pointers::ValueRepair;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -464,9 +466,13 @@ fn same(wanted: &Instruction, found: &Instruction) -> bool {
         && (0..wanted.op_count()).all(|i| {
             let (a, b) = (wanted.op_kind(i), found.op_kind(i));
             if immediate(a) && immediate(b) {
-                let (a, b) = (wanted.immediate(i), found.immediate(i));
-                // Old assemblers read `add [esi+1C],FF` as -1.
-                a as u32 == b as u32 || a < 0x100 && b as i64 == i64::from(a as u8 as i8)
+                let (va, vb) = (wanted.immediate(i), found.immediate(i));
+                if matches!(a, OpKind::Immediate64) || matches!(b, OpKind::Immediate64) {
+                    va == vb
+                } else {
+                    // Old assemblers read `add [esi+1C],FF` as -1.
+                    va as u32 == vb as u32 || va < 0x100 && vb as i64 == i64::from(va as u8 as i8)
+                }
             } else if a == OpKind::Register {
                 b == a && wanted.op_register(i) == found.op_register(i)
             } else if a == OpKind::Memory {
@@ -612,16 +618,33 @@ impl Mention {
     }
 }
 
-/// Parts of `script` that are not comments.
-fn code_spans(script: &str) -> Vec<Range<usize>> {
+fn lua_long_open(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if bytes.get(i) != Some(&b'[') {
+        return None;
+    }
+    let mut eq = 0usize;
+    while bytes.get(i + 1 + eq) == Some(&b'=') {
+        eq += 1;
+    }
+    (bytes.get(i + 1 + eq) == Some(&b'[')).then_some((eq, eq + 2))
+}
+
+fn lua_long_close(bytes: &[u8], i: usize, eq: usize) -> bool {
+    bytes.get(i) == Some(&b']')
+        && (0..eq).all(|k| bytes.get(i + 1 + k) == Some(&b'='))
+        && bytes.get(i + 1 + eq) == Some(&b']')
+}
+
+/// Parts of `script` that are not comments, with whether each span is in Lua.
+fn code_spans(script: &str) -> Vec<(Range<usize>, bool)> {
     let mut spans = Vec::new();
     let mut comments = Comments::default();
-    let (mut lua, mut at) = (false, 0);
+    let (mut lua, mut lua_comment_eq, mut at) = (false, None::<usize>, 0usize);
     for line in script.split_inclusive('\n') {
         let start = at;
         at += line.len();
         let text = line.trim();
-        if comments.end.is_none() {
+        if comments.end.is_none() && lua_comment_eq.is_none() {
             if marker(text, "{$lua}") {
                 lua = true;
                 continue;
@@ -631,8 +654,56 @@ fn code_spans(script: &str) -> Vec<Range<usize>> {
             }
         }
         if lua {
-            let end = line.find("--").unwrap_or(line.len());
-            spans.push(start..start + end);
+            let bytes = line.as_bytes();
+            let mut i = 0usize;
+            let mut seg_start = 0usize;
+            let mut quote: Option<u8> = None;
+            let mut escape = false;
+            while i < bytes.len() {
+                if let Some(eq) = lua_comment_eq {
+                    if lua_long_close(bytes, i, eq) {
+                        lua_comment_eq = None;
+                        i += eq + 2;
+                        seg_start = i;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == q {
+                        quote = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'\'' || b == b'"' {
+                    quote = Some(b);
+                    i += 1;
+                } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                    if i > seg_start {
+                        spans.push((start + seg_start..start + i, true));
+                    }
+                    if let Some((eq, len)) = lua_long_open(bytes, i + 2) {
+                        lua_comment_eq = Some(eq);
+                        i += 2 + len;
+                        seg_start = i;
+                    } else {
+                        seg_start = bytes.len();
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if lua_comment_eq.is_none() && seg_start < bytes.len() {
+                spans.push((start + seg_start..start + bytes.len(), true));
+            }
             continue;
         }
         let mut rest = start;
@@ -644,27 +715,97 @@ fn code_spans(script: &str) -> Vec<Range<usize>> {
                 rest += n + end.len();
                 continue;
             }
-            let hits = [
-                ("//", None),
-                (";", None),
-                ("/*", Some("*/")),
-                ("{", Some("}")),
-            ];
-            let first = hits
-                .iter()
-                .filter_map(|&(open, close)| {
-                    let n = tail
-                        .match_indices(open)
-                        .find(|&(n, _)| open != "{" || !tail[n..].starts_with("{$"))?
-                        .0;
-                    Some((n, open.len(), close))
-                })
-                .min_by_key(|&(n, ..)| n);
-            let Some((n, len, close)) = first else {
-                spans.push(rest..at);
+            let trimmed = tail.trim_start();
+            let leading = tail.len() - trimmed.len();
+            if rest == start
+                && trimmed
+                    .get(..7)
+                    .is_some_and(|w| w.eq_ignore_ascii_case("luacall"))
+            {
+                let after = &trimmed[7..];
+                let ws = after.len() - after.trim_start().len();
+                let open = rest + leading + 7 + ws;
+                if script.as_bytes().get(open) == Some(&b'(') {
+                    let bytes = script.as_bytes();
+                    let mut i = open;
+                    let mut depth = 0usize;
+                    let mut quote: Option<u8> = None;
+                    let mut escape = false;
+                    let mut end_call = at;
+                    while i < at {
+                        let b = bytes[i];
+                        if let Some(q) = quote {
+                            if escape {
+                                escape = false;
+                            } else if b == b'\\' {
+                                escape = true;
+                            } else if b == q {
+                                quote = None;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        match b {
+                            b'\'' | b'"' => quote = Some(b),
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    end_call = i + 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    spans.push((rest..end_call, true));
+                    rest = end_call;
+                    continue;
+                }
+            }
+            let bytes = tail.as_bytes();
+            let mut i = 0usize;
+            let mut quote: Option<u8> = None;
+            let mut escape = false;
+            let mut hit: Option<(usize, usize, Option<&'static str>)> = None;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == q {
+                        quote = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'\'' || b == b'"' {
+                    quote = Some(b);
+                    i += 1;
+                } else if b == b';' {
+                    hit = Some((i, 1, None));
+                    break;
+                } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    hit = Some((i, 2, None));
+                    break;
+                } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    hit = Some((i, 2, Some("*/")));
+                    break;
+                } else if b == b'{' && bytes.get(i + 1) != Some(&b'$') {
+                    hit = Some((i, 1, Some("}")));
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            let Some((n, len, close)) = hit else {
+                spans.push((rest..at, false));
                 break;
             };
-            spans.push(rest..rest + n);
+            spans.push((rest..rest + n, false));
             if close.is_none() {
                 break;
             }
@@ -675,15 +816,55 @@ fn code_spans(script: &str) -> Vec<Range<usize>> {
     spans
 }
 
+/// Byte offset within `text` after which tokens are raw AOB/assert patterns
+/// rather than addresses (so bare hex sequences are not mistaken for addresses).
+fn bare_address_limit(text: &str) -> Option<usize> {
+    let trimmed = text.trim_start();
+    let offset = text.len() - trimmed.len();
+    let head = trimmed
+        .split_once(|c: char| c.is_ascii_whitespace())
+        .map_or(trimmed, |(h, _)| h);
+    if matches!(
+        head.to_ascii_lowercase().as_str(),
+        "db" | "dw" | "dd" | "dq"
+    ) {
+        return Some(offset);
+    }
+    let (op, _) = split_directive(trimmed)?;
+    let commas = match op.to_ascii_lowercase().as_str() {
+        "assert" | "aobscan" => 1,
+        "aobscanmodule" => 2,
+        "aobscanregion" => 3,
+        _ => return None,
+    };
+    let open = trimmed.find('(')?;
+    let mut seen = 0usize;
+    for (idx, b) in trimmed[open + 1..].bytes().enumerate() {
+        if b == b',' {
+            seen += 1;
+            if seen == commas {
+                return Some(offset + open + 1 + idx);
+            }
+        }
+    }
+    None
+}
+
 fn mentions(script: &str, layout: &Layout) -> Vec<Mention> {
     let word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.');
     let mut out = Vec::new();
-    for span in code_spans(script) {
+    for (span, in_lua) in code_spans(script) {
         let text = &script[span.clone()];
         let bytes = text.as_bytes();
-        let near = split_directive(text.trim()).is_some_and(|(op, _)| {
-            op.eq_ignore_ascii_case("alloc") || op.eq_ignore_ascii_case("globalalloc")
-        });
+        let near = !in_lua
+            && split_directive(text.trim()).is_some_and(|(op, _)| {
+                op.eq_ignore_ascii_case("alloc") || op.eq_ignore_ascii_case("globalalloc")
+            });
+        let bare_limit = if in_lua {
+            Some(0)
+        } else {
+            bare_address_limit(text)
+        };
         let mut i = 0;
         while i < bytes.len() {
             if !word(bytes[i]) {
@@ -726,7 +907,10 @@ fn mentions(script: &str, layout: &Layout) -> Vec<Mention> {
                     Some(module) => module.span.start,
                     None => continue,
                 }
-            } else if raw.len() >= 6 && !before.ends_with('-') && layout.module_at(value).is_some()
+            } else if bare_limit.is_none_or(|limit| start < limit)
+                && raw.len() >= 6
+                && !before.ends_with(['-', '#'])
+                && layout.module_at(value).is_some()
             {
                 0
             } else {
@@ -835,15 +1019,26 @@ impl Memory {
 
     /// Known instructions in `run`, for operands that refer to other places.
     fn instructions(&self, run: Range<u64>, bitness: u32) -> Vec<(u64, Instruction)> {
-        let bytes: Vec<u8> = self.bytes.range(run.clone()).map(|(_, &b)| b).collect();
         let mut out = Vec::new();
         let mut at = run.start;
         while at < run.end {
             let Some(&start) = self.starts.range(at..run.end).next() else {
                 break;
             };
+            let mut chunk = Vec::new();
+            let mut cur = start;
+            while cur < run.end
+                && let Some(&b) = self.bytes.get(&cur)
+            {
+                chunk.push(b);
+                cur += 1;
+            }
+            if chunk.is_empty() {
+                at = start + 1;
+                continue;
+            }
             at = start;
-            for insn in decode(bitness, &bytes[(at - run.start) as usize..], at) {
+            for insn in decode(bitness, &chunk, start) {
                 at = insn.next_ip();
                 out.push((insn.ip(), insn));
             }
@@ -896,6 +1091,8 @@ struct Clue {
     address: u64,
     /// Every way to write the original code. References are masked out.
     cores: Vec<Vec<Masked>>,
+    /// Exact (unmasked, no wildcard) original byte sequences safe for target learning.
+    exact_cores: Vec<Vec<u8>>,
     /// Known bytes around it: first address and contents.
     context: (u64, Vec<Masked>),
 }
@@ -930,7 +1127,11 @@ impl Clue {
             }
         }
         let mut cores: Vec<Vec<Masked>> = Vec::new();
+        let mut exact_cores: Vec<Vec<u8>> = Vec::new();
         for want in wanted {
+            if want.bytes.iter().all(|&(_, m)| m == 0xFF) {
+                exact_cores.push(want.values());
+            }
             let mut core = want.bytes.clone();
             mask(&mut core, address);
             if want.assembled {
@@ -946,9 +1147,12 @@ impl Clue {
         cores.retain(|c| known(c) >= 3);
         cores.sort();
         cores.dedup();
+        exact_cores.sort();
+        exact_cores.dedup();
         (!cores.is_empty()).then_some(Self {
             address,
             cores,
+            exact_cores,
             context: (run.start, context),
         })
     }
@@ -997,10 +1201,42 @@ fn encodings(bitness: u32, bytes: &[u8], ip: u64, masked: &[Masked]) -> Vec<Vec<
             decoder.get_constant_offsets(&again)
         };
         let opcode = own.len().checked_sub(offsets.immediate_size());
-        // `81 /n imm32` and `83 /n imm8` do the same for small numbers.
-        if offsets.immediate_size() == 4
+        // `81 /n imm32` and `83 /n imm8` do the same for small numbers (ALU ops only).
+        let is_alu_imm = matches!(
+            insn.mnemonic(),
+            Mnemonic::Add
+                | Mnemonic::Or
+                | Mnemonic::Adc
+                | Mnemonic::Sbb
+                | Mnemonic::And
+                | Mnemonic::Sub
+                | Mnemonic::Xor
+                | Mnemonic::Cmp
+        );
+        let op_pos = |bytes: &[Masked]| -> Option<usize> {
+            let mut i = 0;
+            while i < bytes.len() {
+                let (v, m) = bytes[i];
+                if m != 0xFF {
+                    return None;
+                }
+                let legacy = matches!(
+                    v,
+                    0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3
+                );
+                let rex = bitness == 64 && (0x40..=0x4F).contains(&v);
+                if legacy || rex {
+                    i += 1;
+                } else {
+                    return (v == 0x81).then_some(i);
+                }
+            }
+            None
+        };
+        if is_alu_imm
+            && offsets.immediate_size() == 4
             && let Some(end) = opcode
-            && let Some(op) = own[..end].iter().position(|&(v, _)| v == 0x81)
+            && let Some(op) = op_pos(&own[..end])
             && let value = insn.immediate(insn.op_count().saturating_sub(1)) as u32
             && !(0x100..0xFFFF_FF80).contains(&value)
         {
@@ -1055,8 +1291,20 @@ impl Image {
                 let len = (range.end - at).min(CHUNK) as usize;
                 match program.read(at, len) {
                     Ok(chunk) => bytes.extend(chunk),
-                    // Pages can be missing. Zeros match no instruction.
-                    Err(_) => bytes.resize(bytes.len() + len, 0),
+                    // A guard/unmapped page inside a 64 KiB chunk should not
+                    // zero out the remaining readable 4 KiB pages.
+                    Err(_) => {
+                        let mut page_at = at;
+                        let chunk_end = at + len as u64;
+                        while page_at < chunk_end {
+                            let step = (chunk_end - page_at).min(4096) as usize;
+                            match program.read(page_at, step) {
+                                Ok(page) => bytes.extend(page),
+                                Err(_) => bytes.resize(bytes.len() + step, 0),
+                            }
+                            page_at += step as u64;
+                        }
+                    }
                 }
                 at += len as u64;
             }
@@ -1108,6 +1356,9 @@ impl Image {
         }
         let mut index: BTreeMap<u16, Vec<(usize, usize, usize)>> = BTreeMap::new();
         let mut listed = vec![false; 1 << 16];
+        // Cores with ≥3 known bytes but no two adjacent known bytes (e.g. `48 ?? 8B ?? 10`).
+        let mut sparse: [Vec<(usize, usize, usize)>; 256] = std::array::from_fn(|_| Vec::new());
+        let mut has_sparse = false;
         for (clue, core, bytes) in clues
             .iter()
             .enumerate()
@@ -1122,6 +1373,12 @@ impl Image {
                 let key = u16::from_le_bytes([bytes[at].0, bytes[at + 1].0]);
                 listed[usize::from(key)] = true;
                 index.entry(key).or_default().push((clue, core, at));
+            } else if let Some(at) = (0..bytes.len())
+                .filter(|&i| bytes[i].1 == 0xFF)
+                .min_by_key(|&i| frequency[usize::from(bytes[i].0)])
+            {
+                sparse[usize::from(bytes[at].0)].push((clue, core, at));
+                has_sparse = true;
             }
         }
         let mut found = vec![Vec::new(); clues.len()];
@@ -1131,15 +1388,24 @@ impl Image {
                     program.check_progress()?;
                 }
                 let key = u16::from_le_bytes([pair[0], pair[1]]);
-                if !listed[usize::from(key)] {
-                    continue;
+                if listed[usize::from(key)] {
+                    for &(clue, core, offset) in &index[&key] {
+                        if let Some(from) = at.checked_sub(offset)
+                            && found[clue].len() <= MAX_CANDIDATES
+                            && fits(&bytes[from..], &clues[clue].cores[core])
+                        {
+                            found[clue].push(start + from as u64);
+                        }
+                    }
                 }
-                for &(clue, core, offset) in &index[&key] {
-                    if let Some(from) = at.checked_sub(offset)
-                        && found[clue].len() <= MAX_CANDIDATES
-                        && fits(&bytes[from..], &clues[clue].cores[core])
-                    {
-                        found[clue].push(start + from as u64);
+                if has_sparse {
+                    for &(clue, core, offset) in &sparse[usize::from(pair[0])] {
+                        if let Some(from) = at.checked_sub(offset)
+                            && found[clue].len() <= MAX_CANDIDATES
+                            && fits(&bytes[from..], &clues[clue].cores[core])
+                        {
+                            found[clue].push(start + from as u64);
+                        }
                     }
                 }
             }
@@ -1533,10 +1799,11 @@ fn follow(
             .collect();
         learn(&insn, &bytes);
     }
-    let values: Vec<u8> = core.iter().map(|&(v, _)| v).collect();
-    for insn in decode(layout.bitness, &values, clue.address) {
-        let at = (insn.ip() - clue.address) as usize;
-        learn(&insn, &values[at..]);
+    for values in &clue.exact_cores {
+        for insn in decode(layout.bitness, values, clue.address) {
+            let at = (insn.ip() - clue.address) as usize;
+            learn(&insn, &values[at..]);
+        }
     }
     regions.push((region, shift, place.certainty));
 }
@@ -1580,7 +1847,11 @@ fn rewrite(
             continue;
         };
         known += 1;
-        if to < mention.base {
+        if mention.base != 0
+            && layout
+                .module_at(to)
+                .is_none_or(|m| m.span.start != mention.base)
+        {
             missing.insert(mention.address);
             continue;
         }
@@ -1801,5 +2072,29 @@ game.exe+1112: C3              - ret
         let script = "[ENABLE]\nassert(game.exe+1100,48 8B ?? 10)\n[DISABLE]\n";
         let check = VersionCheck::new(&game, std::iter::once(script)).unwrap();
         assert_eq!(check.mismatches(script)[0].expected, "48 8B ?? 10");
+    }
+
+    #[test]
+    fn gapped_memory_sparse_wildcards_and_64bit_immediates_are_handled_safely() {
+        // Gapped memory region must not panic in `Memory::instructions` when
+        // an assembled `[DISABLE]` block overlaps a partial listing.
+        let script = "[ENABLE]\ngame.exe+1100:\n nop 10\n[DISABLE]\ngame.exe+1100:\n mov rax,1111111100000001\n{\ngame.exe+1105: 00 00 11 11 11 - db 0\n}\n";
+        let bytes_ok = [0x48, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x11, 0x11, 0x11, 0x11];
+        let bytes_diff_hi = [0x48, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x22, 0x22, 0x22, 0x22];
+        let moved = program(&[(0x1300, &bytes_ok)]);
+        let repaired = repair(&moved, script);
+        assert_eq!(repaired.outcome, Outcome::Repaired);
+
+        // 64-bit immediates differing in the upper 32 bits must mismatch.
+        let diff_hi = program(&[(0x1100, &bytes_diff_hi)]);
+        let check = VersionCheck::new(&diff_hi, std::iter::once(script)).unwrap();
+        assert_eq!(check.mismatches(script).len(), 1);
+
+        // Sparse pattern with no two adjacent unmasked bytes is still found.
+        let sparse =
+            "[ENABLE]\nassert(game.exe+1100,48 ?? 8B ?? 10)\ngame.exe+1100:\n nop 5\n[DISABLE]\n";
+        let target = program(&[(0x1300, &[0x48, 0x89, 0x8B, 0x40, 0x10])]);
+        let found = repair(&target, sparse);
+        assert!(matches!(found.outcome, Outcome::Likely | Outcome::Repaired));
     }
 }

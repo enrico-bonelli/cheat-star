@@ -82,11 +82,11 @@ struct Details {
 }
 
 enum Answer {
-    Connected(MonoKind, Vec<MonoImage>, u64, Vec<MonoClass>),
+    Connected(MonoKind, usize, Vec<MonoImage>, u64, Vec<MonoClass>),
     Classes(Vec<MonoClass>),
     Class(Details),
     Code(u64, Then),
-    Instances(Vec<u64>),
+    Instances(Vec<u64>, Option<u64>),
 }
 
 #[derive(Default)]
@@ -95,6 +95,8 @@ pub(super) struct Classes {
     /// The game that everything below belongs to.
     session: std::sync::Weak<Session>,
     kind: Option<MonoKind>,
+    /// Cached pointer width (4 or 8) read once off the GUI thread on connect.
+    pointer_width: usize,
     images: Vec<MonoImage>,
     image: u64,
     classes: Vec<MonoClass>,
@@ -126,10 +128,16 @@ pub(crate) struct Request {
     pub dissect: Option<u64>,
 }
 
-fn answer(session: &Session, question: Question, cancel: &AtomicBool) -> Result<Answer> {
+fn answer(
+    session: &Session,
+    question: Question,
+    static_places: Vec<Address>,
+    cancel: &AtomicBool,
+) -> Result<Answer> {
     let mut mono = session.mono(POLICY)?;
     Ok(match question {
         Question::Connect => {
+            let width = session.pointer_width().unwrap_or(8);
             let images = mono.images()?;
             let of = |group| images.iter().find(|i| Group::of(&i.name) == group);
             // Unity keeps the code of the game itself in this one.
@@ -144,7 +152,7 @@ fn answer(session: &Session, question: Question, cancel: &AtomicBool) -> Result<
             } else {
                 mono.classes(first)?
             };
-            Answer::Connected(mono.kind(), images, first, classes)
+            Answer::Connected(mono.kind(), width, images, first, classes)
         }
         Question::Classes(image) => Answer::Classes(mono.classes(image)?),
         Question::Class(class) => {
@@ -176,10 +184,27 @@ fn answer(session: &Session, question: Question, cancel: &AtomicBool) -> Result<
             })
         }
         Question::Compile(method, then) => Answer::Code(mono.compile(method)?, then),
-        Question::Instances(class) => Answer::Instances(mono.instances(class, &|| {
-            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Search cancelled");
-            Ok(())
-        })?),
+        Question::Instances(class) => {
+            let found = mono.instances(class, &|| {
+                anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Search cancelled");
+                Ok(())
+            })?;
+            // Resolve static pointer fields off the GUI thread so huge instance
+            // lists never stall repaint frames.
+            let named = if static_places.is_empty() || found.is_empty() {
+                None
+            } else {
+                let hit_set: std::collections::HashSet<u64> = found.iter().copied().collect();
+                session.sample(&static_places).ok().and_then(|values| {
+                    values
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.parse::<u64>().ok())
+                        .find(|at| hit_set.contains(at))
+                })
+            };
+            Answer::Instances(found, named)
+        }
     })
 }
 
@@ -317,10 +342,33 @@ impl Classes {
         (self.error, self.note) = (None, None);
     }
 
+    pub(super) fn reset(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        *self = Self::default();
+    }
+
     fn stop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.worker.invalidate();
         self.question = None;
+    }
+
+    fn static_pointer_places(&self) -> Vec<Address> {
+        let width = self.width();
+        let Some(details) = self.details.as_ref() else {
+            return Vec::new();
+        };
+        details
+            .fields
+            .iter()
+            .filter(|f| f.is_static())
+            .filter_map(|f| self.address(details, f, width))
+            .filter(|a| a.bytes == width)
+            .collect()
+    }
+
+    fn width(&self) -> usize {
+        if self.pointer_width == 4 { 4 } else { 8 }
     }
 
     fn poll(&mut self, ctx: &egui::Context, session: &Arc<Session>, request: &mut Request) {
@@ -328,16 +376,22 @@ impl Classes {
             return;
         };
         let cancel = self.cancel.clone();
+        let static_places = if matches!(question, Question::Instances(_)) {
+            self.static_pointer_places()
+        } else {
+            Vec::new()
+        };
         let Some(result) = self.worker.poll(ctx, || {
             let session = session.clone();
-            move || answer(&session, question, &cancel)
+            move || answer(&session, question, static_places, &cancel)
         }) else {
             return;
         };
         self.question = None;
         match result {
-            Ok(Answer::Connected(kind, images, image, classes)) => {
-                (self.kind, self.images, self.image) = (Some(kind), images, image);
+            Ok(Answer::Connected(kind, width, images, image, classes)) => {
+                (self.kind, self.pointer_width, self.images, self.image) =
+                    (Some(kind), width, images, image);
                 self.classes = classes;
                 self.search();
             }
@@ -351,10 +405,9 @@ impl Classes {
                 ctx.copy_text(format!("{at:X}"));
                 self.note = Some(localized_format!("Copied {at:X}", "Copiato {at:X}"));
             }
-            Ok(Answer::Instances(found)) => {
+            Ok(Answer::Instances(found, named)) => {
                 // Memory can hold false hits. An object that the class itself
                 // points to, such as `instance`, is real.
-                let named = self.pointed_to(session, &found);
                 self.object = named.or(found.first().copied());
                 self.forget_values();
                 self.instances = Some(found);
@@ -406,18 +459,6 @@ impl Classes {
             kind,
             bytes: kind.width(),
         })
-    }
-
-    /// The first of `found` that a static field of the class holds.
-    fn pointed_to(&self, session: &Session, found: &[u64]) -> Option<u64> {
-        let width = session.pointer_width().ok()?;
-        let details = self.details.as_ref()?;
-        let fields = details.fields.iter().filter(|f| f.is_static());
-        let places = fields.filter_map(|f| self.address(details, f, width));
-        let places: Vec<_> = places.filter(|a| a.bytes == width).collect();
-        let values = session.sample(&places).ok()?.into_iter().flatten();
-        let mut values = values.filter_map(|v| v.parse().ok());
-        values.find(|at| found.contains(at))
     }
 
     fn sample(&mut self, ctx: &egui::Context, session: &Arc<Session>, width: usize) {
@@ -601,7 +642,7 @@ impl Classes {
             ));
             return;
         };
-        let width = session.pointer_width().unwrap_or(8);
+        let width = self.width();
         self.sample(ui.ctx(), session, width);
         ui.add(egui::Label::new(RichText::new(class.full_name()).heading()).truncate());
         let Some(details) = self.details.take_if(|d| d.class == class.class) else {

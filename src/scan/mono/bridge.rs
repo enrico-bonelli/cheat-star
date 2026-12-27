@@ -16,6 +16,8 @@ use std::{
 const BLOCK: usize = 0x4_0000;
 const COLLECT: u64 = 0x800;
 const DATA: u64 = 0x1000;
+/// Set monotonically by the worker once it leaves the wait loop to exit.
+const EXITED_FLAG: u64 = DATA + 8;
 /// Two calls that the thread makes before it ends: function, two arguments.
 const EXIT: u64 = DATA + 0x40;
 const INTERVAL: u64 = DATA + 0x20;
@@ -111,6 +113,7 @@ fn worker(width: usize, windows: bool, sleep: u64) -> String {
              lock cmpxchg dword ptr [ebx],ecx
              jne wait
              quit:
+             mov dword ptr [ebx+8],1
              add ebx,40
              xor edi,edi
              last_call:
@@ -243,6 +246,7 @@ fn worker(width: usize, windows: bool, sleep: u64) -> String {
          lock cmpxchg dword ptr [rbx],ecx
          jne wait
          quit:
+         mov dword ptr [rbx+8],1
          add rbx,40
          xor r12d,r12d
          last_call:
@@ -450,9 +454,22 @@ impl Worker {
         Ok(u32::from_le_bytes(word))
     }
 
+    fn exited(&self, session: &Session) -> bool {
+        let mut word = [0; 4];
+        session
+            .memory
+            .read_exact_at(&mut word, self.block + EXITED_FLAG)
+            .is_ok_and(|()| u32::from_le_bytes(word) != 0)
+    }
+
     /// The thread has ended or is about to.
     pub fn gone(&self, session: &Session) -> bool {
-        !matches!(self.state(session), Ok(0 | POSTED | DONE | 5))
+        self.exited(session) || !matches!(self.state(session), Ok(0 | POSTED | DONE | 5))
+    }
+
+    /// Ask the helper thread to exit promptly (best effort).
+    pub fn stop(&self, session: &Session) {
+        let _ = self.write(session, DATA, &3u32.to_le_bytes());
     }
 
     /// Reuse the memory after the thread has ended.
@@ -461,9 +478,14 @@ impl Worker {
     }
 
     fn post(&mut self, session: &Session, records: &[[u64; 12]]) -> Result<Vec<u64>> {
+        let current = self.state(session)?;
         ensure!(
-            !self.stuck || self.state(session)? == DONE,
-            AccessError::Busy("the game has not answered an earlier request yet".into())
+            !self.exited(session) && matches!(current, 0 | DONE),
+            AccessError::Busy(if self.stuck && matches!(current, POSTED | 5) {
+                "the game has not answered an earlier request yet".into()
+            } else {
+                "the helper thread has ended".into()
+            })
         );
         self.stuck = false;
         let bytes = words(records.iter().flatten().copied());
@@ -472,6 +494,9 @@ impl Worker {
         self.write(session, DATA, &POSTED.to_le_bytes())?;
         let begin = Instant::now();
         loop {
+            if self.exited(session) {
+                anyhow::bail!(AccessError::Busy("the helper thread has ended".into()));
+            }
             match self.state(session)? {
                 DONE => break,
                 POSTED | 5 => {}

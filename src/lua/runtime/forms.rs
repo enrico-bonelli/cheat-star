@@ -13,6 +13,10 @@ use std::{
 
 const MAX_EVENTS: usize = 1024;
 const MAX_DEPTH: usize = 40;
+/// Cap total cloned UTF-8 bytes per published snapshot so shared Lua strings
+/// cannot amplify memory past the VM's 64 MiB limit on the Rust heap.
+pub(super) const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 256 * 1024;
 
 /// What a control looks like and how it reacts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,6 +69,7 @@ pub struct Control {
     // Only for forms.
     pub resizable: bool,
     pub on_top: bool,
+    pub minimized: bool,
     pub placed: Option<[f32; 2]>,
     /// Changes when the script, not the user, sets the size.
     pub size_revision: u64,
@@ -187,9 +192,15 @@ impl FormHost {
     }
 }
 
-/// Lua numbers can be infinite or absurd. Keep layouts finite.
+/// Lua numbers can be infinite or absurd. Keep layouts finite and ignore
+/// accidental non-numeric assignments (e.g. `trackbar.Position = ""`).
 fn number(table: &mlua::Table, key: &str) -> mlua::Result<f64> {
-    let value: Option<f64> = table.raw_get(key)?;
+    let value = match table.raw_get::<mlua::Value>(key)? {
+        mlua::Value::Number(v) => Some(v),
+        mlua::Value::Integer(v) => Some(v as f64),
+        mlua::Value::String(s) => s.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()),
+        _ => None,
+    };
     Ok(value
         .filter(|v| v.is_finite())
         .unwrap_or(0.)
@@ -211,49 +222,67 @@ fn color(table: &mlua::Table, key: &str) -> mlua::Result<Option<u32>> {
     })
 }
 
-fn text(table: &mlua::Table, key: &str) -> mlua::Result<String> {
-    Ok(table
-        .raw_get::<Option<mlua::String>>(key)?
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_default())
+fn bounded_string(s: &mlua::String, budget: &mut usize) -> mlua::Result<String> {
+    let raw = s.as_bytes();
+    let take = raw.len().min(MAX_TEXT_BYTES);
+    if take > *budget {
+        return Err(mlua::Error::runtime("Window text size limit exceeded"));
+    }
+    *budget -= take;
+    Ok(String::from_utf8_lossy(&raw[..take]).into_owned())
 }
 
-pub(super) fn control(table: &mlua::Table, depth: usize) -> mlua::Result<Control> {
+fn text(table: &mlua::Table, key: &str, budget: &mut usize) -> mlua::Result<String> {
+    match table.raw_get::<Option<mlua::String>>(key)? {
+        Some(s) => bounded_string(&s, budget),
+        None => Ok(String::new()),
+    }
+}
+
+pub(super) fn control(
+    table: &mlua::Table,
+    depth: usize,
+    budget: &mut usize,
+) -> mlua::Result<Control> {
     if depth > MAX_DEPTH {
         return Err(mlua::Error::runtime("Component depth limit exceeded"));
     }
     let flag = |key: &str| table.raw_get::<Option<bool>>(key).map(|v| v == Some(true));
-    let kind = match text(table, "kind")?.as_str() {
-        "Button" => ControlKind::Button,
-        "CheckBox" => ControlKind::CheckBox,
-        "ComboBox" => ControlKind::ComboBox,
-        "Edit" => ControlKind::Edit,
-        "Form" => ControlKind::Form,
-        "GroupBox" => ControlKind::GroupBox,
-        "Label" => ControlKind::Label,
-        "ListBox" => ControlKind::ListBox,
-        "Memo" => ControlKind::Memo,
-        "ProgressBar" => ControlKind::ProgressBar,
-        "TrackBar" => ControlKind::TrackBar,
+    let kind = match table
+        .raw_get::<Option<mlua::String>>("kind")?
+        .map(|s| s.to_string_lossy())
+        .as_deref()
+    {
+        Some("Button") => ControlKind::Button,
+        Some("CheckBox") => ControlKind::CheckBox,
+        Some("ComboBox") => ControlKind::ComboBox,
+        Some("Edit") => ControlKind::Edit,
+        Some("Form") => ControlKind::Form,
+        Some("GroupBox") => ControlKind::GroupBox,
+        Some("Label") => ControlKind::Label,
+        Some("ListBox") => ControlKind::ListBox,
+        Some("Memo") => ControlKind::Memo,
+        Some("ProgressBar") => ControlKind::ProgressBar,
+        Some("TrackBar") => ControlKind::TrackBar,
         _ => ControlKind::Panel,
     };
     let list = |key: &str| table.raw_get::<Option<mlua::Table>>(key);
     let mut children = Vec::new();
     if let Some(rows) = list("children")? {
         for child in rows.sequence_values::<mlua::Table>() {
-            children.push(control(&child?, depth + 1)?);
+            children.push(control(&child?, depth + 1, budget)?);
         }
     }
     let mut items = Vec::new();
     if let Some(rows) = list("items")? {
         for item in rows.sequence_values::<mlua::String>() {
-            items.push(item?.to_string_lossy());
+            items.push(bounded_string(&item?, budget)?);
         }
     }
     Ok(Control {
         id: table.raw_get("id")?,
         kind,
-        text: text(table, "text")?,
+        text: text(table, "text", budget)?,
         rect: [
             pixels(table, "x")?,
             pixels(table, "y")?,
@@ -284,6 +313,7 @@ pub(super) fn control(table: &mlua::Table, depth: usize) -> mlua::Result<Control
         children,
         resizable: flag("resizable")?,
         on_top: flag("onTop")?,
+        minimized: flag("minimized")?,
         placed: if flag("placed")? {
             Some([pixels(table, "x")?, pixels(table, "y")?])
         } else {

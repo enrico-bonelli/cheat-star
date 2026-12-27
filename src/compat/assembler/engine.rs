@@ -173,6 +173,19 @@ pub trait AaBackend {
         self.write_bytes(patch.address, &patch.original)
     }
 
+    /// Rollback patch batch without consuming the user's write budget.
+    fn restore_code_patches(
+        &mut self,
+        patches: &[AaPatch],
+        guarded_ranges: &[(u64, u64)],
+    ) -> Result<()> {
+        self.apply_code_patches(patches, guarded_ranges)
+    }
+
+    /// Publish newly registered/unregistered symbols before trailing `luacall`
+    /// commands run so they can see symbols created by the same script.
+    fn publish_symbols(&mut self, _result: &AaResult) {}
+
     /// Evaluate an embedded `{$lua}` block and optionally return AA text to
     /// splice directly into the assembly stream.
     fn eval_lua(
@@ -898,6 +911,9 @@ struct CompiledPlan {
     shared: BTreeSet<String>,
     /// Addresses of `createthread`, in script order.
     threads: Vec<u64>,
+    /// Deferred `luacall(...)` commands, syntax-checked during compilation and
+    /// executed only after validation, asserts, patches, and symbol registration.
+    lua_calls: Vec<(usize, String)>,
 }
 
 fn parse_alloc_size(text: &str) -> Result<usize> {
@@ -998,8 +1014,27 @@ fn compile_plan_inner(
 ) -> Result<CompiledPlan> {
     let bitness = backend.bitness()?;
     let mut lines = pass1_preprocess(script, enable, backend)?;
-    for line in &mut lines {
-        if line.text.contains(':') {
+    if !dry_run {
+        for line in &mut lines {
+            if !line.text.contains(':') {
+                continue;
+            }
+            let trimmed = line.text.trim();
+            // Never rewrite Lua method calls (`obj:method()`) or quoted byte
+            // string literals (`db "A:B",0`) as Mono method addresses.
+            if split_directive(trimmed).is_some_and(|(op, _)| op.eq_ignore_ascii_case("luacall")) {
+                continue;
+            }
+            let head = trimmed
+                .split_once(|c: char| c.is_ascii_whitespace())
+                .map_or(trimmed, |(h, _)| h);
+            if matches!(
+                head.to_ascii_lowercase().as_str(),
+                "db" | "dw" | "dd" | "dq"
+            ) && trimmed.contains('"')
+            {
+                continue;
+            }
             let expanded = backend.expand_names(&line.text);
             line.text = expanded.with_context(|| format!("Line {}", line.line))?;
         }
@@ -1016,6 +1051,7 @@ fn compile_plan_inner(
     let mut shared: BTreeSet<String> = BTreeSet::new();
     let mut asserts: Vec<AssertCheck> = Vec::new();
     let mut thread_lines: Vec<(usize, String)> = Vec::new();
+    let mut lua_calls: Vec<(usize, String)> = Vec::new();
     let mut blocks: Vec<OriginBlock> = Vec::new();
 
     for entry in lines {
@@ -1023,13 +1059,15 @@ fn compile_plan_inner(
         let line_no = entry.line;
         let mut text = entry.text.as_str().trim();
 
-        // Before labels: a Lua command may contain colons.
+        // Before labels: a Lua command may contain colons. Syntax-check now and
+        // execute only after asserts, validation, and patches succeed.
         if let Some((op, command)) = split_directive(text)
             && op.eq_ignore_ascii_case("luacall")
         {
             backend
-                .call_lua(command, line_no, !dry_run)
+                .call_lua(command, line_no, false)
                 .with_context(|| format!("Line {line_no}: luacall"))?;
+            lua_calls.push((line_no, command.to_owned()));
             continue;
         }
 
@@ -1573,6 +1611,7 @@ fn compile_plan_inner(
         pending_deallocs,
         shared,
         threads,
+        lua_calls,
     })
 }
 
@@ -1815,7 +1854,7 @@ fn undo_enable(
         .iter()
         .map(|p| (p.address, p.address.saturating_add(p.bytes.len() as u64)))
         .collect();
-    if let Err(err) = backend.apply_code_patches(&restore, &guarded) {
+    if let Err(err) = backend.restore_code_patches(&restore, &guarded) {
         // The hooks still lead into the caves, so those must stay.
         return cause.context(format!("The script is still active, undo failed: {err:#}"));
     }
@@ -1838,11 +1877,13 @@ pub fn run_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) ->
         pending_deallocs,
         shared,
         threads,
+        lua_calls,
     } = compiled;
     if !enable {
         limit_to_hooks(backend, &mut result.patches);
     }
 
+    let mut applied_target_patches = Vec::new();
     let apply_outcome: Result<()> = (|| {
         if !result.patches.is_empty() {
             ensure!(backend.is_writable(), AccessError::ReadOnly);
@@ -1887,7 +1928,7 @@ pub fn run_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) ->
                 if enable {
                     backend.record_hooks(&target_patches);
                 } else {
-                    backend.forget_hooks(&target_patches);
+                    applied_target_patches = target_patches;
                 }
             }
         }
@@ -1901,6 +1942,16 @@ pub fn run_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) ->
         return Err(err);
     }
 
+    let record_caves = |backend: &mut dyn AaBackend| {
+        for (name, addr, size) in &newly_allocated {
+            if shared.contains(name) {
+                backend.record_shared_allocation(name, *addr, *size);
+            } else {
+                backend.record_named_allocation(name, *addr, *size);
+            }
+        }
+    };
+
     // 3. Start threads once all their code is in place. Until one runs, the
     // whole script can still be undone.
     for (index, &address) in threads.iter().enumerate() {
@@ -1909,25 +1960,38 @@ pub fn run_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) ->
             .with_context(|| format!("createThread at {address:X}"));
         let Err(err) = started else { continue };
         if index > 0 || !enable {
+            // Keep ownership records for any caves already allocated so a later
+            // `[DISABLE]` can still free them.
+            record_caves(backend);
             return Err(err);
         }
         return Err(undo_enable(backend, &result.patches, &newly_allocated, err));
     }
 
     // 4. Record newly allocated caves on the backend so a future [DISABLE] can free them.
-    for (name, addr, size) in &newly_allocated {
-        if shared.contains(name) {
-            backend.record_shared_allocation(name, *addr, *size);
-        } else {
-            backend.record_named_allocation(name, *addr, *size);
-        }
-    }
+    record_caves(backend);
 
-    // 5. Execute dealloc() AFTER hook bytes have been restored.
+    // 5. Execute dealloc() AFTER hook bytes have been restored, and only forget
+    // hook lengths once deallocation succeeds so a retry after `Busy` still
+    // clamps `[DISABLE]` patches via `limit_to_hooks`.
     for (name, addr, size) in pending_deallocs {
         backend.deallocate(addr, size)?;
         backend.remove_named_allocation(&name);
         result.deallocated.push(name);
+    }
+    if !enable && !applied_target_patches.is_empty() {
+        backend.forget_hooks(&applied_target_patches);
+    }
+
+    // 6. Execute deferred `luacall(...)` commands after all patches, caves,
+    // threads, and registered symbols are in place.
+    if !lua_calls.is_empty() {
+        backend.publish_symbols(&result);
+        for (line_no, command) in lua_calls {
+            backend
+                .call_lua(&command, line_no, true)
+                .with_context(|| format!("Line {line_no}: luacall"))?;
+        }
     }
 
     Ok(result)

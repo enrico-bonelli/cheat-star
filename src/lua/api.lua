@@ -1387,13 +1387,16 @@ if host.persistentLive then
       scope.failure, scope.failure_err = nil, nil
       local list, texts = {}, {}
       for index, row in pairs(shown) do
-        if row.OnGetDisplayValue and rows[index+1] == row then list[#list+1] = index
+        -- Check `rows[index+1] == row` first: deleted rows carry a throwing
+        -- metatable that raises on any field read.
+        if rows[index+1] == row and row.OnGetDisplayValue then list[#list+1] = index
         else shown[index] = nil end
       end
       for _, index in ipairs(list) do
         local row = rows[index+1]
         local callback = row and row.OnGetDisplayValue
         if callback then
+          scope.failure, scope.failure_err = nil, nil
           local usual = '<script>'
           if not row.Script then
             local ok, value = pcall(readValue, index, row)
@@ -1404,8 +1407,9 @@ if host.persistentLive then
             return use and text
           end, nil, 'OnGetDisplayValue')
           host.check(not ok and text)
+          scope.failure, scope.failure_err = nil, nil
           if ok and (type(text) == 'string' or type(text) == 'number') then
-            texts[index] = tostring(text)
+            texts[index] = tostring(text):sub(1, 1024)
           end
         end
       end

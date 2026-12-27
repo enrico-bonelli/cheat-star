@@ -4,7 +4,7 @@ use cheat_star::lua::{Control, ControlKind, FormAction, FormHost};
 use eframe::egui::{
     self, Align, Button, Checkbox, Color32, Context, FontId, Id, Layout, Pos2, ProgressBar, Rect,
     Response, RichText, ScrollArea, Sense, Slider, Stroke, StrokeKind, TextEdit, Ui, UiBuilder,
-    Vec2, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, pos2, vec2,
+    Vec2, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId, WindowLevel, pos2, vec2,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -78,6 +78,7 @@ struct Window {
     hovered: BTreeSet<u64>,
     revision: Option<u64>,
     raised: u64,
+    minimized: bool,
     /// Size asked from the window manager.
     size: Vec2,
     /// Size the script knows.
@@ -95,6 +96,7 @@ impl Window {
             hovered: BTreeSet::new(),
             revision: None,
             raised: form.raised,
+            minimized: false,
             size,
             known: size,
             settle: None,
@@ -112,15 +114,18 @@ impl Window {
         if let Some([x, y]) = form.placed {
             self.position = Some(pos2(x, y));
         }
+        let level = if form.on_top {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        };
         let mut builder = ViewportBuilder::default()
             .with_title(form.text.clone())
             .with_inner_size(self.size)
-            .with_resizable(form.resizable);
+            .with_resizable(form.resizable)
+            .with_window_level(level);
         if let Some(position) = self.position {
             builder = builder.with_position(position);
-        }
-        if form.on_top {
-            builder = builder.with_always_on_top();
         }
         builder
     }
@@ -139,6 +144,12 @@ impl Window {
                 self.raised = form.raised;
                 ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
             }
+            if form.minimized != self.minimized {
+                self.minimized = form.minimized;
+                if form.minimized {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+                }
+            }
         }
         let area = if native {
             ui.max_rect()
@@ -152,6 +163,7 @@ impl Window {
                 self.settle = None;
             } else if self.settle.is_none_or(|limit| Instant::now() >= limit) {
                 self.settle = None;
+                self.size = size;
                 self.known = size;
                 self.post(form.id, FormAction::Resize(size.x, size.y));
             } else {

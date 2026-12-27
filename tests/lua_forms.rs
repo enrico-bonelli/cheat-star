@@ -221,3 +221,40 @@ fn a_faulty_script_cannot_flood_the_desktop_with_windows() {
     let shown = desktop.wait("shown", |f| !f.is_empty());
     assert_eq!(shown.len(), 32);
 }
+
+#[test]
+fn autonomous_timer_and_faulty_destroy_keep_windows_consistent() {
+    let desktop = Desktop::start(
+        r#"
+local f = createForm(false)
+f.Caption = 'from timer'
+local t = createTrackBar(f)
+t.Position = ''
+local timer = createTimer(nil)
+timer.Interval = 15
+timer.OnTimer = function(self)
+  self.Enabled = false
+  f.show()
+end
+local doomed = createForm(true)
+doomed.Caption = 'doomed'
+doomed.OnDestroy = function() error('boom on destroy') end
+local btn = createButton(doomed)
+btn.OnClick = function() doomed.destroy() end
+"#,
+    );
+    desktop
+        .vm
+        .enable_auto_timers(Duration::from_millis(15), || {})
+        .unwrap();
+    let shown = desktop.wait("timer showed form", |f| {
+        f.iter().any(|w| w.text == "from timer") && f.iter().any(|w| w.text == "doomed")
+    });
+    let doomed = shown.iter().find(|w| w.text == "doomed").unwrap();
+    let btn = find(std::slice::from_ref(doomed), ControlKind::Button).id;
+    desktop.forms.post(btn, FormAction::Click);
+    // Even though OnDestroy raised, the destroyed form must disappear.
+    desktop.wait("doomed removed", |f| {
+        f.len() == 1 && f[0].text == "from timer"
+    });
+}

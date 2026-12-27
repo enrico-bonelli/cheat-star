@@ -201,17 +201,27 @@ local function destroy(object)
   if not s then return end
   if s.builtin then error('Cannot destroy a main form component', 2) end
   while #s.owned > 0 do destroy(s.owned[#s.owned]) end
-  if s.props.OnDestroy and not s.active.OnDestroy then s.fire('OnDestroy') end
-  if not live[object] then return end
-  for timer in pairs(s.timers) do timer.destroy() end
-  if s.items then pcall(s.items.destroy) end
-  if s.lines then pcall(s.lines.destroy) end
-  if s.owner then detach(state(s.owner).owned, object) end
-  if s.parent then detach(state(s.parent).children, object) end
-  for _, child in ipairs(s.children) do state(child).parent = nil end
-  live[object], byId[s.id] = nil, nil
-  if host.persistentLive then stats.components = stats.components-1 end
-  touch()
+  local destroyOk, destroyErr = true, nil
+  if s.props.OnDestroy and not s.active.OnDestroy then
+    destroyOk, destroyErr = pcall(s.fire, 'OnDestroy')
+  end
+  if live[object] then
+    -- Clean up any children created during OnDestroy, stop timers, and unlink
+    -- even if OnDestroy raised an error, so no zombie window or timer leaks.
+    while #s.owned > 0 do pcall(destroy, s.owned[#s.owned]) end
+    for timer in pairs(s.timers) do pcall(timer.destroy) end
+    if s.items then pcall(s.items.destroy) end
+    if s.lines then pcall(s.lines.destroy) end
+    if s.owner and live[s.owner] then detach(live[s.owner].owned, object) end
+    if s.parent and live[s.parent] then detach(live[s.parent].children, object) end
+    for _, child in ipairs(s.children) do
+      if live[child] then live[child].parent = nil end
+    end
+    live[object], byId[s.id] = nil, nil
+    if host.persistentLive then stats.components = stats.components-1 end
+    touch()
+  end
+  if not destroyOk then error(destroyErr, 0) end
 end
 local function parent(object, target)
   local s = state(object)
@@ -413,7 +423,11 @@ local function component(kind, owner, visible, builtin)
   methods.BringToFront = methods.bringToFront
   methods.centerScreen = function() object.Position=api.poScreenCenter end
   methods.close = function()
-    local action = event(object,'OnClose')
+    local ok, action = pcall(event, object, 'OnClose')
+    if not ok then
+      if live[object] then object.Visible = false end
+      error(action, 0)
+    end
     if not live[object] or action==api.caNone then return end
     if action==api.caFree then destroy(object)
     elseif action==api.caMinimize then object.WindowState='wsMinimized'
@@ -498,7 +512,9 @@ local function snapshot(object, s, depth)
   arrange(s)
   local entry = kind=='Edit' or kind=='Memo' or kind=='ComboBox'
   local view = {
-    id=s.id, kind=kind, x=p.Left, y=p.Top, w=extent(s,'Width'), h=extent(s,'Height'),
+    id=s.id, kind=kind,
+    x=tonumber(p.Left) or 0, y=tonumber(p.Top) or 0,
+    w=tonumber(extent(s,'Width')) or 0, h=tonumber(extent(s,'Height')) or 0,
     text=tostring((entry and object.Text or not entry and p.Caption) or ''),
     color=p.Color, fontColor=inherited(s,'Color'), fontSize=fontSize(s),
     bold=style(s,'fsbold',1), italic=style(s,'fsitalic',2), underline=style(s,'fsunderline',4),
@@ -507,10 +523,11 @@ local function snapshot(object, s, depth)
     centered=is(p.Alignment,'taCenter') or kind=='Panel' and p.Alignment==nil,
     border=kind=='GroupBox' or kind=='Panel' and not is(p.BevelOuter,'bvNone'),
     clickable=p.OnClick ~= nil, hover=(p.OnMouseEnter or p.OnMouseLeave) ~= nil,
-    checked=p.Checked==true or p.State==1, min=p.Min, max=p.Max,
+    checked=p.Checked==true or p.State==1,
+    min=tonumber(p.Min) or 0, max=tonumber(p.Max) or 0,
     children={},
   }
-  if kind=='ProgressBar' or kind=='TrackBar' then view.position = p.Position end
+  if kind=='ProgressBar' or kind=='TrackBar' then view.position = tonumber(p.Position) or 0 end
   if s.items then
     view.items, view.selected = {}, math.tointeger(p.ItemIndex)
     for i=0,math.min(s.items.Count,4096)-1 do view.items[i+1] = tostring(s.items[i]) end
@@ -518,6 +535,7 @@ local function snapshot(object, s, depth)
   if kind=='Form' then
     view.resizable = p.BorderStyle==nil or is(p.BorderStyle,'bsSizeable') or is(p.BorderStyle,'bsSizeToolWin')
     view.onTop = is(p.FormStyle,'fsStayOnTop')
+    view.minimized = p.WindowState=='wsMinimized'
     view.placed = (s.set.Left or s.set.Top) and (p.Position==nil or is(p.Position,'poDesigned')) or false
     view.sizeRevision, view.raised = s.sizeRevision, s.raised
   end
@@ -543,7 +561,6 @@ function forms.publish()
     if list and list.Text ~= s.shownText then s.shownText = list.Text touch() end
   end
   if not dirty then return end
-  dirty = false
   local list = {}
   for object, s in pairs(live) do
     if s.kind=='Form' and not s.builtin and s.props.Visible then
@@ -554,6 +571,7 @@ function forms.publish()
   local excess = #list > MAX_WINDOWS
   for i=#list,MAX_WINDOWS+1,-1 do list[i] = nil end
   host.publishForms(list)
+  dirty = false
   if excess then error('Only the first '..MAX_WINDOWS..' windows are shown', 0) end
 end
 local function deliver(object, s, name, value, extra)
@@ -579,7 +597,10 @@ local function deliver(object, s, name, value, extra)
       if live[object] and not s.active.OnClick then s.fire('OnClick') end
     elseif name=='select' then
       object.ItemIndex = value
-      if s.kind=='ComboBox' then p.Text = tostring(s.items[value]) end
+      if s.kind=='ComboBox' then
+        local picked = s.items[value]
+        if picked ~= nil then p.Text = tostring(picked) end
+      end
       s.fire(s.kind=='ComboBox' and 'OnChange' or 'OnSelectionChange')
       if live[object] and s.kind=='ListBox' and not s.active.OnClick then s.fire('OnClick') end
     elseif name=='slide' then
@@ -604,7 +625,8 @@ function forms.service()
       end
     end
   end
-  forms.publish()
+  local ok, err = pcall(forms.publish)
+  if not ok then errors[#errors+1] = 'Window error: '..tostring(err) end
   return errors
 end
 return api, timerOwner, finish, forms

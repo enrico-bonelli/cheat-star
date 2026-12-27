@@ -494,6 +494,7 @@ impl App {
                 doc.watches.rekey(&old_keys, &doc.table);
                 doc.scripts.rekey(&old_keys, &doc.table);
                 doc.rekey_batch(&old_keys);
+                doc.rekey_repair(&old_keys);
                 self.error = None;
             }
             Err(err) => {
@@ -937,6 +938,7 @@ impl App {
                     && doc.hotkey_dialog.is_none()
                     && doc.batch_edit.is_none()
                     && doc.report.is_none()
+                    && doc.repair.is_none()
                     && !doc.scripts.modal_open()
             });
         if active && self.home.is_none() && self.scanner.busy() {
@@ -1318,6 +1320,7 @@ impl App {
                 doc.dialog.is_none()
                     && doc.script_dialog.is_none()
                     && doc.report.is_none()
+                    && doc.repair.is_none()
                     && !doc.scripts.modal_open()
             })
             && self.scanner.session.is_some()
@@ -1336,6 +1339,7 @@ impl App {
                 doc.dialog.is_none()
                     && doc.script_dialog.is_none()
                     && doc.report.is_none()
+                    && doc.repair.is_none()
                     && !doc.scripts.modal_open()
             })
             && let Some(session) = self.scanner.session.as_ref()
@@ -1363,6 +1367,7 @@ impl App {
                     && doc.script_dialog.is_none()
                     && doc.batch_edit.is_none()
                     && doc.report.is_none()
+                    && doc.repair.is_none()
                     && !doc.scripts.modal_open()
             })
             && let Some(session) = self.scanner.session.as_ref()

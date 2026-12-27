@@ -3,7 +3,7 @@
 //! A table says nothing about the data around such a place. The chain itself is
 //! the evidence: from a wrong start, following several pointers almost never
 //! ends in writable memory. This needs the running game.
-use super::{Certainty, Layout, Move, Outcome, Program, mentions};
+use super::{Certainty, Layout, Move, Outcome, Program, Reader, mentions, resolve_address_expr};
 use crate::{Table, scan::Kind};
 use anyhow::Result;
 use std::{
@@ -16,6 +16,8 @@ const REACH: [u64; 3] = [0x1000, 0x4000, 0x10000];
 /// Chains this long confirm themselves when only one start works.
 const CONVINCING: usize = 3;
 const PAGE: u64 = 4096;
+/// Bound speculative page caching (~64 MiB) on large multi-GiB games.
+const MAX_CACHED_PAGES: usize = 16_384;
 
 /// The result for one value of a table.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -54,6 +56,9 @@ impl Pages<'_> {
         for at in address..address.checked_add(len as u64)? {
             let page = at & !(PAGE - 1);
             if !self.pages.contains_key(&page) {
+                if self.pages.len() >= MAX_CACHED_PAGES {
+                    self.pages.clear();
+                }
                 let mapped = self.range(page).is_some();
                 let bytes = mapped
                     .then(|| self.program.read(page, PAGE as usize).ok())
@@ -123,7 +128,11 @@ pub(super) fn repair(
             },
         );
         let offsets = plan.pointer_offsets();
-        if !offsets.is_empty() {
+        // Skip compound base expressions such as `game.exe+3000+10`, where
+        // rewriting only the first hex token would double-apply the trailing addend.
+        let resolved_base =
+            resolve_address_expr(&entry.address.value, &BTreeMap::new(), &Reader(layout)).ok();
+        if !offsets.is_empty() && resolved_base == Some(mention.address) {
             chains.push(Chain {
                 entry: index,
                 start: mention.address,
@@ -168,10 +177,16 @@ pub(super) fn repair(
                 let high = chain.start.saturating_add(distance).min(span.end);
                 // Pointers in a module are aligned like the old one.
                 let first = low + (chain.start.wrapping_sub(low)) % step;
-                found = (first..high)
-                    .step_by(step as usize)
-                    .filter(|&start| reach(start).is_some())
-                    .collect();
+                let mut hits = Vec::new();
+                for (checked, start) in (first..high).step_by(step as usize).enumerate() {
+                    if checked % 256 == 0 {
+                        program.check_progress()?;
+                    }
+                    if reach(start).is_some() {
+                        hits.push(start);
+                    }
+                }
+                found = hits;
                 if !found.is_empty() {
                     break;
                 }
@@ -359,5 +374,17 @@ mod tests {
         assert_eq!((menu.outcome, menu.address), (Outcome::Missing, None));
         // Without a pointer nothing tells right from wrong.
         assert_eq!(one(&CHAIN, &[]).outcome, Outcome::Unknown);
+    }
+
+    #[test]
+    fn compound_base_offset_is_not_corrupted() {
+        let mut memory = CHAIN.to_vec();
+        memory.push((0x40_3010, 0x100_0000));
+        let game = game(&memory);
+        let tbl = table(&entry(0, "game.exe+3000+10", &["C", "4", "8"]));
+        let report = repair_table(&game, &tbl).unwrap();
+        assert_eq!(report.values.len(), 1);
+        assert_eq!(report.values[0].outcome, Outcome::Unknown);
+        assert!(report.values[0].address.is_none());
     }
 }

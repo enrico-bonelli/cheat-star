@@ -348,6 +348,7 @@ impl Drop for LuaCallGuard<'_> {
 struct PreparedSymbols {
     remove: std::collections::BTreeSet<String>,
     info: mlua::Table,
+    published: bool,
 }
 
 impl LuaAaBackend<'_, '_> {
@@ -385,25 +386,35 @@ impl LuaAaBackend<'_, '_> {
         Ok(allocs)
     }
 
-    fn publish(&mut self, result: AaResult) -> mlua::Table {
-        // All fallible validation and Lua table construction precedes the writes.
-        let PreparedSymbols { remove, info } = self.prepared.take().expect("preflighted AA batch");
+    fn publish_into_state(&mut self, result: &AaResult) {
+        let Some(prep) = self.prepared.as_mut() else {
+            return;
+        };
+        if prep.published {
+            return;
+        }
+        prep.published = true;
         let mut state = self.offline.borrow_mut();
         let mut names = self.names.borrow_mut();
         let mut owners = self.owners.borrow_mut();
-        for key in remove {
+        for key in std::mem::take(&mut prep.remove) {
             state.exports.remove(&key);
             owners.remove(&key);
             if state.symbols.remove(&key).is_some() {
                 names.register(&key, None);
             }
         }
-        for (key, addr) in result.registered {
-            state.symbols.insert(key.clone(), addr);
-            owners.insert(key.clone(), info.clone());
-            names.register(&key, Some(result.spellings[&key].clone()));
+        for (key, addr) in &result.registered {
+            state.symbols.insert(key.clone(), *addr);
+            owners.insert(key.clone(), prep.info.clone());
+            names.register(key, Some(result.spellings[key].clone()));
         }
-        info
+    }
+
+    fn publish(&mut self, result: AaResult) -> mlua::Table {
+        // All fallible validation and Lua table construction precedes the writes.
+        self.publish_into_state(&result);
+        self.prepared.take().expect("preflighted AA batch").info
     }
 }
 
@@ -522,7 +533,11 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
             info.raw_set("allocs", allocs_tbl)?;
             info.raw_set("exceptionlist", self.lua.create_table()?)?;
             info.raw_set("registeredsymbols", registered)?;
-            self.prepared = Some(PreparedSymbols { remove, info });
+            self.prepared = Some(PreparedSymbols {
+                remove,
+                info,
+                published: false,
+            });
         }
         Ok(())
     }
@@ -732,6 +747,37 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
         }
     }
 
+    fn restore_code_patches(
+        &mut self,
+        patches: &[crate::compat::AaPatch],
+        guarded_ranges: &[(u64, u64)],
+    ) -> Result<()> {
+        if patches.is_empty() {
+            return Ok(());
+        }
+        if !self.memory.has_code_patch_policy() {
+            for p in patches {
+                self.restore(p)?;
+            }
+            return Ok(());
+        }
+        let guarded: Vec<crate::scan::GuardedPatch> = patches
+            .iter()
+            .map(|p| crate::scan::GuardedPatch {
+                address: p.address,
+                expected: Some(p.original.clone()),
+                bytes: p.bytes.clone(),
+            })
+            .collect();
+        self.memory.guarded_code_patch(&guarded, guarded_ranges)?;
+        self.names.borrow_mut().invalidate();
+        Ok(())
+    }
+
+    fn publish_symbols(&mut self, result: &AaResult) {
+        self.publish_into_state(result);
+    }
+
     fn call_lua(&mut self, command: &str, line: usize, run: bool) -> Result<()> {
         self.check_progress()?;
         let block = Block {
@@ -847,7 +893,7 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
         match self.memory {
             Backend::Live {
                 session, policy, ..
-            } if self.writable => session.expand_mono_names(line, *policy),
+            } if self.writable && !self.syntaxcheck => session.expand_mono_names(line, *policy),
             _ => Ok(line.to_owned()),
         }
     }

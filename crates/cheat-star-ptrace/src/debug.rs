@@ -471,13 +471,63 @@ mod imp {
         }
 
         // Phase 3: Clear DR0..DR(n-1)/DR6/DR7 and detach every stopped thread.
-        for (tid, mut info) in ready {
-            if let Err(e) =
-                clear_dr(tid, slot_count).and_then(|()| discard_queued_hits(tid, &mut info))
+        // A thread that hits `PTRACE_EVENT_CLONE` while draining a queued hit
+        // appends its child here so no auto-attached thread is left behind.
+        let mut detach_queue: std::collections::VecDeque<(u32, TrackedTid)> = ready.into();
+        while let Some((tid, mut info)) = detach_queue.pop_front() {
+            let mut late_clones = Vec::new();
+            let drained = clear_dr(tid, slot_count).and_then(|()| {
+                discard_queued_hits(tid, &mut info, active_mask, &mut late_clones, &mut seen)
+            });
+            for (child_tid, child_info) in late_clones {
+                match await_stop(child_tid, STOP_TIMEOUT) {
+                    Ok(st) => {
+                        let mut cinfo = child_info;
+                        cinfo.stopped = true;
+                        let mut unused = Vec::new();
+                        inspect_shutdown_stop(
+                            child_tid,
+                            st,
+                            active_mask,
+                            &mut cinfo,
+                            &mut unused,
+                            &mut seen,
+                        );
+                        detach_queue.push_back((child_tid, cinfo));
+                    }
+                    Err(PtraceError::ProcessExited) => {}
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if let Err(e) = drained
                 && !matches!(e, PtraceError::ProcessExited)
-                && first_err.is_none()
             {
-                first_err = Some(e);
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                // If `discard_queued_hits` resumed the thread and timed out
+                // (e.g. `SIGTRAP` is blocked in the thread's signal mask),
+                // re-stop it before detaching so `PTRACE_DETACH` does not fail
+                // with `ESRCH` and leave the thread seized.
+                if !info.stopped {
+                    let _ = ptrace_interrupt(tid);
+                    if let Ok(st) = await_stop(tid, STOP_TIMEOUT) {
+                        info.stopped = true;
+                        let mut unused = Vec::new();
+                        inspect_shutdown_stop(
+                            tid,
+                            st,
+                            active_mask,
+                            &mut info,
+                            &mut unused,
+                            &mut seen,
+                        );
+                    }
+                }
             }
             if let Err(e) = ptrace_detach(tid, info.pending_signal)
                 && !matches!(e, PtraceError::ProcessExited)
@@ -500,19 +550,31 @@ mod imp {
     /// signals. A hit just before such a stop is therefore still queued, and
     /// would kill the game once nobody traces it. The thread takes the signal
     /// before it runs any more of its own code.
-    fn discard_queued_hits(tid: u32, info: &mut TrackedTid) -> Result<(), PtraceError> {
-        while hardware_trap_queued(tid)? {
+    fn discard_queued_hits(
+        tid: u32,
+        info: &mut TrackedTid,
+        active_mask: u64,
+        newly_cloned: &mut Vec<(u32, TrackedTid)>,
+        seen: &mut HashSet<u32>,
+    ) -> Result<(), PtraceError> {
+        const MAX_DRAIN_STEPS: usize = 16;
+        for _ in 0..MAX_DRAIN_STEPS {
+            if !hardware_trap_queued(tid)? {
+                return Ok(());
+            }
             // On detach the kernel itself puts the thread back into a
             // group-stop, unless SIGCONT ended it in the meantime.
             if std::mem::take(&mut info.group_stopped) {
                 info.pending_signal = 0;
             }
+            info.stopped = false;
             ptrace_cont(tid, 0)?;
             let status = await_stop(tid, STOP_TIMEOUT)?;
-            let signal = pending_delivery_signal(status);
-            info.group_stopped = (status >> 16) & 0xffff == libc::PTRACE_EVENT_STOP && signal != 0;
-            if signal != 0 && !stopped_by_hardware_trap(tid)? {
-                info.pending_signal = signal;
+            info.stopped = true;
+            let prev_signal = info.pending_signal;
+            inspect_shutdown_stop(tid, status, active_mask, info, newly_cloned, seen);
+            if info.pending_signal == 0 && prev_signal != 0 {
+                info.pending_signal = prev_signal;
             }
         }
         Ok(())
