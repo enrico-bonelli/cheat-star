@@ -3,11 +3,16 @@
 use anyhow::{Context, Result, ensure};
 use cheat_star::{
     Table,
-    compat::{check_aa_script_image, check_aa_script_session, run_aa_script_session},
+    compat::{
+        InjectionKind, InjectionTemplateOptions, check_aa_script_image, check_aa_script_session,
+        generate_injection_template_image, generate_injection_template_session,
+        run_aa_script_session,
+    },
     scan::{
-        AccessError, AccessMode, AccessWatcher, Filter, Freezer, Kind, Launched, Matches,
-        MemoryImage, PointerPath, PointerScanOptions, PointerScanResult, Process, Progress,
-        RemoteProt, Request, Session, Snapshot, WatchAccess, WritePolicy, assemble_line,
+        AccessError, AccessMode, AccessWatcher, CommonalityOptions, Filter, Freezer,
+        InstructionAddressWatcher, Kind, Launched, Matches, MemoryImage, PointerPath,
+        PointerScanOptions, PointerScanResult, Process, Progress, RemoteProt, Request, Session,
+        Snapshot, WatchAccess, WritePolicy, assemble_line,
     },
 };
 use serde::Deserialize;
@@ -134,6 +139,15 @@ enum Command {
         #[serde(default)]
         allow_code_patch: Option<bool>,
     },
+    InjectionTemplate {
+        address: u64,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        symbol: Option<String>,
+        #[serde(default)]
+        alloc_size: Option<usize>,
+    },
     Alloc {
         size: usize,
         #[serde(default)]
@@ -160,6 +174,29 @@ enum Command {
     },
     WatchHits,
     WatchStop,
+    WatchInstructionStart {
+        address: u64,
+    },
+    WatchInstructionHits,
+    WatchInstructionStop,
+    CommonalityScan {
+        group1: Vec<u64>,
+        group2: Vec<u64>,
+        #[serde(default)]
+        source: Option<String>,
+        #[serde(default)]
+        start_offset: Option<i64>,
+        #[serde(default)]
+        size: Option<usize>,
+        #[serde(default)]
+        follow_pointers: Option<bool>,
+        #[serde(default)]
+        sub_size: Option<usize>,
+        #[serde(default)]
+        include_disjoint: Option<bool>,
+        #[serde(default)]
+        max_results: Option<usize>,
+    },
     AobModule {
         module: String,
         pattern: String,
@@ -227,6 +264,7 @@ struct State {
     target: Option<Target>,
     freezer: Option<Freezer>,
     watcher: Option<AccessWatcher>,
+    insn_watcher: Option<InstructionAddressWatcher>,
     table: Option<Table>,
     snapshot: Option<Snapshot>,
     matches: Option<Matches>,
@@ -238,6 +276,9 @@ impl Drop for State {
     fn drop(&mut self) {
         if let Some(mut watcher) = self.watcher.take() {
             let _ = watcher.stop();
+        }
+        if let Some(mut insn_watcher) = self.insn_watcher.take() {
+            let _ = insn_watcher.stop();
         }
         if let Some(freezer) = self.freezer.take() {
             freezer.stop();
@@ -284,6 +325,9 @@ impl State {
     fn reset(&mut self, target: Option<Target>) -> Result<()> {
         if let Some(mut watcher) = self.watcher.take() {
             let _ = watcher.stop();
+        }
+        if let Some(mut insn_watcher) = self.insn_watcher.take() {
+            let _ = insn_watcher.stop();
         }
         if let Some(Target::Linux {
             launched: Some(child),
@@ -649,9 +693,9 @@ impl State {
                         .into());
                     }
                 };
-                if self.watcher.is_some() {
+                if self.watcher.is_some() || self.insn_watcher.is_some() {
                     return Err(AccessError::Busy(
-                        "A hardware watchpoint is already active; stop it first with watch_stop"
+                        "A hardware watchpoint is already active; stop it first with watch_stop or watch_instruction_stop"
                             .into(),
                     )
                     .into());
@@ -677,6 +721,116 @@ impl State {
                 let stop_res = watcher.stop();
                 let report = watcher.hits();
                 stop_res?;
+                return Ok(serde_json::to_value(report)?);
+            }
+            WatchInstructionStart { address } => {
+                let session = match self.target.as_ref().context("Disconnected")? {
+                    Target::Linux { session, .. } => session.clone(),
+                    Target::Image(_) => {
+                        return Err(AccessError::Unsupported(
+                            "Hardware watchpoints require a live Linux session".into(),
+                        )
+                        .into());
+                    }
+                };
+                if self.watcher.is_some() || self.insn_watcher.is_some() {
+                    return Err(AccessError::Busy(
+                        "A hardware watchpoint is already active; stop it first with watch_stop or watch_instruction_stop"
+                            .into(),
+                    )
+                    .into());
+                }
+                let watcher = session.watch_instruction_addresses(address)?;
+                let report = watcher.hits();
+                self.insn_watcher = Some(watcher);
+                return Ok(serde_json::to_value(report)?);
+            }
+            WatchInstructionHits => {
+                let watcher = self
+                    .insn_watcher
+                    .as_ref()
+                    .context("No active instruction address watchpoint")?;
+                return Ok(serde_json::to_value(watcher.hits())?);
+            }
+            WatchInstructionStop => {
+                let mut watcher = self
+                    .insn_watcher
+                    .take()
+                    .context("No active instruction address watchpoint")?;
+                let stop_res = watcher.stop();
+                let report = watcher.hits();
+                stop_res?;
+                return Ok(serde_json::to_value(report)?);
+            }
+            InjectionTemplate {
+                address,
+                kind,
+                symbol,
+                alloc_size,
+            } => {
+                let mut opts = InjectionTemplateOptions::default();
+                if let Some(k) = kind {
+                    opts.kind = InjectionKind::parse(&k)?;
+                }
+                if let Some(sym) = symbol {
+                    opts.symbol = sym;
+                }
+                if let Some(sz) = alloc_size {
+                    opts.alloc_size = sz;
+                }
+                let tpl = match target()? {
+                    Target::Linux { session, .. } => {
+                        generate_injection_template_session(session, address, &opts)?
+                    }
+                    Target::Image(img) => generate_injection_template_image(img, address, &opts)?,
+                };
+                return Ok(serde_json::to_value(tpl)?);
+            }
+            CommonalityScan {
+                group1,
+                group2,
+                source,
+                start_offset,
+                size,
+                follow_pointers,
+                sub_size,
+                include_disjoint,
+                max_results,
+            } => {
+                let session = match self.target.as_ref().context("Disconnected")? {
+                    Target::Linux { session, .. } => session.clone(),
+                    Target::Image(_) => {
+                        return Err(AccessError::Unsupported(
+                            "Commonality scan requires a live Linux session".into(),
+                        )
+                        .into());
+                    }
+                };
+                let mut opts = CommonalityOptions::default();
+                if let Some(v) = start_offset {
+                    opts.start_offset = v;
+                }
+                if let Some(v) = size {
+                    opts.size = v;
+                }
+                if let Some(v) = follow_pointers {
+                    opts.follow_pointers = v;
+                }
+                if let Some(v) = sub_size {
+                    opts.sub_size = v;
+                }
+                if let Some(v) = include_disjoint {
+                    opts.include_disjoint = v;
+                }
+                if let Some(v) = max_results {
+                    opts.max_results = v;
+                }
+                let report = session.scan_commonalities(
+                    source.as_deref().unwrap_or("Base"),
+                    &group1,
+                    &group2,
+                    opts,
+                )?;
                 return Ok(serde_json::to_value(report)?);
             }
             AobModule {
@@ -1021,6 +1175,7 @@ pub fn session(start: Start) -> Result<()> {
         target: Some(target),
         freezer: None,
         watcher: None,
+        insn_watcher: None,
         table: None,
         snapshot: None,
         matches: None,
@@ -1076,6 +1231,7 @@ mod tests {
             }),
             freezer: None,
             watcher: None,
+            insn_watcher: None,
             table: None,
             snapshot: None,
             matches: None,

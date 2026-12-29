@@ -1,16 +1,17 @@
 //! Hardware watchpoints ("Find what writes / accesses this address") backed
 //! by `cheat-star-ptrace::HwWatcher` with x86/x86-64 trap-RIP resolution.
 
-use super::{Module, Process, Session, Source};
+use super::{Kind, Module, Process, Session, Source};
 use anyhow::{Context, Result, bail, ensure};
 use iced_x86::{
     Code, Decoder, DecoderOptions, Formatter, Instruction as IcedInstruction, IntelFormatter,
-    Mnemonic, OpKind,
+    MemorySize, Mnemonic, OpKind, Register,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File, sync::Mutex};
 
 const DEFAULT_MAX_UNIQUE_RIPS: usize = 1024;
+const DEFAULT_MAX_UNIQUE_ADDRESSES: usize = 2048;
 const TRAP_LOOKBACK_BYTES: usize = 64;
 const EXEC_HEAD_BYTES: usize = 15;
 
@@ -144,6 +145,520 @@ pub struct WatchReport {
     pub truncated: bool,
     pub error: Option<String>,
     pub hits: Vec<WatchHitEntry>,
+}
+
+/// One unique effective memory address observed by [`InstructionAddressWatcher`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessedAddressEntry {
+    pub address: u64,
+    pub base: Option<u64>,
+    pub count: u64,
+    pub last_tid: u32,
+    pub registers: WatchRegisters,
+}
+
+/// Point-in-time report returned by [`InstructionAddressWatcher::hits`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstructionWatchReport {
+    pub instruction_address: u64,
+    pub instruction: String,
+    pub module_offset: Option<String>,
+    pub suggested_kind: Kind,
+    pub displacement: i64,
+    pub active: bool,
+    pub total_hits: u64,
+    pub truncated: bool,
+    pub error: Option<String>,
+    pub entries: Vec<AccessedAddressEntry>,
+}
+
+/// Live execute-breakpoint session that collects every unique memory address
+/// accessed by a single instruction ("Find out what addresses this instruction
+/// accesses").
+pub struct InstructionAddressWatcher {
+    instruction_address: u64,
+    instruction: String,
+    module_offset: Option<String>,
+    suggested_kind: Kind,
+    displacement: i64,
+    #[cfg(target_os = "linux")]
+    inner: cheat_star_ptrace::AddressWatcher,
+}
+
+impl InstructionAddressWatcher {
+    /// Return a point-in-time snapshot of all unique addresses accessed so far.
+    pub fn hits(&self) -> InstructionWatchReport {
+        #[cfg(target_os = "linux")]
+        {
+            let snap = self.inner.hits();
+            let entries = snap
+                .hits
+                .into_iter()
+                .map(|h| AccessedAddressEntry {
+                    address: h.address,
+                    base: h.base,
+                    count: h.count,
+                    last_tid: h.last_tid,
+                    registers: h.registers.into(),
+                })
+                .collect();
+            InstructionWatchReport {
+                instruction_address: self.instruction_address,
+                instruction: self.instruction.clone(),
+                module_offset: self.module_offset.clone(),
+                suggested_kind: self.suggested_kind,
+                displacement: self.displacement,
+                active: snap.active,
+                total_hits: snap.total_hits,
+                truncated: snap.truncated,
+                error: snap.error,
+                entries,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            InstructionWatchReport {
+                instruction_address: self.instruction_address,
+                instruction: self.instruction.clone(),
+                module_offset: self.module_offset.clone(),
+                suggested_kind: self.suggested_kind,
+                displacement: self.displacement,
+                active: false,
+                total_hits: 0,
+                truncated: false,
+                error: Some("Hardware watchpoints are only supported on Linux".into()),
+                entries: Vec::new(),
+            }
+        }
+    }
+
+    /// Clear hardware debug registers on every tracked thread and detach cleanly.
+    pub fn stop(&mut self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.stop().map_err(super::remote::map_ptrace_error)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn iced_reg_to_gp(reg: Register) -> Option<cheat_star_ptrace::GpReg> {
+    use cheat_star_ptrace::GpReg;
+    match reg {
+        Register::RAX => Some(GpReg::Rax),
+        Register::RBX => Some(GpReg::Rbx),
+        Register::RCX => Some(GpReg::Rcx),
+        Register::RDX => Some(GpReg::Rdx),
+        Register::RSI => Some(GpReg::Rsi),
+        Register::RDI => Some(GpReg::Rdi),
+        Register::RBP => Some(GpReg::Rbp),
+        Register::RSP => Some(GpReg::Rsp),
+        Register::R8 => Some(GpReg::R8),
+        Register::R9 => Some(GpReg::R9),
+        Register::R10 => Some(GpReg::R10),
+        Register::R11 => Some(GpReg::R11),
+        Register::R12 => Some(GpReg::R12),
+        Register::R13 => Some(GpReg::R13),
+        Register::R14 => Some(GpReg::R14),
+        Register::R15 => Some(GpReg::R15),
+        Register::EAX => Some(GpReg::Eax),
+        Register::EBX => Some(GpReg::Ebx),
+        Register::ECX => Some(GpReg::Ecx),
+        Register::EDX => Some(GpReg::Edx),
+        Register::ESI => Some(GpReg::Esi),
+        Register::EDI => Some(GpReg::Edi),
+        Register::EBP => Some(GpReg::Ebp),
+        Register::ESP => Some(GpReg::Esp),
+        Register::R8D => Some(GpReg::R8d),
+        Register::R9D => Some(GpReg::R9d),
+        Register::R10D => Some(GpReg::R10d),
+        Register::R11D => Some(GpReg::R11d),
+        Register::R12D => Some(GpReg::R12d),
+        Register::R13D => Some(GpReg::R13d),
+        Register::R14D => Some(GpReg::R14d),
+        Register::R15D => Some(GpReg::R15d),
+        Register::AX => Some(GpReg::Ax),
+        Register::BX => Some(GpReg::Bx),
+        Register::CX => Some(GpReg::Cx),
+        Register::DX => Some(GpReg::Dx),
+        Register::SI => Some(GpReg::Si),
+        Register::DI => Some(GpReg::Di),
+        Register::BP => Some(GpReg::Bp),
+        Register::SP => Some(GpReg::Sp),
+        Register::AL => Some(GpReg::Al),
+        _ => None,
+    }
+}
+
+fn suggested_kind_for_instruction(insn: &IcedInstruction, bitness: u32) -> Kind {
+    let explicit = (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory);
+    if !explicit && let Some((_, width)) = stack_slot(insn, bitness) {
+        return match width {
+            2 => Kind::U16,
+            4 => Kind::U32,
+            _ => Kind::U64,
+        };
+    }
+    // The string instruction `movsd` shares its mnemonic with the SSE one.
+    if insn.code() == Code::Movsd_m32_m32 {
+        return Kind::I32;
+    }
+    if matches!(
+        insn.mnemonic(),
+        Mnemonic::Movss
+            | Mnemonic::Addss
+            | Mnemonic::Subss
+            | Mnemonic::Mulss
+            | Mnemonic::Divss
+            | Mnemonic::Minss
+            | Mnemonic::Maxss
+            | Mnemonic::Sqrtss
+            | Mnemonic::Comiss
+            | Mnemonic::Ucomiss
+            | Mnemonic::Cvtss2sd
+            | Mnemonic::Cvtss2si
+            | Mnemonic::Cvttss2si
+            | Mnemonic::Vmovss
+            | Mnemonic::Vaddss
+            | Mnemonic::Vsubss
+            | Mnemonic::Vmulss
+            | Mnemonic::Vdivss
+            | Mnemonic::Vcomiss
+            | Mnemonic::Vucomiss
+    ) {
+        return Kind::F32;
+    }
+    if matches!(
+        insn.mnemonic(),
+        Mnemonic::Movsd
+            | Mnemonic::Addsd
+            | Mnemonic::Subsd
+            | Mnemonic::Mulsd
+            | Mnemonic::Divsd
+            | Mnemonic::Minsd
+            | Mnemonic::Maxsd
+            | Mnemonic::Sqrtsd
+            | Mnemonic::Comisd
+            | Mnemonic::Ucomisd
+            | Mnemonic::Cvtsd2ss
+            | Mnemonic::Cvtsd2si
+            | Mnemonic::Cvttsd2si
+            | Mnemonic::Vmovsd
+            | Mnemonic::Vaddsd
+            | Mnemonic::Vsubsd
+            | Mnemonic::Vmulsd
+            | Mnemonic::Vdivsd
+            | Mnemonic::Vcomisd
+            | Mnemonic::Vucomisd
+    ) {
+        return Kind::F64;
+    }
+    match insn.memory_size() {
+        MemorySize::Float32 | MemorySize::Packed128_Float32 | MemorySize::Packed256_Float32 => {
+            Kind::F32
+        }
+        MemorySize::Float64 | MemorySize::Packed128_Float64 | MemorySize::Packed256_Float64 => {
+            Kind::F64
+        }
+        MemorySize::UInt8 => Kind::U8,
+        MemorySize::Int8 => Kind::I8,
+        MemorySize::UInt16 => Kind::U16,
+        MemorySize::Int16 => Kind::I16,
+        MemorySize::UInt32 | MemorySize::Int32 | MemorySize::DwordOffset => Kind::I32,
+        MemorySize::UInt64 | MemorySize::Int64 | MemorySize::QwordOffset => Kind::I64,
+        _ => Kind::I32,
+    }
+}
+
+/// Stack slot used by an instruction without a memory operand: its distance
+/// from `RSP` (from `RBP` for `leave`) and its width.
+fn stack_slot(insn: &IcedInstruction, bitness: u32) -> Option<(i64, u8)> {
+    let word = if bitness == 32 { 4 } else { 8 };
+    // Only these can move two bytes instead of a whole word.
+    let width = match insn.code() {
+        Code::Push_r16
+        | Code::Push_imm16
+        | Code::Pushw_imm8
+        | Code::Pushfw
+        | Code::Pushw_FS
+        | Code::Pushw_GS
+        | Code::Pop_r16
+        | Code::Popfw
+        | Code::Popw_FS
+        | Code::Popw_GS => 2,
+        _ => word,
+    };
+    match insn.mnemonic() {
+        Mnemonic::Push
+        | Mnemonic::Pushf
+        | Mnemonic::Pushfd
+        | Mnemonic::Pushfq
+        | Mnemonic::Call
+        | Mnemonic::Enter => Some((-i64::from(width), width)),
+        Mnemonic::Pop
+        | Mnemonic::Popf
+        | Mnemonic::Popfd
+        | Mnemonic::Popfq
+        | Mnemonic::Ret
+        | Mnemonic::Leave => Some((0, width)),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reg_address_size(reg: Register) -> Option<u8> {
+    match reg {
+        Register::RAX
+        | Register::RBX
+        | Register::RCX
+        | Register::RDX
+        | Register::RSI
+        | Register::RDI
+        | Register::RBP
+        | Register::RSP
+        | Register::R8
+        | Register::R9
+        | Register::R10
+        | Register::R11
+        | Register::R12
+        | Register::R13
+        | Register::R14
+        | Register::R15
+        | Register::RIP => Some(64),
+        Register::EAX
+        | Register::EBX
+        | Register::ECX
+        | Register::EDX
+        | Register::ESI
+        | Register::EDI
+        | Register::EBP
+        | Register::ESP
+        | Register::R8D
+        | Register::R9D
+        | Register::R10D
+        | Register::R11D
+        | Register::R12D
+        | Register::R13D
+        | Register::R14D
+        | Register::R15D
+        | Register::EIP => Some(32),
+        Register::AX
+        | Register::BX
+        | Register::CX
+        | Register::DX
+        | Register::SI
+        | Register::DI
+        | Register::BP
+        | Register::SP => Some(16),
+        _ => None,
+    }
+}
+
+/// Extracts the memory operand formula and suggested display `Kind` from a
+/// decoded x86/x86-64 instruction. Supports standard `[base + index*scale + disp]`,
+/// `RIP`/`EIP`-relative, `FS`/`GS` segment overrides, string instructions, and
+/// implicit stack accesses (`PUSH`/`POP`/`CALL`/`RET`/`ENTER`/`LEAVE`). `LEA` and
+/// `NOP` only name an address. Gather and scatter use several at once.
+#[cfg(target_os = "linux")]
+pub(crate) fn extract_memory_operand(
+    insn: &IcedInstruction,
+    bitness: u32,
+) -> Option<(cheat_star_ptrace::MemoryOperand, Kind)> {
+    use cheat_star_ptrace::{GpReg, MemoryOperand, SegmentReg};
+
+    if matches!(insn.mnemonic(), Mnemonic::Lea | Mnemonic::Nop) || insn.is_vsib() {
+        return None;
+    }
+    let suggested = suggested_kind_for_instruction(insn, bitness);
+    let default_addr_size = if bitness == 32 { 32u8 } else { 64u8 };
+    let segment = match insn.segment_prefix() {
+        Register::FS => SegmentReg::Fs,
+        Register::GS => SegmentReg::Gs,
+        _ => SegmentReg::None,
+    };
+
+    for i in 0..insn.op_count() {
+        match insn.op_kind(i) {
+            OpKind::Memory => {
+                if insn.is_ip_rel_memory_operand() {
+                    let addr_size = if insn.memory_base() == Register::EIP {
+                        32
+                    } else {
+                        64
+                    };
+                    let rel = insn.ip_rel_memory_address().wrapping_sub(insn.next_ip()) as i64;
+                    return Some((
+                        MemoryOperand {
+                            base: None,
+                            index: None,
+                            scale: 1,
+                            displacement: rel,
+                            segment,
+                            address_size: addr_size,
+                            ip_relative: true,
+                            instruction_len: insn.len() as u8,
+                        },
+                        suggested,
+                    ));
+                }
+
+                let base_reg = insn.memory_base();
+                let index_reg = insn.memory_index();
+                let base = if base_reg == Register::None {
+                    None
+                } else {
+                    Some(iced_reg_to_gp(base_reg)?)
+                };
+                let index = if index_reg == Register::None {
+                    None
+                } else {
+                    Some(iced_reg_to_gp(index_reg)?)
+                };
+                let addr_size = reg_address_size(base_reg)
+                    .or_else(|| reg_address_size(index_reg))
+                    .unwrap_or(default_addr_size);
+                let scale = match insn.memory_index_scale() {
+                    1 | 2 | 4 | 8 => insn.memory_index_scale() as u8,
+                    _ => 1,
+                };
+                let raw_disp = insn.memory_displacement64();
+                // For 32-bit base-relative operands (e.g. `[eax - 0x10]`), sign-extend
+                // the 32-bit displacement so UI display shows `-10h` instead of `+FFFFFFF0h`.
+                let displacement = if addr_size == 32 && (base.is_some() || index.is_some()) {
+                    i64::from(raw_disp as u32 as i32)
+                } else {
+                    raw_disp as i64
+                };
+                return Some((
+                    MemoryOperand {
+                        base,
+                        index,
+                        scale,
+                        displacement,
+                        segment,
+                        address_size: addr_size,
+                        ip_relative: false,
+                        instruction_len: insn.len() as u8,
+                    },
+                    suggested,
+                ));
+            }
+            OpKind::MemorySegSI => {
+                return Some((
+                    MemoryOperand {
+                        base: Some(GpReg::Si),
+                        index: None,
+                        scale: 1,
+                        displacement: 0,
+                        segment,
+                        address_size: 16,
+                        ip_relative: false,
+                        instruction_len: insn.len() as u8,
+                    },
+                    suggested,
+                ));
+            }
+            OpKind::MemorySegESI => {
+                return Some((
+                    MemoryOperand {
+                        base: Some(GpReg::Esi),
+                        index: None,
+                        scale: 1,
+                        displacement: 0,
+                        segment,
+                        address_size: 32,
+                        ip_relative: false,
+                        instruction_len: insn.len() as u8,
+                    },
+                    suggested,
+                ));
+            }
+            OpKind::MemorySegRSI => {
+                return Some((
+                    MemoryOperand {
+                        base: Some(GpReg::Rsi),
+                        index: None,
+                        scale: 1,
+                        displacement: 0,
+                        segment,
+                        address_size: 64,
+                        ip_relative: false,
+                        instruction_len: insn.len() as u8,
+                    },
+                    suggested,
+                ));
+            }
+            OpKind::MemorySegDI | OpKind::MemoryESDI => {
+                return Some((
+                    MemoryOperand {
+                        base: Some(GpReg::Di),
+                        index: None,
+                        scale: 1,
+                        displacement: 0,
+                        segment: SegmentReg::None,
+                        address_size: 16,
+                        ip_relative: false,
+                        instruction_len: insn.len() as u8,
+                    },
+                    suggested,
+                ));
+            }
+            OpKind::MemorySegEDI | OpKind::MemoryESEDI => {
+                return Some((
+                    MemoryOperand {
+                        base: Some(GpReg::Edi),
+                        index: None,
+                        scale: 1,
+                        displacement: 0,
+                        segment: SegmentReg::None,
+                        address_size: 32,
+                        ip_relative: false,
+                        instruction_len: insn.len() as u8,
+                    },
+                    suggested,
+                ));
+            }
+            OpKind::MemorySegRDI | OpKind::MemoryESRDI => {
+                return Some((
+                    MemoryOperand {
+                        base: Some(GpReg::Rdi),
+                        index: None,
+                        scale: 1,
+                        displacement: 0,
+                        segment: SegmentReg::None,
+                        address_size: 64,
+                        ip_relative: false,
+                        instruction_len: insn.len() as u8,
+                    },
+                    suggested,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // Implicit stack memory accesses when no explicit memory operand exists.
+    let (displacement, _) = stack_slot(insn, bitness)?;
+    let base = match (insn.mnemonic(), bitness) {
+        (Mnemonic::Leave, 32) => GpReg::Ebp,
+        (Mnemonic::Leave, _) => GpReg::Rbp,
+        (_, 32) => GpReg::Esp,
+        _ => GpReg::Rsp,
+    };
+    Some((
+        MemoryOperand {
+            base: Some(base),
+            index: None,
+            scale: 1,
+            displacement,
+            segment: SegmentReg::None,
+            address_size: default_addr_size,
+            ip_relative: false,
+            instruction_len: insn.len() as u8,
+        },
+        suggested,
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -589,6 +1104,84 @@ impl Session {
             inner,
         })
     }
+
+    /// Start an execute hardware breakpoint on `instruction_address` and record
+    /// every unique effective memory address accessed by that instruction across
+    /// all current and future threads ("Find out what addresses this instruction
+    /// accesses").
+    pub fn watch_instruction_addresses(
+        &self,
+        instruction_address: u64,
+    ) -> Result<InstructionAddressWatcher> {
+        ensure!(
+            instruction_address != 0,
+            "Instruction address must be non-zero"
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err(super::AccessError::Unsupported(
+                "Hardware watchpoints are only supported on Linux".into(),
+            )
+            .into());
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            self.process.check()?;
+            let bitness = self.pointer_width().map(|w| (w * 8) as u32).unwrap_or(64);
+            let bytes = read_head_at_rip(&self.memory, instruction_address, EXEC_HEAD_BYTES);
+            ensure!(
+                !bytes.is_empty(),
+                super::AccessError::Missing(instruction_address)
+            );
+            let mut decoder =
+                Decoder::with_ip(bitness, &bytes, instruction_address, DecoderOptions::NONE);
+            let mut raw = IcedInstruction::default();
+            decoder.decode_out(&mut raw);
+            ensure!(
+                raw.code() != Code::INVALID,
+                "Invalid instruction at {instruction_address:X}"
+            );
+            let mut formatter = IntelFormatter::new();
+            let mut instruction = String::new();
+            formatter.format(&raw, &mut instruction);
+
+            let (operand, suggested_kind) =
+                extract_memory_operand(&raw, bitness).ok_or_else(|| {
+                    if raw.is_vsib() {
+                        anyhow::anyhow!(
+                            "Instruction accesses several addresses at once · {instruction}"
+                        )
+                    } else {
+                        anyhow::anyhow!("Instruction does not access memory · {instruction}")
+                    }
+                })?;
+
+            let modules = self.modules().unwrap_or_default();
+            let module_offset = format_module_offset(&modules, instruction_address);
+            let mut inner = cheat_star_ptrace::AddressWatcher::start(
+                self.process.pid,
+                instruction_address,
+                operand,
+                DEFAULT_MAX_UNIQUE_ADDRESSES,
+            )
+            .map_err(super::remote::map_ptrace_error)?;
+
+            if let Err(err) = self.process.check() {
+                let _ = inner.stop();
+                return Err(err);
+            }
+
+            Ok(InstructionAddressWatcher {
+                instruction_address,
+                instruction,
+                module_offset,
+                suggested_kind,
+                displacement: operand.displacement,
+                inner,
+            })
+        }
+    }
 }
 
 impl super::MemoryImage {
@@ -782,5 +1375,120 @@ mod tests {
         assert!(multi_json.contains("\"specs\""), "{multi_json}");
         let multi_parsed: WatchReport = serde_json::from_str(&multi_json).unwrap();
         assert_eq!(multi_parsed, multi);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extract_memory_operand_decodes_sib_float_ip_rel_32bit_stack_and_rejects_reg_only() {
+        use cheat_star_ptrace::{GpReg, Registers};
+
+        let decode = |bytes: &[u8], ip: u64, bitness: u32| {
+            let mut dec = Decoder::with_ip(bitness, bytes, ip, DecoderOptions::NONE);
+            let mut insn = IcedInstruction::default();
+            dec.decode_out(&mut insn);
+            assert_ne!(insn.code(), Code::INVALID);
+            extract_memory_operand(&insn, bitness)
+        };
+
+        // 1. 64-bit `mov [rbx + rax*4 + 0x18], edx` -> 89 54 83 18
+        let (op, kind) = decode(&[0x89, 0x54, 0x83, 0x18], 0x40_1000, 64).unwrap();
+        assert_eq!(kind, Kind::I32);
+        assert_eq!(op.base, Some(GpReg::Rbx));
+        assert_eq!(op.index, Some(GpReg::Rax));
+        assert_eq!(op.scale, 4);
+        assert_eq!(op.displacement, 0x18);
+        let regs = Registers {
+            rbx: 0x1000_0000,
+            rax: 3,
+            ..Registers::default()
+        };
+        assert_eq!(op.evaluate(&regs, 0, 0), (0x1000_0024, Some(0x1000_0000)));
+
+        // 2. 64-bit `addss xmm0, dword ptr [rcx + 0x120]` -> F3 0F 58 81 20 01 00 00
+        let (op_f32, kind_f32) = decode(
+            &[0xF3, 0x0F, 0x58, 0x81, 0x20, 0x01, 0x00, 0x00],
+            0x40_1000,
+            64,
+        )
+        .unwrap();
+        assert_eq!(kind_f32, Kind::F32);
+        assert_eq!(op_f32.base, Some(GpReg::Rcx));
+        assert_eq!(op_f32.displacement, 0x120);
+
+        // 3. 64-bit `movsd qword ptr [rdi + 0x08], xmm1` -> F2 0F 11 4F 08
+        let (op_f64, kind_f64) = decode(&[0xF2, 0x0F, 0x11, 0x4F, 0x08], 0x40_1000, 64).unwrap();
+        assert_eq!(kind_f64, Kind::F64);
+        assert_eq!(op_f64.base, Some(GpReg::Rdi));
+        assert_eq!(op_f64.displacement, 0x08);
+
+        // 4. 64-bit RIP-relative `mov [rip + 0x100], eax` -> 89 05 00 01 00 00 (len=6)
+        let (op_rip, kind_rip) =
+            decode(&[0x89, 0x05, 0x00, 0x01, 0x00, 0x00], 0x0001_4000_1000, 64).unwrap();
+        assert_eq!(kind_rip, Kind::I32);
+        assert!(op_rip.ip_relative);
+        let regs_rip = Registers {
+            rip: 0x0001_4000_1000,
+            ..Registers::default()
+        };
+        assert_eq!(op_rip.evaluate(&regs_rip, 0, 0), (0x0001_4000_1106, None));
+
+        // 5. 32-bit `mov [esi - 0x10], eax` -> 89 46 F0
+        let (op32, kind32) = decode(&[0x89, 0x46, 0xF0], 0x0040_1000, 32).unwrap();
+        assert_eq!(kind32, Kind::I32);
+        assert_eq!(op32.base, Some(GpReg::Esi));
+        assert_eq!(op32.address_size, 32);
+        assert_eq!(op32.displacement, -0x10);
+        let regs32 = Registers {
+            rsi: 0xDEAD_0000_1234_5670,
+            ..Registers::default()
+        };
+        assert_eq!(
+            op32.evaluate(&regs32, 0, 0),
+            (0x1234_5660, Some(0x1234_5670))
+        );
+
+        // 6. Implicit stack access: `push rbx` -> 53
+        let (op_push, kind_push) = decode(&[0x53], 0x40_1000, 64).unwrap();
+        assert_eq!(kind_push, Kind::U64);
+        assert_eq!(op_push.base, Some(GpReg::Rsp));
+        assert_eq!(op_push.displacement, -8);
+
+        for (bytes, bitness, base, displacement, kind) in [
+            // String `movsd`, with and without `rep`: not the SSE instruction.
+            (&[0xF3, 0xA5][..], 64, GpReg::Rdi, 0, Kind::I32),
+            (&[0xA4], 64, GpReg::Rdi, 0, Kind::U8),
+            (&[0xC9], 64, GpReg::Rbp, 0, Kind::U64),
+            (&[0xC9], 32, GpReg::Ebp, 0, Kind::U32),
+            (&[0xE8, 0, 0, 0, 0], 64, GpReg::Rsp, -8, Kind::U64),
+            (&[0xFF, 0xD0], 32, GpReg::Esp, -4, Kind::U32),
+            (&[0x66, 0x50], 64, GpReg::Rsp, -2, Kind::U16),
+            (&[0xC2, 0x08, 0x00], 64, GpReg::Rsp, 0, Kind::U64),
+        ] {
+            let (op, found) = decode(bytes, 0x40_1000, bitness).unwrap();
+            assert_eq!(
+                (op.base, op.displacement, found),
+                (Some(base), displacement, kind),
+                "{bytes:X?}"
+            );
+        }
+        // `xlatb` reads [rbx + al].
+        let (xlat, _) = decode(&[0xD7], 0x40_1000, 64).unwrap();
+        let regs = Registers {
+            rbx: 0x5000,
+            rax: 0xFF12,
+            ..Registers::default()
+        };
+        assert_eq!(xlat.evaluate(&regs, 0, 0), (0x5012, Some(0x5000)));
+        // `lea` and `nop [mem]` never access the address; gather uses several.
+        for bytes in [
+            &[0x48, 0x8D, 0x43, 0x10][..],
+            &[0x0F, 0x1F, 0x40, 0x00],
+            &[0xC4, 0xE2, 0x69, 0x92, 0x04, 0x88],
+        ] {
+            assert!(decode(bytes, 0x40_1000, 64).is_none(), "{bytes:X?}");
+        }
+
+        // 7. Register-only instruction `add eax, ebx` -> 01 D8 has no memory operand.
+        assert!(decode(&[0x01, 0xD8], 0x40_1000, 64).is_none());
     }
 }

@@ -231,6 +231,12 @@ struct App {
     after_write: Option<PendingAfterWrite>,
     draft: Option<watch::Draft>,
     last_draft_kind: Option<(Kind, usize)>,
+    template_request: Option<(
+        std::sync::Arc<cheat_star::scan::Session>,
+        u64,
+        cheat_star::compat::InjectionKind,
+    )>,
+    pending_template: sampling::Pending<cheat_star::compat::InjectionTemplate>,
     error: Option<String>,
     closing: bool,
     #[cfg(test)]
@@ -510,8 +516,108 @@ impl App {
         i18n::with_language(self.settings.language(), || self.draw_localized(ui));
     }
 
+    fn request_injection_template(
+        &mut self,
+        ctx: &Context,
+        session: std::sync::Arc<cheat_star::scan::Session>,
+        address: u64,
+        kind: cheat_star::compat::InjectionKind,
+    ) {
+        self.pending_template.invalidate();
+        self.template_request = Some((session, address, kind));
+        ctx.request_repaint();
+    }
+
+    fn poll_injection_template(&mut self, ctx: &Context) {
+        let Some((session, address, kind)) = self.template_request.clone() else {
+            return;
+        };
+        // The address means nothing in another process.
+        if self
+            .scanner
+            .session
+            .as_ref()
+            .is_none_or(|now| now.process() != session.process())
+        {
+            self.template_request = None;
+            self.pending_template.invalidate();
+            return;
+        }
+        // Never replace a script that is still being edited.
+        if self
+            .doc
+            .as_ref()
+            .is_some_and(|doc| doc.script_dialog.is_some())
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            return;
+        }
+        let opts = cheat_star::compat::InjectionTemplateOptions {
+            kind,
+            ..Default::default()
+        };
+        if let Some(res) = self.pending_template.poll(ctx, || {
+            move || {
+                cheat_star::compat::generate_injection_template_session(&session, address, &opts)
+            }
+        }) {
+            self.template_request = None;
+            match res {
+                Ok(tpl) => {
+                    let doc = self
+                        .doc
+                        .get_or_insert_with(|| Editor::new(Table::empty(), None));
+                    doc.watches.bind(self.scanner.session.as_ref());
+                    doc.scripts.bind(self.scanner.session.as_ref());
+                    doc.open_new_script_with(tpl.description, tpl.script);
+                    ctx.request_repaint();
+                }
+                Err(err) => {
+                    self.error = Some(i18n::engine(&err));
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    /// Searching a large module for a unique signature can take seconds.
+    fn draw_template_wait(&mut self, ctx: &Context) {
+        if self.template_request.is_none()
+            || self
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.script_dialog.is_some())
+        {
+            return;
+        }
+        let mut cancel = false;
+        egui::Window::new("template-wait")
+            .title_bar(false)
+            .resizable(false)
+            .fade_in(false)
+            .fade_out(false)
+            .anchor(egui::Align2::CENTER_BOTTOM, vec2(0., -12.))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(tr("Preparing injection template…"));
+                    cancel = ui.button(tr("Cancel")).clicked();
+                });
+            });
+        if cancel {
+            self.template_request = None;
+            self.pending_template.invalidate();
+        }
+    }
+
     fn collect_watchpoint_error(&mut self, ctx: &Context) {
-        if let Some(err) = self.scanner.watchpoint.take_closed_error() {
+        for err in [
+            self.scanner.watchpoint.take_closed_error(),
+            self.scanner.insn_access.take_closed_error(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             match &mut self.error {
                 Some(existing) => {
                     existing.push_str(" · ");
@@ -897,8 +1003,9 @@ impl App {
 
     fn draw_localized(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        self.scanner.watchpoint.poll_state(&ctx);
+        self.scanner.poll_watchers(&ctx);
         self.collect_watchpoint_error(&ctx);
+        self.poll_injection_template(&ctx);
         if self.scanner.session.is_some()
             && self.error.as_deref() == Some(tr("Connect a process in Scanner first"))
         {
@@ -1222,6 +1329,8 @@ impl App {
                     active
                         && !self.scanner.viewer.is_open()
                         && !self.scanner.watchpoint.is_open()
+                        && !self.scanner.insn_access.is_open()
+                        && !self.scanner.commonality.is_open()
                         && !self.scanner.structure.is_open(),
                 );
                 if let Some(command) = doc.organization.pending.take() {
@@ -1244,12 +1353,10 @@ impl App {
                     self.scanner.open_pointer_scanner(at, kind);
                 }
                 if let Some((at, kind, access)) = doc.find_access.take()
-                    && let Some(session) = self.scanner.session.as_ref()
+                    && let Some(session) = self.scanner.session.as_ref().cloned()
                 {
                     let size = memory::watch_size_for_kind(at, kind);
-                    self.scanner
-                        .watchpoint
-                        .start(std::sync::Arc::clone(session), at, access, size);
+                    self.scanner.start_watchpoint(session, at, access, size);
                 }
                 if let Some(idx) = doc.request_script_toggle.take() {
                     let key = doc.table.entries.get(idx).map(cheat_star::Entry::key);
@@ -1324,9 +1431,93 @@ impl App {
                     && !doc.scripts.modal_open()
             })
             && self.scanner.session.is_some()
-            && let Some(insn_addr) = self.scanner.watchpoint.draw(&ctx)
+            && let Some(action) = self.scanner.watchpoint.draw(&ctx)
         {
-            self.scanner.viewer.browse_disasm(insn_addr);
+            match action {
+                memory::WatchpointAction::OpenDisassembly(insn_addr) => {
+                    self.scanner.viewer.browse_disasm(insn_addr);
+                }
+                memory::WatchpointAction::FindAccessedAddresses(insn_addr) => {
+                    if let Some(session) = self.scanner.session.as_ref().cloned() {
+                        self.scanner.start_instruction_access(session, insn_addr);
+                    }
+                }
+                memory::WatchpointAction::GenerateAobTemplate(insn_addr) => {
+                    if let Some(session) = self.scanner.session.as_ref().cloned() {
+                        self.request_injection_template(
+                            &ctx,
+                            session,
+                            insn_addr,
+                            cheat_star::compat::InjectionKind::Aob,
+                        );
+                    }
+                }
+            }
+        }
+        if !self.settings.open
+            && self.project_dialog.is_none()
+            && self.library.is_none()
+            && self.pending.is_none()
+            && self.consent.is_none()
+            && self.draft.is_none()
+            && self.doc.as_ref().is_none_or(|doc| {
+                doc.dialog.is_none()
+                    && doc.script_dialog.is_none()
+                    && doc.report.is_none()
+                    && doc.repair.is_none()
+                    && !doc.scripts.modal_open()
+            })
+            && let Some(session) = self.scanner.session.as_ref().cloned()
+            && let Some(action) = self.scanner.insn_access.draw(&ctx, &session)
+        {
+            match action {
+                memory::InstructionAccessAction::OpenDisassembly(insn_addr) => {
+                    self.scanner.viewer.browse_disasm(insn_addr);
+                }
+                memory::InstructionAccessAction::BrowseMemory { address, kind } => {
+                    self.scanner.viewer.browse(address, kind);
+                }
+                memory::InstructionAccessAction::DissectStructures(bases) => {
+                    self.scanner.structure.open_many(&bases);
+                }
+                memory::InstructionAccessAction::AddToTable(records) => {
+                    self.transfer(records);
+                }
+                memory::InstructionAccessAction::ScanCommonalities {
+                    instruction_label,
+                    group1,
+                    group2,
+                } => {
+                    self.scanner
+                        .commonality
+                        .open(instruction_label, group1, group2);
+                }
+            }
+        }
+        if !self.settings.open
+            && self.project_dialog.is_none()
+            && self.library.is_none()
+            && self.pending.is_none()
+            && self.consent.is_none()
+            && self.draft.is_none()
+            && self.doc.as_ref().is_none_or(|doc| {
+                doc.dialog.is_none()
+                    && doc.script_dialog.is_none()
+                    && doc.report.is_none()
+                    && doc.repair.is_none()
+                    && !doc.scripts.modal_open()
+            })
+            && let Some(session) = self.scanner.session.as_ref().cloned()
+            && let Some(action) = self.scanner.commonality.draw(&ctx, &session)
+        {
+            match action {
+                memory::CommonalityAction::DissectStructures(bases) => {
+                    self.scanner.structure.open_many(&bases);
+                }
+                memory::CommonalityAction::BrowseMemory { address, kind } => {
+                    self.scanner.viewer.browse(address, kind);
+                }
+            }
         }
         self.collect_watchpoint_error(&ctx);
         if !self.settings.open
@@ -1355,6 +1546,16 @@ impl App {
         }
         if let Some(base) = self.scanner.viewer.dissect.take() {
             self.scanner.structure.open_at(base);
+        }
+        if let Some(insn_addr) = self.scanner.viewer.find_accessed_addresses.take()
+            && let Some(session) = self.scanner.session.as_ref().cloned()
+        {
+            self.scanner.start_instruction_access(session, insn_addr);
+        }
+        if let Some((insn_addr, kind)) = self.scanner.viewer.generate_template.take()
+            && let Some(session) = self.scanner.session.as_ref().cloned()
+        {
+            self.request_injection_template(&ctx, session, insn_addr, kind);
         }
         if !self.settings.open
             && self.project_dialog.is_none()
@@ -1419,6 +1620,7 @@ impl App {
             doc.draw_report(&ctx);
             doc.scripts.draw_dialogs(&ctx);
         }
+        self.draw_template_wait(&ctx);
         self.settings_ui(&ctx);
         self.project_ui(&ctx);
         self.library_ui(&ctx);

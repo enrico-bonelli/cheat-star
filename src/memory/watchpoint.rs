@@ -2,7 +2,9 @@
 use crate::desktop::i18n::tr;
 use crate::desktop::{ACCENT, AMBER, INK, MUTED, SURFACE, TEXT};
 use anyhow::Result;
-use cheat_star::scan::{AccessWatcher, Kind, Session, WatchAccess, WatchHitEntry, WatchReport};
+use cheat_star::scan::{
+    AccessWatcher, Kind, Session, WatchAccess, WatchHitEntry, WatchRegisters, WatchReport,
+};
 use eframe::egui::{self, Color32, Context, FontId, RichText, Sense, Ui, pos2, vec2};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -76,6 +78,14 @@ enum WatchState {
     },
 }
 
+/// User action emitted by [`WatchpointWindow::draw`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchpointAction {
+    OpenDisassembly(u64),
+    FindAccessedAddresses(u64),
+    GenerateAobTemplate(u64),
+}
+
 #[derive(Default)]
 pub struct WatchpointWindow {
     open: bool,
@@ -114,6 +124,10 @@ impl Drop for WatchpointWindow {
 impl WatchpointWindow {
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub fn is_busy(&self) -> bool {
+        !matches!(self.state, WatchState::Idle) || self.pending_start.is_some()
     }
 
     /// Retrieve and clear any stop/detach error that occurred while closing or
@@ -436,16 +450,16 @@ impl WatchpointWindow {
         }
     }
 
-    /// Render the watchpoint window. Returns `Some(instruction_address)` when
-    /// the user clicks "Open in Disassembly".
-    pub fn draw(&mut self, ctx: &Context) -> Option<u64> {
+    /// Render the watchpoint window. Returns an action when the user clicks
+    /// "Open in Disassembly" or "Find out what addresses this instruction accesses".
+    pub fn draw(&mut self, ctx: &Context) -> Option<WatchpointAction> {
         self.poll_state(ctx);
         if !self.open {
             return None;
         }
 
         let mut open = true;
-        let mut open_disasm = None;
+        let mut action = None;
         let mut stop_clicked = false;
         let kind = self.target_kind.unwrap_or(WatchAccess::Write);
         let is_starting = matches!(self.state, WatchState::Starting { .. });
@@ -629,10 +643,38 @@ impl WatchpointWindow {
 
                             if response.double_clicked() {
                                 selected_rip = Some(hit.rip);
-                                open_disasm = Some(hit.instruction_address);
+                                action = Some(WatchpointAction::OpenDisassembly(
+                                    hit.instruction_address,
+                                ));
                             } else if response.clicked() {
                                 selected_rip = Some(hit.rip);
                             }
+                            response.context_menu(|ui| {
+                                if ui
+                                    .button(tr("Find out what addresses this instruction accesses"))
+                                    .clicked()
+                                {
+                                    selected_rip = Some(hit.rip);
+                                    action = Some(WatchpointAction::FindAccessedAddresses(
+                                        hit.instruction_address,
+                                    ));
+                                    ui.close();
+                                }
+                                if ui.button(tr("Open in Disassembly")).clicked() {
+                                    selected_rip = Some(hit.rip);
+                                    action = Some(WatchpointAction::OpenDisassembly(
+                                        hit.instruction_address,
+                                    ));
+                                    ui.close();
+                                }
+                                if ui.button(tr("AOB Injection template")).clicked() {
+                                    selected_rip = Some(hit.rip);
+                                    action = Some(WatchpointAction::GenerateAobTemplate(
+                                        hit.instruction_address,
+                                    ));
+                                    ui.close();
+                                }
+                            });
                         }
                     });
                 }
@@ -647,12 +689,25 @@ impl WatchpointWindow {
                     if ui
                         .add_enabled(
                             selected.is_some(),
+                            egui::Button::new(tr("Find accessed addresses")),
+                        )
+                        .on_hover_text(tr("Find out what addresses this instruction accesses"))
+                        .clicked()
+                        && let Some(hit) = selected
+                    {
+                        action = Some(WatchpointAction::FindAccessedAddresses(
+                            hit.instruction_address,
+                        ));
+                    }
+                    if ui
+                        .add_enabled(
+                            selected.is_some(),
                             egui::Button::new(tr("Open in Disassembly")),
                         )
                         .clicked()
                         && let Some(hit) = selected
                     {
-                        open_disasm = Some(hit.instruction_address);
+                        action = Some(WatchpointAction::OpenDisassembly(hit.instruction_address));
                     }
                     if ui
                         .add_enabled(selected.is_some(), egui::Button::new(tr("Copy")))
@@ -681,7 +736,7 @@ impl WatchpointWindow {
                 ui.separator();
                 ui.strong(tr("Registers"));
                 if let Some(hit) = selected {
-                    draw_registers(ui, hit);
+                    draw_registers(ui, &hit.registers);
                 } else {
                     ui.colored_label(MUTED, tr("Select a hit row to inspect registers."));
                 }
@@ -692,12 +747,11 @@ impl WatchpointWindow {
         } else if stop_clicked {
             self.stop();
         }
-        open_disasm
+        action
     }
 }
 
-fn draw_registers(ui: &mut Ui, hit: &WatchHitEntry) {
-    let r = &hit.registers;
+pub(super) fn draw_registers(ui: &mut Ui, r: &WatchRegisters) {
     let pairs: [(&str, u64); 19] = [
         ("RAX", r.rax),
         ("RBX", r.rbx),

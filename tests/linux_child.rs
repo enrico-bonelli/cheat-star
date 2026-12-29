@@ -3624,6 +3624,132 @@ fn live_watch_access_captures_main_and_newly_spawned_threads() {
 }
 
 #[test]
+fn live_watch_instruction_addresses_from_write_watchpoint() {
+    let mut t = Target::start();
+    let score = t.fields["score"];
+    let session = t.session();
+
+    // Step 1: "Find what writes to this address" on `score`.
+    let mut write_watcher = session
+        .watch_access(score, cheat_star::scan::WatchAccess::Write, 4)
+        .unwrap();
+    assert_eq!(t.send("TOUCH"), "OK");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let write_report = loop {
+        let rep = write_watcher.hits();
+        if !rep.hits.is_empty() {
+            break rep;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected write hit on score, got: {rep:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let insn_addr = write_report.hits[0].instruction_address;
+    write_watcher.stop().unwrap();
+
+    // Step 2: "Find out what addresses this instruction accesses" on that instruction.
+    let mut insn_watcher = session.watch_instruction_addresses(insn_addr).unwrap();
+    for _ in 0..3 {
+        assert_eq!(t.send("TOUCH"), "OK");
+    }
+    let insn_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let insn_report = loop {
+        let rep = insn_watcher.hits();
+        if rep
+            .entries
+            .iter()
+            .any(|e| e.address == score && e.count >= 3)
+        {
+            break rep;
+        }
+        assert!(
+            std::time::Instant::now() < insn_deadline,
+            "expected score ({score:#x}) among accessed addresses, got: {rep:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+
+    assert!(insn_report.active);
+    assert!(insn_report.error.is_none(), "{insn_report:?}");
+    assert_eq!(insn_report.instruction_address, insn_addr);
+    assert!(!insn_report.instruction.is_empty());
+    assert!(
+        insn_report
+            .module_offset
+            .as_deref()
+            .is_some_and(|m| m.contains("cheat-star-fixture")),
+        "{insn_report:?}"
+    );
+    let score_entry = insn_report
+        .entries
+        .iter()
+        .find(|e| e.address == score)
+        .expect("score entry present");
+    assert_eq!(score_entry.count, 3);
+
+    insn_watcher.stop().unwrap();
+    assert!(!insn_watcher.hits().active);
+
+    // Target stays healthy after detach.
+    let before: i32 = t.send("READ score").parse().unwrap();
+    assert_eq!(t.send("TOUCH"), "OK");
+    let after: i32 = t.send("READ score").parse().unwrap();
+    assert_eq!(after, before + 1);
+
+    // Step 3: Generate an AOB Injection template at `insn_addr`, enable it live
+    // (allocating a real ±2 GiB code cave), verify TOUCH still executes through the
+    // cave, and disable it cleanly restoring the original bytes.
+    let rw = Process::by_pid(t.child.id())
+        .unwrap()
+        .attach_writable_with_policy(cheat_star::scan::WritePolicy::CodePatch)
+        .unwrap();
+    let tpl = cheat_star::compat::generate_injection_template_session(
+        &rw,
+        insn_addr,
+        &cheat_star::compat::InjectionTemplateOptions::default(),
+    )
+    .unwrap();
+    assert!(tpl.aob_unique, "expected unique AOB in fixture: {tpl:?}");
+    assert!(tpl.stolen_bytes.len() >= 5);
+
+    let mut symbols = std::collections::BTreeMap::new();
+    let enabled = cheat_star::compat::run_aa_script_session(
+        &rw,
+        &tpl.script,
+        true,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &mut symbols,
+    )
+    .unwrap();
+    assert!(enabled.allocations.contains_key("newmem"));
+
+    // Target executes through the newly injected code cave!
+    let before_hook: i32 = t.send("READ score").parse().unwrap();
+    assert_eq!(t.send("TOUCH"), "OK");
+    let after_hook: i32 = t.send("READ score").parse().unwrap();
+    assert_eq!(after_hook, before_hook + 1);
+
+    // Disable restores original bytes and deallocates the cave.
+    let disabled = cheat_star::compat::run_aa_script_session(
+        &rw,
+        &tpl.script,
+        false,
+        cheat_star::scan::WritePolicy::CodePatch,
+        &mut symbols,
+    )
+    .unwrap();
+    assert!(disabled.deallocated.iter().any(|n| n == "newmem"));
+
+    let before_after: i32 = t.send("READ score").parse().unwrap();
+    assert_eq!(t.send("TOUCH"), "OK");
+    let after_after: i32 = t.send("READ score").parse().unwrap();
+    assert_eq!(after_after, before_after + 1);
+    t.quit();
+}
+
+#[test]
 fn live_mutual_exclusion_between_watch_access_and_remote_alloc() {
     let mut t = Target::start();
     let pid = t.child.id();

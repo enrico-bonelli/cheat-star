@@ -4,9 +4,11 @@ mod graph;
 mod lua;
 use crate::Table;
 pub use assembler::{
-    AaBackend, AaCheck, AaPatch, AaResult, Phase, Registration, Script, check_aa_script,
-    check_aa_script_image, check_aa_script_session, engine, plan, repair, run_aa_record_session,
-    run_aa_script, run_aa_script_image, run_aa_script_session,
+    AaBackend, AaCheck, AaPatch, AaResult, InjectionKind, InjectionTemplate,
+    InjectionTemplateOptions, Phase, Registration, Script, check_aa_script, check_aa_script_image,
+    check_aa_script_session, engine, generate_injection_template_image,
+    generate_injection_template_session, plan, repair, run_aa_record_session, run_aa_script,
+    run_aa_script_image, run_aa_script_session, template,
 };
 pub(crate) use assembler::{Block, identifier};
 pub use graph::{Link, Links};

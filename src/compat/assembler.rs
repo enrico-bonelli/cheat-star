@@ -5,10 +5,15 @@ mod defines;
 pub mod engine;
 pub mod plan;
 pub mod repair;
+pub mod template;
 pub use engine::{
     AaBackend, AaCheck, AaPatch, AaResult, check_aa_script, check_aa_script_image,
     check_aa_script_session, run_aa_record_session, run_aa_script, run_aa_script_image,
     run_aa_script_session,
+};
+pub use template::{
+    InjectionKind, InjectionTemplate, InjectionTemplateOptions, generate_injection_template_image,
+    generate_injection_template_session,
 };
 
 #[derive(Debug, Default, PartialEq, Eq)]

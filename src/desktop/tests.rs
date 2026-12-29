@@ -1730,3 +1730,207 @@ fn table_values_appear_at_once_and_double_click_asks_for_a_new_one() {
     child.kill().unwrap();
     child.wait().unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn template_fixture_a(value: i32) -> i32 {
+    std::hint::black_box(value).wrapping_add(1)
+}
+
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn template_fixture_b(value: i32) -> i32 {
+    std::hint::black_box(value).wrapping_mul(3)
+}
+
+/// Two templates of the same table, from the request to the running scripts,
+/// switched off in both orders. They used to share the name `INJECT`, which
+/// left a jump into freed memory.
+#[test]
+#[cfg(target_os = "linux")]
+fn injection_templates_and_group_windows_work_from_the_gui() {
+    use cheat_star::{
+        compat::InjectionKind,
+        scan::{AccessedAddressEntry, Launched, WatchRegisters, WritePolicy},
+    };
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Command, Stdio},
+        sync::Arc,
+        time::Duration,
+    };
+
+    if std::env::var_os("CHEAT_STAR_GUI_TEMPLATE_FIXTURE").is_some() {
+        let team = [0x1122_3344_u32, 1, 0x1122_3344, 2];
+        let (a, b) = (
+            template_fixture_a as *const () as usize,
+            template_fixture_b as *const () as usize,
+        );
+        println!("\nready {a:x} {b:x} {:x}", team.as_ptr() as usize);
+        for line in std::io::stdin().lock().lines() {
+            let value: i32 = line.unwrap().parse().unwrap();
+            println!(
+                "{} {}",
+                template_fixture_a(value),
+                template_fixture_b(value)
+            );
+        }
+        std::hint::black_box(&team);
+        return;
+    }
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "desktop::tests::injection_templates_and_group_windows_work_from_the_gui",
+            "--nocapture",
+        ])
+        .env("CHEAT_STAR_GUI_TEMPLATE_FIXTURE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut target = Launched::spawn(&mut command).unwrap();
+    let mut lines = BufReader::new(target.child_mut().stdout.take().unwrap()).lines();
+    let at: Vec<u64> = lines
+        .by_ref()
+        .map(Result::unwrap)
+        .find_map(|s| {
+            let rest = s.strip_prefix("ready ")?;
+            rest.split(' ')
+                .map(|n| u64::from_str_radix(n, 16).ok())
+                .collect()
+        })
+        .unwrap();
+    let mut stdin = target.child_mut().stdin.take().unwrap();
+    let mut call = || {
+        writeln!(stdin, "5").unwrap();
+        lines.next().expect("the target crashed").unwrap()
+    };
+    assert_eq!(call(), "6 15");
+    let session = Arc::new(
+        target
+            .attach_writable_with_policy(WritePolicy::CodePatch)
+            .unwrap(),
+    );
+
+    let ctx = Context::default();
+    style(&ctx);
+    let mut app = App::default();
+    app.scanner.session = Some(Arc::clone(&session));
+    app.doc = Some(Editor::new(Table::empty(), None));
+    let wait = |app: &mut App, what: &str, done: &dyn Fn(&App, &FullOutput) -> bool| {
+        for _ in 0..2000 {
+            let out = frame(&ctx, app, vec![]);
+            if done(app, &out) {
+                return out;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timeout: {what}");
+    };
+    let text = |out: &FullOutput, part: &str| {
+        out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(part)))
+    };
+
+    // A template that becomes ready while a script is open waits for it.
+    app.request_injection_template(&ctx, Arc::clone(&session), at[0], InjectionKind::Aob);
+    app.doc
+        .as_mut()
+        .unwrap()
+        .open_new_script_with("Mine".into(), "// unsaved work".into());
+    frame(&ctx, &mut app, vec![]);
+    for _ in 0..60 {
+        assert!(text(&frame(&ctx, &mut app, vec![]), "// unsaved work"));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.doc.as_mut().unwrap().script_dialog = None;
+
+    for (index, address) in [at[0], at[1]].into_iter().enumerate() {
+        if index == 1 {
+            app.request_injection_template(&ctx, Arc::clone(&session), address, InjectionKind::Aob);
+            let out = frame(&ctx, &mut app, vec![]);
+            assert!(label(&out, "Preparing injection template…").is_some());
+        }
+        wait(&mut app, "template", &|app, _| {
+            app.doc.as_ref().unwrap().script_dialog.is_some()
+        });
+        click(&ctx, &mut app, "Apply");
+        assert_eq!(app.doc.as_ref().unwrap().table.entries.len(), index + 1);
+    }
+
+    click(&ctx, &mut app, "Allow scripts");
+    let toggle = |app: &mut App, index: usize, on: bool| {
+        let doc = app.doc.as_mut().unwrap();
+        let key = doc.table.entries[index].key();
+        doc.scripts.toggle(&ctx, &doc.table, index).unwrap();
+        wait(app, "script", &|app, _| {
+            !app.doc.as_ref().unwrap().scripts.busy()
+        });
+        let scripts = &app.doc.as_ref().unwrap().scripts;
+        assert_eq!(scripts.is_active(key), on, "{:?}", scripts.error(key));
+    };
+    for first in [0, 1] {
+        for index in [0, 1] {
+            toggle(&mut app, index, true);
+            assert_eq!(call(), "6 15");
+        }
+        for index in [first, 1 - first] {
+            toggle(&mut app, index, false);
+            assert_eq!(call(), "6 15");
+        }
+    }
+
+    // A request for a process that is no longer attached is dropped.
+    app.request_injection_template(&ctx, Arc::clone(&session), at[0], InjectionKind::Aob);
+    app.scanner.session = None;
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.template_request.is_none());
+    app.scanner.session = Some(Arc::clone(&session));
+
+    // The two windows open and work at the minimum size in both languages.
+    let entry = |base: u64| AccessedAddressEntry {
+        address: base + 4,
+        base: Some(base),
+        count: 1,
+        last_tid: 1,
+        registers: WatchRegisters {
+            rdi: base,
+            ..Default::default()
+        },
+    };
+    for (language, waiting, copy, note) in [
+        (
+            i18n::Language::English,
+            "Waiting for instruction executions…",
+            "Copy cmp",
+            "With a single item in a group almost every difference looks constant.",
+        ),
+        (
+            i18n::Language::Italian,
+            "In attesa dell’esecuzione dell’istruzione…",
+            "Copia cmp",
+            "Con un solo elemento in un gruppo quasi ogni differenza sembra costante.",
+        ),
+    ] {
+        app.settings.test_language(language);
+        app.scanner
+            .start_instruction_access(Arc::clone(&session), at[0]);
+        wait(&mut app, waiting, &|_, out| label(out, waiting).is_some());
+        app.scanner.insn_access.close();
+        app.scanner.commonality.open(
+            "mov [rdi+4],esi".into(),
+            vec![entry(at[2])],
+            vec![entry(at[2] + 8)],
+        );
+        // The register is chosen by itself, so the comparison is offered.
+        let out = wait(&mut app, "cmp", &|_, out| text(out, "[rdi+4], 1"));
+        assert!(label(&out, copy).is_some());
+        assert!(label(&out, note).is_some());
+        app.scanner.commonality.reset();
+        wait(&mut app, "detach", &|app, _| {
+            !app.scanner.insn_access.is_busy()
+        });
+    }
+}

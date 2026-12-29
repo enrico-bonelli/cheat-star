@@ -147,6 +147,7 @@ impl Process {
 mod access;
 pub mod asm;
 mod chains;
+mod commonality;
 pub mod disasm;
 mod elf;
 mod freeze;
@@ -159,6 +160,10 @@ mod watchpoint;
 pub use access::AccessError;
 pub use asm::{AsmItem, assemble_block, assemble_line};
 pub use chains::Chain;
+pub use commonality::{
+    CommonalityOptions, CommonalityReport, CompareKind, OffsetCommonality, RegisterCommonality,
+    SeparationKind, analyze_registers, classify_separation,
+};
 pub use disasm::{
     Instruction, disassemble_bytes, format_ce_disassembly, instruction_size_bytes, nop_bytes,
     split_disassembled,
@@ -173,8 +178,8 @@ pub use remote::{
     RemoteAllocation, RemoteProt,
 };
 pub use watchpoint::{
-    AccessWatcher, WatchAccess, WatchHitEntry, WatchRegisters, WatchReport, WatchSpec,
-    previous_opcode_in_bytes,
+    AccessWatcher, AccessedAddressEntry, InstructionAddressWatcher, InstructionWatchReport,
+    WatchAccess, WatchHitEntry, WatchRegisters, WatchReport, WatchSpec, previous_opcode_in_bytes,
 };
 mod pagemap;
 mod query;

@@ -364,9 +364,25 @@ impl StructureWindow {
     }
 
     pub fn open_at(&mut self, base: u64) {
+        self.open_many(&[base]);
+    }
+
+    pub fn open_many(&mut self, bases: &[u64]) {
+        let mut unique = Vec::new();
+        for &b in bases {
+            if b != 0 && !unique.contains(&b) {
+                unique.push(b);
+                if unique.len() >= MAX_COLUMNS {
+                    break;
+                }
+            }
+        }
+        if unique.is_empty() {
+            return;
+        }
         self.open = true;
         self.size = DEFAULT_SIZE;
-        self.bases = vec![base];
+        self.bases = unique;
         self.add_input.clear();
         self.fields.clear();
         self.expanded.clear();

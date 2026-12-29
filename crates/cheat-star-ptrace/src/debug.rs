@@ -108,6 +108,204 @@ impl WatchConfig {
     }
 }
 
+/// General-purpose register referenced by a decoded x86/x86-64 memory operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpReg {
+    Rax,
+    Rbx,
+    Rcx,
+    Rdx,
+    Rsi,
+    Rdi,
+    Rbp,
+    Rsp,
+    R8,
+    R9,
+    R10,
+    R11,
+    R12,
+    R13,
+    R14,
+    R15,
+    Eax,
+    Ebx,
+    Ecx,
+    Edx,
+    Esi,
+    Edi,
+    Ebp,
+    Esp,
+    R8d,
+    R9d,
+    R10d,
+    R11d,
+    R12d,
+    R13d,
+    R14d,
+    R15d,
+    Ax,
+    Bx,
+    Cx,
+    Dx,
+    Si,
+    Di,
+    Bp,
+    Sp,
+    /// Index of `xlatb`.
+    Al,
+}
+
+impl GpReg {
+    /// Reads this register's value from `regs`, applying 32-bit or 16-bit masking
+    /// for sub-registers.
+    pub const fn read(self, regs: &Registers) -> u64 {
+        match self {
+            Self::Rax => regs.rax,
+            Self::Rbx => regs.rbx,
+            Self::Rcx => regs.rcx,
+            Self::Rdx => regs.rdx,
+            Self::Rsi => regs.rsi,
+            Self::Rdi => regs.rdi,
+            Self::Rbp => regs.rbp,
+            Self::Rsp => regs.rsp,
+            Self::R8 => regs.r8,
+            Self::R9 => regs.r9,
+            Self::R10 => regs.r10,
+            Self::R11 => regs.r11,
+            Self::R12 => regs.r12,
+            Self::R13 => regs.r13,
+            Self::R14 => regs.r14,
+            Self::R15 => regs.r15,
+            Self::Eax => regs.rax & 0xFFFF_FFFF,
+            Self::Ebx => regs.rbx & 0xFFFF_FFFF,
+            Self::Ecx => regs.rcx & 0xFFFF_FFFF,
+            Self::Edx => regs.rdx & 0xFFFF_FFFF,
+            Self::Esi => regs.rsi & 0xFFFF_FFFF,
+            Self::Edi => regs.rdi & 0xFFFF_FFFF,
+            Self::Ebp => regs.rbp & 0xFFFF_FFFF,
+            Self::Esp => regs.rsp & 0xFFFF_FFFF,
+            Self::R8d => regs.r8 & 0xFFFF_FFFF,
+            Self::R9d => regs.r9 & 0xFFFF_FFFF,
+            Self::R10d => regs.r10 & 0xFFFF_FFFF,
+            Self::R11d => regs.r11 & 0xFFFF_FFFF,
+            Self::R12d => regs.r12 & 0xFFFF_FFFF,
+            Self::R13d => regs.r13 & 0xFFFF_FFFF,
+            Self::R14d => regs.r14 & 0xFFFF_FFFF,
+            Self::R15d => regs.r15 & 0xFFFF_FFFF,
+            Self::Ax => regs.rax & 0xFFFF,
+            Self::Bx => regs.rbx & 0xFFFF,
+            Self::Cx => regs.rcx & 0xFFFF,
+            Self::Dx => regs.rdx & 0xFFFF,
+            Self::Si => regs.rsi & 0xFFFF,
+            Self::Di => regs.rdi & 0xFFFF,
+            Self::Bp => regs.rbp & 0xFFFF,
+            Self::Sp => regs.rsp & 0xFFFF,
+            Self::Al => regs.rax & 0xFF,
+        }
+    }
+}
+
+/// Optional segment base override for an x86/x86-64 memory operand.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SegmentReg {
+    #[default]
+    None,
+    Fs,
+    Gs,
+}
+
+/// Pre-decoded x86/x86-64 memory operand formula evaluated at each execute
+/// breakpoint hit to compute the accessed address and optional base pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MemoryOperand {
+    pub base: Option<GpReg>,
+    pub index: Option<GpReg>,
+    /// SIB index scale (`1`, `2`, `4`, or `8`).
+    pub scale: u8,
+    pub displacement: i64,
+    pub segment: SegmentReg,
+    /// Effective address width in bits (`16`, `32`, or `64`).
+    pub address_size: u8,
+    /// True when the operand is `RIP`/`EIP`-relative.
+    pub ip_relative: bool,
+    /// Encoded instruction length in bytes (added to `RIP` when `ip_relative` is true).
+    pub instruction_len: u8,
+}
+
+impl MemoryOperand {
+    /// Validates SIB scale and address-size width.
+    pub fn validate(&self) -> Result<(), PtraceError> {
+        if !matches!(self.scale, 1 | 2 | 4 | 8) {
+            return Err(PtraceError::InvalidArgument(format!(
+                "invalid memory operand scale {}; expected 1, 2, 4, or 8",
+                self.scale
+            )));
+        }
+        if !matches!(self.address_size, 16 | 32 | 64) {
+            return Err(PtraceError::InvalidArgument(format!(
+                "invalid memory operand address size {}; expected 16, 32, or 64",
+                self.address_size
+            )));
+        }
+        Ok(())
+    }
+
+    const fn mask_offset(&self, value: u64) -> u64 {
+        match self.address_size {
+            16 => value & 0xFFFF,
+            32 => value & 0xFFFF_FFFF,
+            _ => value,
+        }
+    }
+
+    /// Evaluates `(effective_address, base_pointer)` for `regs` with the
+    /// thread's `fs_base` and `gs_base` MSR values.
+    pub fn evaluate(&self, regs: &Registers, fs_base: u64, gs_base: u64) -> (u64, Option<u64>) {
+        let seg_base = match self.segment {
+            SegmentReg::None => 0,
+            SegmentReg::Fs => fs_base,
+            SegmentReg::Gs => gs_base,
+        };
+        if self.ip_relative {
+            let next_ip = regs.rip.wrapping_add(u64::from(self.instruction_len));
+            let offset = self.mask_offset(next_ip.wrapping_add_signed(self.displacement));
+            return (seg_base.wrapping_add(offset), None);
+        }
+        let base_raw = self.base.map_or(0, |r| r.read(regs));
+        let index_raw = self.index.map_or(0, |r| r.read(regs));
+        let scaled = index_raw.wrapping_mul(u64::from(self.scale));
+        let offset = self.mask_offset(
+            base_raw
+                .wrapping_add(scaled)
+                .wrapping_add_signed(self.displacement),
+        );
+        let base_ptr = self
+            .base
+            .map(|_| seg_base.wrapping_add(self.mask_offset(base_raw)));
+        (seg_base.wrapping_add(offset), base_ptr)
+    }
+}
+
+/// Aggregated hit record for a unique memory address accessed by a watched instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddressHit {
+    pub address: u64,
+    pub base: Option<u64>,
+    pub count: u64,
+    pub last_tid: u32,
+    pub registers: Registers,
+}
+
+/// Point-in-time snapshot of unique memory addresses accessed by an instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddressSnapshot {
+    pub hits: Vec<AddressHit>,
+    pub total_hits: u64,
+    pub truncated: bool,
+    pub active: bool,
+    pub error: Option<String>,
+}
+
 /// Point-in-time snapshot of hardware breakpoint hits from [`HwWatcher::hits`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatchSnapshot {
@@ -189,7 +387,8 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use crate::debug::{
-        Registers, WatchConfig, WatchHit, WatchKind, WatchSnapshot, encode_dr7_slots,
+        AddressHit, AddressSnapshot, MemoryOperand, Registers, WatchConfig, WatchHit, WatchKind,
+        WatchSize, WatchSnapshot, encode_dr7_slots,
     };
     use crate::error::PtraceError;
     use crate::lock::PidGuard;
@@ -239,6 +438,83 @@ mod imp {
         truncated: bool,
         active: bool,
         error: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct AddressSharedState {
+        hits: HashMap<u64, AddressHit>,
+        total_hits: u64,
+        truncated: bool,
+        active: bool,
+        error: Option<String>,
+    }
+
+    enum HitCollector {
+        ByRip(Arc<Mutex<SharedState>>),
+        ByAddress {
+            operand: MemoryOperand,
+            max_unique_addresses: usize,
+            state: Arc<Mutex<AddressSharedState>>,
+        },
+    }
+
+    impl HitCollector {
+        fn set_active(&self, active: bool) {
+            match self {
+                Self::ByRip(state) => {
+                    let mut guard = state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.active = active;
+                }
+                Self::ByAddress { state, .. } => {
+                    let mut guard = state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.active = active;
+                }
+            }
+        }
+
+        fn finish(&self, final_err: Option<&PtraceError>) {
+            match self {
+                Self::ByRip(state) => {
+                    let mut guard = state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.active = false;
+                    if let Some(e) = final_err {
+                        guard.error = Some(e.to_string());
+                    }
+                }
+                Self::ByAddress { state, .. } => {
+                    let mut guard = state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.active = false;
+                    if let Some(e) = final_err {
+                        guard.error = Some(e.to_string());
+                    }
+                }
+            }
+        }
+
+        fn record(
+            &self,
+            slot: u8,
+            max_unique_rips: usize,
+            tid: u32,
+            regs: &libc::user_regs_struct,
+        ) {
+            match self {
+                Self::ByRip(state) => record_hit(state, slot, max_unique_rips, tid, regs),
+                Self::ByAddress {
+                    operand,
+                    max_unique_addresses,
+                    state,
+                } => record_address_hit(state, *operand, *max_unique_addresses, tid, regs),
+            }
+        }
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -793,11 +1069,45 @@ mod imp {
         }
     }
 
+    fn record_address_hit(
+        state: &Mutex<AddressSharedState>,
+        operand: MemoryOperand,
+        max_unique_addresses: usize,
+        tid: u32,
+        regs: &libc::user_regs_struct,
+    ) {
+        let reg_snap = registers_from_libc(regs);
+        let (address, base) = operand.evaluate(&reg_snap, regs.fs_base, regs.gs_base);
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.total_hits = guard.total_hits.saturating_add(1);
+        if let Some(entry) = guard.hits.get_mut(&address) {
+            entry.count = entry.count.saturating_add(1);
+            entry.base = base;
+            entry.last_tid = tid;
+            entry.registers = reg_snap;
+        } else if guard.hits.len() < max_unique_addresses {
+            guard.hits.insert(
+                address,
+                AddressHit {
+                    address,
+                    base,
+                    count: 1,
+                    last_tid: tid,
+                    registers: reg_snap,
+                },
+            );
+        } else {
+            guard.truncated = true;
+        }
+    }
+
     fn debugger_loop(
         pid: u32,
         configs: Vec<WatchConfig>,
         dr7: u64,
-        state: Arc<Mutex<SharedState>>,
+        collector: HitCollector,
         stop_flag: Arc<AtomicBool>,
         ready_tx: mpsc::SyncSender<Result<(), PtraceError>>,
     ) -> Result<(), PtraceError> {
@@ -812,12 +1122,7 @@ mod imp {
             }
         };
 
-        {
-            let mut guard = state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.active = true;
-        }
+        collector.set_active(true);
         let _ = ready_tx.send(Ok(()));
 
         let active_mask = (1u64 << configs.len()) - 1;
@@ -923,8 +1228,7 @@ mod imp {
                                         let mut needs_rf = false;
                                         for (slot, cfg) in configs.iter().enumerate() {
                                             if (dr6 & (1u64 << slot)) != 0 {
-                                                record_hit(
-                                                    &state,
+                                                collector.record(
                                                     slot as u8,
                                                     cfg.max_unique_rips,
                                                     tid,
@@ -1027,15 +1331,7 @@ mod imp {
         let detach_res = detach_all_cleanly(&mut tracked, configs.len());
 
         let final_err = runtime_err.or_else(|| detach_res.err());
-        {
-            let mut guard = state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.active = false;
-            if let Some(ref e) = final_err {
-                guard.error = Some(e.to_string());
-            }
-        }
+        collector.finish(final_err.as_ref());
         match final_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -1068,13 +1364,13 @@ mod imp {
             let stop_flag = Arc::new(AtomicBool::new(false));
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), PtraceError>>(1);
 
-            let thread_state = Arc::clone(&state);
+            let collector = HitCollector::ByRip(Arc::clone(&state));
             let thread_stop = Arc::clone(&stop_flag);
             let owned_configs = configs.to_vec();
             let handle = thread::Builder::new()
                 .name(format!("cs-ptrace-dbg-{pid}"))
                 .spawn(move || {
-                    debugger_loop(pid, owned_configs, dr7, thread_state, thread_stop, ready_tx)
+                    debugger_loop(pid, owned_configs, dr7, collector, thread_stop, ready_tx)
                 })
                 .map_err(PtraceError::Io)?;
 
@@ -1144,6 +1440,121 @@ mod imp {
             let _ = self.stop();
         }
     }
+
+    pub(super) struct AddressWatcherInner {
+        state: Arc<Mutex<AddressSharedState>>,
+        stop_flag: Arc<AtomicBool>,
+        thread: Option<JoinHandle<Result<(), PtraceError>>>,
+        pid_guard: Option<PidGuard>,
+    }
+
+    impl AddressWatcherInner {
+        pub(super) fn start(
+            pid: u32,
+            instruction_address: u64,
+            operand: MemoryOperand,
+            max_unique_addresses: usize,
+        ) -> Result<Self, PtraceError> {
+            if pid == 0 {
+                return Err(PtraceError::InvalidArgument(
+                    "target pid must be non-zero".into(),
+                ));
+            }
+            if pid == std::process::id() {
+                return Err(PtraceError::InvalidArgument(
+                    "cannot attach AddressWatcher to self process".into(),
+                ));
+            }
+            operand.validate()?;
+            let cfg = WatchConfig {
+                address: instruction_address,
+                kind: WatchKind::Execute,
+                size: WatchSize::Byte1,
+                max_unique_rips: 1,
+            };
+            let configs = vec![cfg];
+            let dr7 = encode_dr7_slots(&configs)?;
+            let pid_guard = PidGuard::acquire(pid, "AddressWatcher")?;
+
+            let state = Arc::new(Mutex::new(AddressSharedState::default()));
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), PtraceError>>(1);
+
+            let collector = HitCollector::ByAddress {
+                operand,
+                max_unique_addresses,
+                state: Arc::clone(&state),
+            };
+            let thread_stop = Arc::clone(&stop_flag);
+            let handle = thread::Builder::new()
+                .name(format!("cs-ptrace-addr-{pid}"))
+                .spawn(move || debugger_loop(pid, configs, dr7, collector, thread_stop, ready_tx))
+                .map_err(PtraceError::Io)?;
+
+            match ready_rx.recv() {
+                Ok(Ok(())) => Ok(Self {
+                    state,
+                    stop_flag,
+                    thread: Some(handle),
+                    pid_guard: Some(pid_guard),
+                }),
+                Ok(Err(err)) => {
+                    let _ = handle.join();
+                    drop(pid_guard);
+                    Err(err)
+                }
+                Err(_) => {
+                    let _ = handle.join();
+                    drop(pid_guard);
+                    Err(PtraceError::Io(std::io::Error::other(
+                        "debugger thread terminated unexpectedly during attach",
+                    )))
+                }
+            }
+        }
+
+        pub(super) fn hits(&self) -> AddressSnapshot {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut hits: Vec<AddressHit> = guard.hits.values().copied().collect();
+            hits.sort_unstable_by(|a, b| {
+                b.count
+                    .cmp(&a.count)
+                    .then_with(|| a.address.cmp(&b.address))
+            });
+            AddressSnapshot {
+                hits,
+                total_hits: guard.total_hits,
+                truncated: guard.truncated,
+                active: guard.active,
+                error: guard.error.clone(),
+            }
+        }
+
+        pub(super) fn stop(&mut self) -> Result<(), PtraceError> {
+            self.stop_flag.store(true, Ordering::Release);
+            let res = if let Some(handle) = self.thread.take() {
+                match handle.join() {
+                    Ok(r) => r,
+                    Err(_) => Err(PtraceError::Io(std::io::Error::other(
+                        "debugger thread panicked",
+                    ))),
+                }
+            } else {
+                Ok(())
+            };
+            let _ = self.pid_guard.take();
+            res
+        }
+    }
+
+    impl Drop for AddressWatcherInner {
+        fn drop(&mut self) {
+            let _ = self.stop();
+        }
+    }
 }
 
 /// Active hardware breakpoint / watchpoint session attached to a target process.
@@ -1203,6 +1614,76 @@ impl HwWatcher {
     /// thread remains stuck in uninterruptible sleep (`D`-state) past the
     /// teardown timeout (3 s), the kernel cannot detach it until it leaves
     /// `D`-state and this method returns [`PtraceError::Timeout`].
+    pub fn stop(&mut self) -> Result<(), PtraceError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            self.inner.stop()
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            Ok(())
+        }
+    }
+}
+
+/// Active execute-breakpoint watcher that records every unique effective memory
+/// address accessed by a single instruction ("Find out what addresses this
+/// instruction accesses").
+pub struct AddressWatcher {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    inner: imp::AddressWatcherInner,
+}
+
+impl AddressWatcher {
+    /// Attaches to all threads of `pid`, arms an execute hardware breakpoint on
+    /// `instruction_address`, and aggregates unique memory addresses evaluated
+    /// from `operand` on every hit.
+    pub fn start(
+        pid: u32,
+        instruction_address: u64,
+        operand: MemoryOperand,
+        max_unique_addresses: usize,
+    ) -> Result<Self, PtraceError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            Ok(Self {
+                inner: imp::AddressWatcherInner::start(
+                    pid,
+                    instruction_address,
+                    operand,
+                    max_unique_addresses,
+                )?,
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = (pid, instruction_address, operand, max_unique_addresses);
+            Err(PtraceError::Unsupported(
+                "AddressWatcher is only supported on Linux x86_64".into(),
+            ))
+        }
+    }
+
+    /// Returns a point-in-time snapshot of all unique accessed addresses.
+    pub fn hits(&self) -> AddressSnapshot {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            self.inner.hits()
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            AddressSnapshot {
+                hits: Vec::new(),
+                total_hits: 0,
+                truncated: false,
+                active: false,
+                error: Some("unsupported platform".into()),
+            }
+        }
+    }
+
+    /// Stops the debugger thread, clears `DR0`/`DR6`/`DR7` on every tracked
+    /// thread, detaches cleanly, and releases the PID lock.
     pub fn stop(&mut self) -> Result<(), PtraceError> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
@@ -1420,5 +1901,90 @@ mod tests {
             max_unique_rips: 64,
         };
         assert!(ok_align_8.validate().is_ok());
+    }
+
+    #[test]
+    fn memory_operand_evaluate_handles_sib_32bit_ip_rel_and_segments() {
+        let regs = Registers {
+            rip: 0x0001_4000_1000,
+            rax: 0x0000_0003,
+            rbx: 0x7FFF_0000_1000,
+            rcx: 0x0000_0001_2000_0010,
+            ..Registers::default()
+        };
+
+        // 64-bit [rbx + rax*4 + 0x18]
+        let op64 = MemoryOperand {
+            base: Some(GpReg::Rbx),
+            index: Some(GpReg::Rax),
+            scale: 4,
+            displacement: 0x18,
+            segment: SegmentReg::None,
+            address_size: 64,
+            ip_relative: false,
+            instruction_len: 5,
+        };
+        assert!(op64.validate().is_ok());
+        assert_eq!(
+            op64.evaluate(&regs, 0, 0),
+            (0x7FFF_0000_1000 + 3 * 4 + 0x18, Some(0x7FFF_0000_1000))
+        );
+
+        // 32-bit [ecx - 0x20] wraps within 32 bits and masks upper bits of rcx.
+        let op32 = MemoryOperand {
+            base: Some(GpReg::Ecx),
+            index: None,
+            scale: 1,
+            displacement: -0x20,
+            segment: SegmentReg::None,
+            address_size: 32,
+            ip_relative: false,
+            instruction_len: 3,
+        };
+        assert_eq!(op32.evaluate(&regs, 0, 0), (0x1FFF_FFF0, Some(0x2000_0010)));
+
+        // RIP-relative [rip + 0x200] with 7-byte instruction.
+        let op_rip = MemoryOperand {
+            base: None,
+            index: None,
+            scale: 1,
+            displacement: 0x200,
+            segment: SegmentReg::None,
+            address_size: 64,
+            ip_relative: true,
+            instruction_len: 7,
+        };
+        assert_eq!(op_rip.evaluate(&regs, 0, 0), (0x0001_4000_1207, None));
+
+        // Segment override gs:[0x30]
+        let op_gs = MemoryOperand {
+            base: None,
+            index: None,
+            scale: 1,
+            displacement: 0x30,
+            segment: SegmentReg::Gs,
+            address_size: 64,
+            ip_relative: false,
+            instruction_len: 9,
+        };
+        assert_eq!(
+            op_gs.evaluate(&regs, 0x1000, 0x7F00_0000),
+            (0x7F00_0030, None)
+        );
+
+        // Invalid scale / address size rejected.
+        let bad_scale = MemoryOperand { scale: 3, ..op64 };
+        assert!(matches!(
+            bad_scale.validate(),
+            Err(PtraceError::InvalidArgument(_))
+        ));
+        let bad_width = MemoryOperand {
+            address_size: 24,
+            ..op64
+        };
+        assert!(matches!(
+            bad_width.validate(),
+            Err(PtraceError::InvalidArgument(_))
+        ));
     }
 }

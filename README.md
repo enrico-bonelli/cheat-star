@@ -7,7 +7,7 @@
 ![Rust: Edition 2024](https://img.shields.io/badge/Rust-Edition%202024-orange)
 ![Core Safety: forbid(unsafe_code)](https://img.shields.io/badge/Core-forbid(unsafe__code)-brightgreen)
 
-[English Guide](GUIDE.md) · [Guida Italiana](GUIDA.md) · [Compatibility Matrix](COMPATIBILITY.md) · [Linux Releases & AppImage](RELEASE.md)
+[English Guide](GUIDE.md) · [Guida Italiana](GUIDA.md) · [Compatibility Matrix](COMPATIBILITY.md) ([italiano](COMPATIBILITY-IT.md)) · [Linux Releases & AppImage](RELEASE.md)
 
 ---
 
@@ -31,6 +31,7 @@ Cheat Star lets you inspect, edit, and run Cheat Engine XML tables (`.CT`) nativ
 - **Opt-in live writes & Freezer:** Explicit `ReadWrite` mode with conservative `WritePolicy::PrivateData` (`rw-p`) by default, `WritePolicy::CodePatch` opt-in for executable code, and a concurrent `Freezer` engine with synchronization barriers on both fixed addresses and moving pointer chains.
 - **Resizable Memory Browser (Hex + Disassembly):** Pure-Rust x86/x86-64 disassembly and inline assembly powered by `iced-x86` (`Follow target`, `Back`, `NOP`, inline instruction replacement, `F2` live byte/value editing, remembered data type on right-click `Add address…`).
 - **Hardware Watchpoints (`DR0–DR3` — "Find what writes / accesses"):** Up to 4 simultaneous hardware watchpoints across all threads (`PTRACE_SEIZE` + `PTRACE_O_TRACECLONE` + `PTRACE_O_TRACEEXEC` + `PTRACE_LISTEN`), per-hit `CS` 32/64-bit trap-RIP decoding, register inspector, and 1-click jump to Disassembly.
+- **Shared-code tools:** Find every address an instruction accesses, compare two groups of structures to find the field that tells them apart, and generate AOB or Code Injection scripts ([guide](GUIDE.md#memory-viewer)).
 
 ### Auto Assembler, Code Caves & Persistent Lua 5.3
 - **Tables for other game versions:** Warns before a script overwrites code it was not written for, and finds the new addresses from the original instructions kept in the table ([guide](GUIDE.md#tables-for-another-game-version)).
@@ -66,15 +67,15 @@ Cheat Star lets you inspect, edit, and run Cheat Engine XML tables (`.CT`) nativ
 Download the latest `Cheat_Star-*-x86_64.AppImage` (linked against Debian 12 `GLIBC_2.36` ceiling) and run:
 
 ```sh
-chmod +x Cheat_Star-0.9.2-x86_64.AppImage
-./Cheat_Star-0.9.2-x86_64.AppImage
+chmod +x Cheat_Star-0.9.3-x86_64.AppImage
+./Cheat_Star-0.9.3-x86_64.AppImage
 ```
 
 Optional desktop menu integration:
 
 ```sh
-./Cheat_Star-0.9.2-x86_64.AppImage --install-desktop
-./Cheat_Star-0.9.2-x86_64.AppImage --uninstall-desktop
+./Cheat_Star-0.9.3-x86_64.AppImage --install-desktop
+./Cheat_Star-0.9.3-x86_64.AppImage --uninstall-desktop
 ```
 
 See [RELEASE.md](RELEASE.md) for checksum verification and clean-room build details.
@@ -122,7 +123,7 @@ See [GUIDE.md](GUIDE.md) (or [GUIDA.md](GUIDA.md) in Italian) for the full deskt
 
 ```text
 cheat-star/
-├── crates/cheat-star-ptrace/   # Isolated Linux x86_64 ptrace crate (all 21 unsafe blocks in sys.rs)
+├── crates/cheat-star-ptrace/   # Isolated Linux x86_64 ptrace crate (all unsafe blocks in sys.rs)
 │   └── src/{sys,remote,debug,lock,error}.rs
 ├── src/
 │   ├── lib.rs                  # Lossless .CT XML model (#![forbid(unsafe_code)])
@@ -132,7 +133,7 @@ cheat-star/
 │   ├── compat/                 # Multi-pass Auto Assembler engine, static analyzers, CT graph
 │   ├── lua/                    # Sandboxed Lua 5.3 VM, CE API parity, persistent live runtime
 │   ├── desktop/                # egui/eframe UI, opt-in script runner, dialogs, profiler
-│   ├── memory/                 # Resizable Hex, Disassembly & Hardware Watchpoint windows
+│   ├── memory/                 # Hex, Disassembly, Watchpoint, Accessed addresses & Commonality windows
 │   └── terminal.rs             # JSONL interactive session protocol
 ├── tests/                      # Linux child fixture, Windows Wine/Proton, Lua/AA/GUI suites
 └── packaging/                  # Offline check.sh, AppImage build.sh, verify.sh, windows-check.sh

@@ -39,11 +39,15 @@ impl Dialog {
     }
 
     pub fn new_entry() -> Self {
+        Self::new_entry_with(tr("Auto Assemble script").into(), AA_TEMPLATE.into())
+    }
+
+    pub fn new_entry_with(description: String, script: String) -> Self {
         Self {
             target: Target::NewEntry,
             title: tr("New script").into(),
-            description: tr("Auto Assemble script").into(),
-            text: AA_TEMPLATE.into(),
+            description,
+            text: script,
             validation: None,
             error: None,
         }
@@ -76,6 +80,10 @@ impl Editor {
 
     pub fn open_new_script_editor(&mut self) {
         self.script_dialog = Some(Dialog::new_entry());
+    }
+
+    pub fn open_new_script_with(&mut self, description: String, script: String) {
+        self.script_dialog = Some(Dialog::new_entry_with(description, script));
     }
 
     pub fn open_table_lua_editor(&mut self) {

@@ -1841,11 +1841,15 @@ fn cli_alloc_dealloc_code_cave_and_watchpoint_commands() {
         vec![
             json!({"op":"alloc","size":4096,"allow_code_patch":true}),
             json!({"op":"watch_start","address":0x1000,"kind":"write","size":4}),
+            json!({"op":"watch_instruction_start","address":0x1000}),
+            json!({"op":"commonality_scan","group1":[0x1000],"group2":[0x2000]}),
             json!({"op":"quit"}),
         ],
     );
     assert_eq!(img_replies[0]["code"], "unsupported", "{img_replies:?}");
     assert_eq!(img_replies[1]["code"], "unsupported", "{img_replies:?}");
+    assert_eq!(img_replies[2]["code"], "unsupported", "{img_replies:?}");
+    assert_eq!(img_replies[3]["code"], "unsupported", "{img_replies:?}");
 
     // 2. Live read-only session rejects alloc/dealloc with code "read_only" while watch_start works.
     let mut ro_cmd = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
@@ -1867,10 +1871,84 @@ fn cli_alloc_dealloc_code_cave_and_watchpoint_commands() {
     assert_eq!(ws["active"], true, "{ws}");
     let ws_dup = ro.call(json!({"op":"watch_start","address":ro_score,"kind":"write","size":4}));
     assert_eq!(ws_dup["code"], "busy", "{ws_dup}");
+    let wis_busy = ro.call(json!({"op":"watch_instruction_start","address":ro_score}));
+    assert_eq!(wis_busy["code"], "busy", "{wis_busy}");
     let wh = ro.call(json!({"op":"watch_hits"}));
     assert_eq!(wh["active"], true, "{wh}");
     let wstop = ro.call(json!({"op":"watch_stop"}));
     assert_eq!(wstop["active"], false, "{wstop}");
+
+    // Find a valid instruction with a memory operand in the fixture's executable module
+    // and exercise watch_instruction_start / hits / stop.
+    let mods = ro.call(json!({"op":"modules"}));
+    let main_base = mods["modules"][0]["base"].as_u64().unwrap();
+    let dis = ro.call(json!({"op":"disassemble","address":main_base + 0x1000,"count":64}));
+    let mem_insn_addr = dis["instructions"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter().find_map(|r| {
+                let text = r["text"].as_str()?;
+                (r["valid"].as_bool() == Some(true)
+                    && (text.contains('[')
+                        || text.starts_with("push ")
+                        || text.starts_with("pop ")))
+                .then(|| r["address"].as_u64())
+                .flatten()
+            })
+        })
+        .expect("memory-accessing instruction in fixture");
+    let wis = ro.call(json!({"op":"watch_instruction_start","address":mem_insn_addr}));
+    assert_eq!(wis["active"], true, "{wis}");
+    assert_eq!(wis["instruction_address"], mem_insn_addr, "{wis}");
+    let ws_busy = ro.call(json!({"op":"watch_start","address":ro_score,"kind":"write","size":4}));
+    assert_eq!(ws_busy["code"], "busy", "{ws_busy}");
+    let wih = ro.call(json!({"op":"watch_instruction_hits"}));
+    assert_eq!(wih["active"], true, "{wih}");
+    let wistop = ro.call(json!({"op":"watch_instruction_stop"}));
+    assert_eq!(wistop["active"], false, "{wistop}");
+
+    // Generate AOB and Code Injection templates via JSONL on the live fixture.
+    let aob_tpl = ro.call(json!({
+        "op": "injection_template",
+        "address": mem_insn_addr,
+        "kind": "aob",
+    }));
+    assert_eq!(aob_tpl["kind"], "aob", "{aob_tpl}");
+    assert!(
+        aob_tpl["script"]
+            .as_str()
+            .is_some_and(|s| s.contains("[ENABLE]") && s.contains("aobscanmodule(")),
+        "{aob_tpl}"
+    );
+    let code_tpl = ro.call(json!({
+        "op": "injection_template",
+        "address": mem_insn_addr,
+        "kind": "code",
+    }));
+    assert_eq!(code_tpl["kind"], "code", "{code_tpl}");
+    assert!(
+        code_tpl["script"]
+            .as_str()
+            .is_some_and(|s| s.contains("assert(") && s.contains("[DISABLE]")),
+        "{code_tpl}"
+    );
+
+    // Commonality scan comparing two readable addresses in the live fixture.
+    let comm = ro.call(json!({
+        "op": "commonality_scan",
+        "source": "RCX",
+        "group1": [ro_score],
+        "group2": [ro_score + 4],
+        "size": 16,
+    }));
+    assert_eq!(comm["source_name"], "RCX", "{comm}");
+    assert_eq!(comm["group1_count"], 1, "{comm}");
+    assert_eq!(comm["group2_count"], 1, "{comm}");
+    assert!(
+        comm["matches"].as_array().is_some_and(|m| !m.is_empty()),
+        "expected commonality matches between score and score+4: {comm}"
+    );
+
     assert_eq!(ro.call(json!({"op":"quit"})), json!({"quit":true}));
     ro.finish();
 

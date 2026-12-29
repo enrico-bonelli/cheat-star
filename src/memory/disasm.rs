@@ -1,6 +1,9 @@
 //! Asynchronous x86/x86-64 disassembly view inside the memory browser.
 use super::*;
-use cheat_star::scan::{Instruction, format_ce_disassembly};
+use cheat_star::{
+    compat::InjectionKind,
+    scan::{Instruction, format_ce_disassembly},
+};
 
 pub(super) const COUNT: usize = 64;
 const MAX_HISTORY: usize = 64;
@@ -17,6 +20,11 @@ pub(super) enum Event {
     Select(u64),
     Follow(u64),
     Back,
+    FindAccessedAddresses(u64),
+    GenerateTemplate {
+        address: u64,
+        kind: InjectionKind,
+    },
     Nop {
         address: u64,
         expected: Vec<u8>,
@@ -279,6 +287,46 @@ impl View {
                     } else if response.clicked() {
                         event = Some(Event::Select(insn.address));
                     }
+                    if insn.valid {
+                        response.context_menu(|ui| {
+                            if ui
+                                .button(tr("Find out what addresses this instruction accesses"))
+                                .clicked()
+                            {
+                                event = Some(Event::FindAccessedAddresses(insn.address));
+                                ui.close();
+                            }
+                            if ui.button(tr("AOB Injection template")).clicked() {
+                                event = Some(Event::GenerateTemplate {
+                                    address: insn.address,
+                                    kind: InjectionKind::Aob,
+                                });
+                                ui.close();
+                            }
+                            if ui.button(tr("Code Injection template")).clicked() {
+                                event = Some(Event::GenerateTemplate {
+                                    address: insn.address,
+                                    kind: InjectionKind::Code,
+                                });
+                                ui.close();
+                            }
+                            ui.separator();
+                            if let Some(target) = insn.branch_target
+                                && ui.button(tr("Follow target")).clicked()
+                            {
+                                event = Some(Event::Follow(target));
+                                ui.close();
+                            }
+                            if ui.button(tr("Copy instruction")).clicked() {
+                                ui.ctx().copy_text(format_ce_disassembly(insn));
+                                ui.close();
+                            }
+                            if ui.button(tr("Copy bytes")).clicked() {
+                                ui.ctx().copy_text(insn.hex.clone());
+                                ui.close();
+                            }
+                        });
+                    }
                 }
             }
         });
@@ -314,6 +362,33 @@ impl View {
                 && let Some(insn) = current.as_ref()
             {
                 ui.ctx().copy_text(insn.hex.clone());
+            }
+            if ui
+                .add_enabled(
+                    current.as_ref().is_some_and(|i| i.valid),
+                    egui::Button::new(tr("Find accessed addresses")),
+                )
+                .on_hover_text(tr("Find out what addresses this instruction accesses"))
+                .clicked()
+                && let Some(insn) = current.as_ref()
+            {
+                event = Some(Event::FindAccessedAddresses(insn.address));
+            }
+            if ui
+                .add_enabled(
+                    current.as_ref().is_some_and(|i| i.valid),
+                    egui::Button::new(tr("AOB Injection")),
+                )
+                .on_hover_text(tr(
+                    "Generate a unique AOB Injection Auto Assembler template in the Script Editor",
+                ))
+                .clicked()
+                && let Some(insn) = current.as_ref()
+            {
+                event = Some(Event::GenerateTemplate {
+                    address: insn.address,
+                    kind: InjectionKind::Aob,
+                });
             }
             if writable
                 && ui

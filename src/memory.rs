@@ -1,10 +1,13 @@
 //! Memory browser bound to the current scanner session.
+mod accessed;
+mod commonality;
 mod disasm;
 mod grid;
 mod structure;
 mod watchpoint;
 use crate::desktop::i18n::tr;
 use crate::desktop::{ACCENT, INK, MUTED, SURFACE, TEXT, kind_picker, primary};
+pub use accessed::{InstructionAccessAction, InstructionAccessWindow};
 use anyhow::{Result, ensure};
 use cheat_star::{
     Address, Record,
@@ -14,10 +17,11 @@ use cheat_star::{
         nop_bytes,
     },
 };
+pub use commonality::{CommonalityAction, CommonalityWindow};
 use eframe::egui::{self, Align2, Color32, Context, FontId, Key, RichText, Sense, Ui, pos2, vec2};
 use std::time::{Duration, Instant};
 pub use structure::StructureWindow;
-pub use watchpoint::{WatchpointWindow, watch_size_for_kind};
+pub use watchpoint::{WatchpointAction, WatchpointWindow, watch_size_for_kind};
 
 const INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const DEFAULT_PAGE: usize = 4096;
@@ -117,6 +121,8 @@ pub struct Viewer {
     reveal: bool,
     pub draft: Option<super::watch::Draft>,
     pub dissect: Option<u64>,
+    pub find_accessed_addresses: Option<u64>,
+    pub generate_template: Option<(u64, cheat_star::compat::InjectionKind)>,
     pub request_writes: bool,
     pub wrote: bool,
     focus_value: bool,
@@ -550,6 +556,14 @@ impl Viewer {
                             self.disasm.pages = pages;
                             ui.ctx().request_repaint();
                         }
+                    }
+                    disasm::Event::FindAccessedAddresses(address) => {
+                        self.find_accessed_addresses = Some(address);
+                        ui.ctx().request_repaint();
+                    }
+                    disasm::Event::GenerateTemplate { address, kind } => {
+                        self.generate_template = Some((address, kind));
+                        ui.ctx().request_repaint();
                     }
                     disasm::Event::Nop { address, expected } => {
                         let outcome = nop_bytes(expected.len()).and_then(|bytes| {

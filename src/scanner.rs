@@ -185,7 +185,11 @@ pub(super) struct Scanner {
     pub hidden: bool,
     pub viewer: crate::desktop::memory::Viewer,
     pub watchpoint: crate::desktop::memory::WatchpointWindow,
+    pub insn_access: crate::desktop::memory::InstructionAccessWindow,
+    pub commonality: crate::desktop::memory::CommonalityWindow,
     pub structure: crate::desktop::memory::StructureWindow,
+    pending_watchpoint: Option<(Arc<Session>, u64, WatchAccess, u8)>,
+    pending_insn_access: Option<(Arc<Session>, u64)>,
     pub(super) visible: visible::VisibleValues,
     picker_open: bool,
     focus_process: bool,
@@ -291,6 +295,53 @@ impl Scanner {
         self.request_edit.take()
     }
 
+    pub fn start_watchpoint(
+        &mut self,
+        session: Arc<Session>,
+        address: u64,
+        kind: WatchAccess,
+        size: u8,
+    ) {
+        self.pending_insn_access = None;
+        if self.insn_access.is_busy() {
+            self.insn_access.stop();
+            self.pending_watchpoint = Some((session, address, kind, size));
+        } else {
+            self.pending_watchpoint = None;
+            self.watchpoint.start(session, address, kind, size);
+        }
+    }
+
+    pub fn start_instruction_access(&mut self, session: Arc<Session>, instruction_address: u64) {
+        self.pending_watchpoint = None;
+        if self.watchpoint.is_busy() {
+            self.watchpoint.stop();
+            self.pending_insn_access = Some((session, instruction_address));
+        } else {
+            self.pending_insn_access = None;
+            self.insn_access.start(session, instruction_address);
+        }
+    }
+
+    pub fn poll_watchers(&mut self, ctx: &eframe::egui::Context) {
+        self.watchpoint.poll_state(ctx);
+        self.insn_access.poll_state(ctx);
+        if self.pending_insn_access.is_some()
+            && !self.watchpoint.is_busy()
+            && let Some((session, addr)) = self.pending_insn_access.take()
+        {
+            self.insn_access.start(session, addr);
+            ctx.request_repaint();
+        }
+        if self.pending_watchpoint.is_some()
+            && !self.insn_access.is_busy()
+            && let Some((session, addr, kind, size)) = self.pending_watchpoint.take()
+        {
+            self.watchpoint.start(session, addr, kind, size);
+            ctx.request_repaint();
+        }
+    }
+
     pub(super) fn select(&mut self, process: Option<Process>) {
         self.range = None;
         self.pointers.cancel_worker();
@@ -301,7 +352,11 @@ impl Scanner {
         self.switching = None;
         self.session = None;
         self.viewer = Default::default();
+        self.pending_watchpoint = None;
+        self.pending_insn_access = None;
         self.watchpoint.close();
+        self.insn_access.close();
+        self.commonality.reset();
         self.structure.reset();
         self.classes.reset();
         self.visible.invalidate();
@@ -514,7 +569,10 @@ impl Scanner {
                     self.last_check = None;
                     self.session = Some(Arc::new(reattached));
                     self.viewer.access_changed();
+                    self.pending_watchpoint = None;
+                    self.pending_insn_access = None;
                     self.watchpoint.close();
+                    self.insn_access.close();
                     self.visible.invalidate();
                     self.error = None;
                 }
@@ -525,7 +583,7 @@ impl Scanner {
 
     pub fn poll(&mut self, ui: &Ui) {
         self.pointers.poll();
-        self.watchpoint.poll_state(ui.ctx());
+        self.poll_watchers(ui.ctx());
         self.poll_attach(ui.ctx());
         if self.job.is_none()
             && self.switching.is_none()
@@ -960,6 +1018,7 @@ impl Scanner {
                 }
             });
         });
+        let mut start_watch: Option<(Arc<Session>, u64, WatchAccess, u8)> = None;
         ScrollArea::vertical()
             .id_salt("scan-hits")
             .show_rows(ui, 28., hits.len(), |ui, range| {
@@ -997,7 +1056,7 @@ impl Scanner {
                                                 request_edit: &mut Option<(u64, Kind)>,
                                                 transfer: &mut Option<Transfer>,
                                                 pointers: &mut pointers::PointerScanner,
-                                                watchpoint: &mut crate::desktop::memory::WatchpointWindow,
+                                                start_watch: &mut Option<(Arc<Session>, u64, WatchAccess, u8)>,
                                                 session: Option<&Arc<Session>>,
                                                 job_none: bool| {
                                     if let Some(session) = session
@@ -1029,21 +1088,21 @@ impl Scanner {
                                             set.snapshot.kind(),
                                         );
                                         if ui.button(tr("Find what writes to this address")).clicked() {
-                                            watchpoint.start(
+                                            *start_watch = Some((
                                                 Arc::clone(session),
                                                 hit.address,
                                                 WatchAccess::Write,
                                                 size,
-                                            );
+                                            ));
                                             ui.close();
                                         }
                                         if ui.button(tr("Find what accesses this address")).clicked() {
-                                            watchpoint.start(
+                                            *start_watch = Some((
                                                 Arc::clone(session),
                                                 hit.address,
                                                 WatchAccess::ReadWrite,
                                                 size,
-                                            );
+                                            ));
                                             ui.close();
                                         }
                                     }
@@ -1055,7 +1114,7 @@ impl Scanner {
                                         &mut self.request_edit,
                                         &mut self.transfer,
                                         &mut self.pointers,
-                                        &mut self.watchpoint,
+                                        &mut start_watch,
                                         self.session.as_ref(),
                                         self.job.is_none(),
                                     );
@@ -1079,7 +1138,7 @@ impl Scanner {
                                         &mut self.request_edit,
                                         &mut self.transfer,
                                         &mut self.pointers,
-                                        &mut self.watchpoint,
+                                        &mut start_watch,
                                         self.session.as_ref(),
                                         self.job.is_none(),
                                     );
@@ -1117,6 +1176,9 @@ impl Scanner {
                     });
                 }
             });
+        if let Some((session, addr, access, size)) = start_watch {
+            self.start_watchpoint(session, addr, access, size);
+        }
     }
 }
 

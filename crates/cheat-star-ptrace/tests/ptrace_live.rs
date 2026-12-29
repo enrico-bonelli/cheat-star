@@ -19,8 +19,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cheat_star_ptrace::{
-    CodePatch, HwWatcher, MemProt, PtraceError, WatchConfig, WatchKind, WatchSize,
-    guarded_code_patch, is_wine_process, remote_mmap, remote_mprotect, remote_munmap,
+    AddressWatcher, CodePatch, GpReg, HwWatcher, MemProt, MemoryOperand, PtraceError, SegmentReg,
+    WatchConfig, WatchKind, WatchSize, guarded_code_patch, is_wine_process, remote_mmap,
+    remote_mprotect, remote_munmap,
 };
 
 const HELPER_ENV: &str = "CHEAT_STAR_PTRACE_HELPER";
@@ -152,6 +153,19 @@ fn helper_child() {
         std::ptr::copy_nonoverlapping(exec_code.as_ptr(), exec_page, exec_code.len());
     }
 
+    // RWX store stub page (`extern "C" fn(*mut u8, u32)`):
+    //   0: 89 77 10     mov dword ptr [rdi + 0x10], esi
+    //   3: c3           ret
+    let store_page = alloc_rwx_page();
+    let store_code: [u8; 4] = [0x89, 0x77, 0x10, 0xc3];
+    // SAFETY: `store_page` is a valid 4096-byte writable mapping and `store_code.len() == 4`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(store_code.as_ptr(), store_page, store_code.len());
+    }
+    let entity_a = Box::into_raw(Box::new([0u8; 64]));
+    let entity_b = Box::into_raw(Box::new([0u8; 64]));
+    let entity_c = Box::into_raw(Box::new([0u8; 64]));
+
     // Dedicated scratch page for `guarded_code_patch` tests.
     let patch_page = alloc_rwx_page();
     // SAFETY: `patch_page` is a valid 4096-byte writable mapping.
@@ -185,7 +199,7 @@ fn helper_child() {
     let mut out = std::io::stdout().lock();
     writeln!(
         out,
-        "READY pid={} anchor={:#x} watched={:#x} watched_b={:#x} spin={:#x} exec={:#x} patch={:#x} leader_flag={:#x}",
+        "READY pid={} anchor={:#x} watched={:#x} watched_b={:#x} spin={:#x} exec={:#x} patch={:#x} leader_flag={:#x} store={:#x} ea={:#x} eb={:#x} ec={:#x}",
         std::process::id(),
         anchor_addr,
         watched as usize as u64,
@@ -194,6 +208,10 @@ fn helper_child() {
         exec_page as usize as u64,
         patch_page as usize as u64,
         leader_spin_flag as usize as u64,
+        store_page as usize as u64,
+        entity_a as usize as u64,
+        entity_b as usize as u64,
+        entity_c as usize as u64,
     )
     .unwrap();
     out.flush().unwrap();
@@ -217,6 +235,29 @@ fn helper_child() {
         match parts[0] {
             "ping" => {
                 writeln!(out, "pong").unwrap();
+            }
+            "store_entities" => {
+                let code_addr = store_page as usize;
+                // SAFETY: `code_addr` points to our valid x86-64 stub
+                // `mov dword ptr [rdi+0x10], esi; ret` in `store_page`.
+                let f: extern "C" fn(*mut u8, u32) = unsafe { std::mem::transmute(code_addr) };
+                for i in 1..=3u32 {
+                    f(entity_a.cast::<u8>(), 100 + i);
+                }
+                for i in 1..=2u32 {
+                    f(entity_b.cast::<u8>(), 200 + i);
+                }
+                let ec_addr = entity_c as usize;
+                let h = thread::spawn(move || {
+                    // SAFETY: Same valid x86-64 stub in `store_page` and `ec_addr`
+                    // outlives this joined thread.
+                    let tf: extern "C" fn(*mut u8, u32) = unsafe { std::mem::transmute(code_addr) };
+                    for i in 1..=4u32 {
+                        tf(ec_addr as *mut u8, 300 + i);
+                    }
+                });
+                h.join().unwrap();
+                writeln!(out, "stored_entities").unwrap();
             }
             "spin_start" => {
                 spin_flag.store(true, Ordering::Release);
@@ -390,12 +431,15 @@ fn helper_child() {
     bg_stop.store(true, Ordering::Release);
     let _ = bg_thread.join();
 
-    // SAFETY: `watched`, `watched_b`, and `leader_spin_flag` were created by
-    // `Box::into_raw` above and all threads are joined.
+    // SAFETY: `watched`, `watched_b`, `leader_spin_flag`, and `entity_*` were
+    // created by `Box::into_raw` above and all threads are joined.
     unsafe {
         drop(Box::from_raw(watched));
         drop(Box::from_raw(watched_b));
         drop(Box::from_raw(leader_spin_flag));
+        drop(Box::from_raw(entity_a));
+        drop(Box::from_raw(entity_b));
+        drop(Box::from_raw(entity_c));
     }
     // Exit immediately so the test harness does not print extra noise after helper_child.
     std::process::exit(0);
@@ -413,6 +457,10 @@ struct TargetChild {
     exec_page: u64,
     patch_page: u64,
     leader_flag: u64,
+    store_page: u64,
+    entity_a: u64,
+    entity_b: u64,
+    entity_c: u64,
 }
 
 impl TargetChild {
@@ -448,6 +496,10 @@ impl TargetChild {
         let mut exec_page = 0u64;
         let mut patch_page = 0u64;
         let mut leader_flag = 0u64;
+        let mut store_page = 0u64;
+        let mut entity_a = 0u64;
+        let mut entity_b = 0u64;
+        let mut entity_c = 0u64;
 
         for token in ready_line.split_whitespace().skip(1) {
             if let Some((k, v)) = token.split_once('=') {
@@ -474,6 +526,12 @@ impl TargetChild {
                     "leader_flag" => {
                         leader_flag = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap()
                     }
+                    "store" => {
+                        store_page = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap()
+                    }
+                    "ea" => entity_a = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap(),
+                    "eb" => entity_b = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap(),
+                    "ec" => entity_c = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap(),
                     _ => {}
                 }
             }
@@ -492,6 +550,10 @@ impl TargetChild {
             exec_page,
             patch_page,
             leader_flag,
+            store_page,
+            entity_a,
+            entity_b,
+            entity_c,
         }
     }
 
@@ -1381,5 +1443,59 @@ fn live_hwwatcher_multi_slot_write_and_execute() {
     assert_eq!(child.cmd("write_b_main 2"), "wrote_b_main 2");
     assert_eq!(child.cmd("write_b_spawned 2"), "wrote_b_spawned 2");
     assert_eq!(child.cmd("exec 5"), "exec_sum 15");
+    assert_eq!(child.cmd("ping"), "pong");
+}
+
+#[test]
+fn live_address_watcher_tracks_distinct_addresses_and_bases_across_threads() {
+    let mut child = TargetChild::spawn();
+    let operand = MemoryOperand {
+        base: Some(GpReg::Rdi),
+        index: None,
+        scale: 1,
+        displacement: 0x10,
+        segment: SegmentReg::None,
+        address_size: 64,
+        ip_relative: false,
+        instruction_len: 3,
+    };
+
+    let mut watcher = AddressWatcher::start(child.pid, child.store_page, operand, 64)
+        .expect("start AddressWatcher");
+
+    assert_eq!(child.cmd("store_entities"), "stored_entities");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let snap = loop {
+        let s = watcher.hits();
+        if s.total_hits >= 9 || Instant::now() >= deadline {
+            break s;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+
+    assert!(snap.active, "AddressWatcher should remain active");
+    assert!(snap.error.is_none(), "unexpected error: {:?}", snap.error);
+    assert_eq!(snap.total_hits, 9, "expected 3 + 2 + 4 = 9 hits: {snap:?}");
+    assert_eq!(snap.hits.len(), 3, "expected 3 unique addresses: {snap:?}");
+
+    // Sorted by count DESC: entity_c (4), entity_a (3), entity_b (2).
+    assert_eq!(snap.hits[0].address, child.entity_c + 0x10);
+    assert_eq!(snap.hits[0].base, Some(child.entity_c));
+    assert_eq!(snap.hits[0].count, 4);
+
+    assert_eq!(snap.hits[1].address, child.entity_a + 0x10);
+    assert_eq!(snap.hits[1].base, Some(child.entity_a));
+    assert_eq!(snap.hits[1].count, 3);
+
+    assert_eq!(snap.hits[2].address, child.entity_b + 0x10);
+    assert_eq!(snap.hits[2].base, Some(child.entity_b));
+    assert_eq!(snap.hits[2].count, 2);
+
+    watcher.stop().expect("clean AddressWatcher stop");
+    assert!(!watcher.hits().active);
+
+    // Executing the instruction again after stop must succeed with zero leftover traps.
+    assert_eq!(child.cmd("store_entities"), "stored_entities");
     assert_eq!(child.cmd("ping"), "pong");
 }

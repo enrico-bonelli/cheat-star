@@ -327,6 +327,91 @@ pub fn tr(s: &str) -> &str {
         "Find pointers to address" => "Trova puntatori all’indirizzo",
         "Find what writes to this address" => "Trova cosa scrive a questo indirizzo",
         "Find what accesses this address" => "Trova cosa accede a questo indirizzo",
+        "Find out what addresses this instruction accesses" => {
+            "Trova a quali indirizzi accede questa istruzione"
+        }
+        "Find accessed addresses" => "Trova indirizzi acceduti",
+        "Accessed addresses" => "Indirizzi acceduti",
+        "Display" => "Formato",
+        "Base" => "Base",
+        "Use base" => "Usa base",
+        "Waiting for instruction executions…" => "In attesa dell’esecuzione dell’istruzione…",
+        "No accessed addresses recorded." => "Nessun indirizzo acceduto registrato.",
+        "Address table truncated (unique address limit reached)." => {
+            "Tabella indirizzi troncata (limite indirizzi univoci raggiunto)."
+        }
+        "Select up to 4 addresses (Ctrl+click / Shift+click) to compare structures side by side" => {
+            "Seleziona fino a 4 indirizzi (Ctrl+clic / Maiusc+clic) per confrontare le strutture affiancate"
+        }
+        "Open Structure Dissect at the base register address instead of the field offset" => {
+            "Apri Disseziona struttura sull’indirizzo del registro base invece che sull’offset del campo"
+        }
+        "Grp" => "Grp",
+        "Group 1" => "Gruppo 1",
+        "Group 2" => "Gruppo 2",
+        "Mark as Group 1" => "Segna come Gruppo 1",
+        "Mark as Group 2" => "Segna come Gruppo 2",
+        "Clear group" => "Rimuovi gruppo",
+        "Clear groups" => "Azzera gruppi",
+        "Mark selected rows as Group 1 (e.g. player)" => {
+            "Segna le righe selezionate come Gruppo 1 (es. giocatore)"
+        }
+        "Mark selected rows as Group 2 (e.g. enemies)" => {
+            "Segna le righe selezionate come Gruppo 2 (es. nemici)"
+        }
+        "Scan for commonalities" => "Cerca differenze tra gruppi",
+        "Mark at least one row as Group 1 (and optionally others as Group 2; unmarked rows are used as Group 2 automatically)" => {
+            "Segna almeno una riga come Gruppo 1 (e opzionalmente altre come Gruppo 2; le righe non segnate entrano automaticamente nel Gruppo 2)"
+        }
+        "Commonality scanner" => "Scanner differenze tra gruppi",
+        "Registers & pointers" => "Registri e puntatori",
+        "Analyzing registers…" => "Analisi registri…",
+        "Follow pointers" => "Segui puntatori",
+        "Also compare offsets inside sub-structures pointed to at depth 2" => {
+            "Confronta anche gli offset nelle sotto-strutture puntate (profondità 2)"
+        }
+        "Include disjoint" => "Includi disgiunti",
+        "Also include offsets whose values do not overlap between groups even if not constant" => {
+            "Includi anche offset i cui valori non si sovrappongono tra i gruppi pur non essendo costanti"
+        }
+        "Filter" => "Filtro",
+        "Constant only" => "Solo costanti",
+        "Constant" => "Costante",
+        "G1 const" => "G1 cost.",
+        "G2 const" => "G2 cost.",
+        "Disjoint" => "Disgiunto",
+        "Match" => "Esito",
+        "Scanning structures…" => "Scansione strutture…",
+        "No separating offsets found in this range. Try another register, larger size, or Follow pointers." => {
+            "Nessun offset discriminante trovato in questo intervallo. Prova un altro registro, una dimensione maggiore o Segui puntatori."
+        }
+        "Select a pointer register (*) above and click Scan." => {
+            "Seleziona un registro puntatore (*) sopra e clicca Scansiona."
+        }
+        "Invalid hexadecimal start offset" => "Offset iniziale esadecimale non valido",
+        "Copy cmp" => "Copia cmp",
+        "Needs a register as source and a constant value that fits in a cmp" => {
+            "Serve un registro come sorgente e un valore costante adatto a un cmp"
+        }
+        "With a single item in a group almost every difference looks constant." => {
+            "Con un solo elemento in un gruppo quasi ogni differenza sembra costante."
+        }
+        "Preparing injection template…" => "Preparazione del template di iniezione…",
+        "No readable structure in one of the two groups" => {
+            "Nessuna struttura leggibile in uno dei due gruppi"
+        }
+        "Dissect G1 vs G2" => "Disseziona G1 vs G2",
+        "Open Structure Dissect comparing up to 2 Group 1 and 2 Group 2 base addresses side by side" => {
+            "Apri Disseziona struttura confrontando fino a 2 indirizzi base del Gruppo 1 e 2 del Gruppo 2 affiancati"
+        }
+        "Browse G1 field" => "Esplora campo G1",
+        "(truncated)" => "(troncato)",
+        "AOB Injection" => "Iniezione AOB",
+        "AOB Injection template" => "Template iniezione AOB",
+        "Code Injection template" => "Template iniezione codice",
+        "Generate a unique AOB Injection Auto Assembler template in the Script Editor" => {
+            "Genera un template Auto Assembler con firma AOB univoca nell’Editor script"
+        }
         "Hardware watchpoint" => "Watchpoint hardware",
         "Writes" => "Scritture",
         "Accesses" => "Accessi",

@@ -45,6 +45,19 @@ pub fn diagnostic(message: &str) -> String {
             "Indirizzo non disponibile · ",
         ),
         ("Cannot read ", "Impossibile leggere "),
+        ("No readable code at ", "Nessun codice leggibile a "),
+        (
+            "No valid x86/x86-64 instruction at ",
+            "Nessuna istruzione x86/x86-64 valida a ",
+        ),
+        (
+            "Instruction does not access memory · ",
+            "L’istruzione non accede alla memoria · ",
+        ),
+        (
+            "Instruction accesses several addresses at once · ",
+            "L’istruzione accede a più indirizzi insieme · ",
+        ),
     ] {
         if let Some(rest) = message.strip_prefix(prefix) {
             return format!("{translated}{}", tr(rest));
@@ -55,6 +68,22 @@ pub fn diagnostic(message: &str) -> String {
         .and_then(|s| s.split_once(" of "))
     {
         return format!("scritti {written} di {total} byte");
+    }
+    if let Some((at, len)) = message
+        .strip_prefix("The code at ")
+        .and_then(|s| s.split_once(" ends after "))
+        .and_then(|(at, s)| Some((at, s.split_once(" bytes, too few")?.0)))
+    {
+        return format!(
+            "Il codice a {at} finisce dopo {len} byte, troppo pochi per un salto di 5. Scegli un’istruzione precedente"
+        );
+    }
+    if let Some(rest) = message.strip_prefix("Need at least ")
+        && let Some((_, at)) = rest.split_once(" at ")
+        && let Some((at, len)) = at.split_once(" (decoded only ")
+    {
+        let len = len.trim_end_matches(')');
+        return format!("Troppo poche istruzioni valide a {at}: {len} byte invece di almeno 5");
     }
     if let Some(n) = message.strip_suffix(" nested entries") {
         return format!("{n} voci annidate");
