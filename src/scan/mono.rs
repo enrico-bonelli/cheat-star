@@ -2,6 +2,7 @@
 //!
 //! The game's own runtime answers all questions, through the functions it
 //! exports for programs that embed it. IL2CPP offers nearly the same ones.
+use super::Kind;
 use super::{
     AccessError, Session, WritePolicy, elf,
     modules::ModuleFormat,
@@ -142,6 +143,33 @@ impl MonoField {
     }
     pub fn is_const(&self) -> bool {
         self.flags & FIELD_LITERAL != 0
+    }
+    /// A structure or an enumeration.
+    pub fn is_value_type(&self) -> bool {
+        self.kind == 0x11
+    }
+    /// A pointer to another object, such as a text or a list.
+    pub fn is_reference(&self) -> bool {
+        !matches!(self.kind, 2..=13 | 0x11)
+    }
+
+    /// How to read the field in a game with pointers of `width` bytes.
+    pub fn value_kind(&self, width: usize) -> Kind {
+        match self.kind {
+            2 | 5 => Kind::U8,
+            4 => Kind::I8,
+            3 | 7 => Kind::U16,
+            6 => Kind::I16,
+            9 => Kind::U32,
+            10 => Kind::I64,
+            11 => Kind::U64,
+            12 => Kind::F32,
+            13 => Kind::F64,
+            // Numbers and value types, of which enumerations are the common ones.
+            8 | 0x11 => Kind::I32,
+            _ if width == 4 => Kind::U32,
+            _ => Kind::U64,
+        }
     }
 }
 

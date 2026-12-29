@@ -1,0 +1,623 @@
+//! `cheat-star --mcp` driven like an agent would, on a live process.
+#![cfg(target_os = "linux")]
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdout, Command, Stdio},
+};
+
+struct Pipe {
+    child: Child,
+    output: BufReader<ChildStdout>,
+}
+
+impl Pipe {
+    fn start(command: &mut Command) -> Self {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        Self { child, output }
+    }
+
+    fn send(&mut self, line: &str) {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{line}").unwrap();
+    }
+
+    fn line(&mut self) -> String {
+        let mut line = String::new();
+        assert_ne!(self.output.read_line(&mut line).unwrap(), 0, "closed");
+        line.trim_end().into()
+    }
+
+    fn ask(&mut self, line: &str) -> String {
+        self.send(line);
+        self.line()
+    }
+
+    fn json(&mut self, message: Value) -> Value {
+        serde_json::from_str(&self.ask(&message.to_string())).unwrap()
+    }
+
+    fn finish(mut self) {
+        drop(self.child.stdin.take());
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn server(args: &[&str]) -> Pipe {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    let mut server = Pipe::start(command.arg("--mcp").args(args));
+    let hello = server.json(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+        "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}));
+    assert_eq!(hello["result"]["protocolVersion"], "2025-06-18");
+    server.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    server
+}
+
+impl Pipe {
+    fn call(&mut self, name: &str, arguments: Value) -> Result<Value, String> {
+        let answer = self.json(json!({"jsonrpc":"2.0","id":"a","method":"tools/call",
+            "params":{"name":name,"arguments":arguments}}));
+        let result = &answer["result"];
+        let text = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{answer}"));
+        if result["isError"] == true {
+            return Err(text.into());
+        }
+        Ok(serde_json::from_str(text).unwrap())
+    }
+
+    fn ok(&mut self, name: &str, arguments: Value) -> Value {
+        self.call(name, arguments)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+}
+
+const FIXTURE: &str = "cheat-star-fixture";
+
+/// Start a program that any other of this user may read, as with
+/// ptrace_scope = 0. Otherwise Linux often only allows its ancestors.
+const READABLE: &str = "import ctypes, os, sys
+ctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0)
+os.execvp(sys.argv[1], sys.argv[1:])";
+
+fn game() -> (Pipe, Value) {
+    let mut game = Pipe::start(Command::new("python3").args([
+        "-c",
+        READABLE,
+        env!("CARGO_BIN_EXE_cheat-star-fixture"),
+    ]));
+    let hello = serde_json::from_str(&game.line()).unwrap();
+    (game, hello)
+}
+
+#[test]
+fn an_agent_finds_a_value_and_writes_a_table() {
+    let (mut game, hello) = game();
+    let mut mcp = server(&["--process", FIXTURE]);
+    let pid = game.child.id();
+    let games = mcp.ok("list_games", json!({}));
+    assert!(
+        games["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["pid"] == pid),
+        "{games}"
+    );
+    assert_eq!(mcp.ok("connect", json!({"pid":pid}))["bits"], 64);
+
+    let first = mcp.ok("first_scan", json!({"kind":"I32","value":"713942875"}));
+    assert!(first["count"].as_u64().unwrap() >= 1);
+    assert_eq!(game.ask("SET score 4242"), "OK");
+    let found = mcp.ok("next_scan", json!({"filter":"exact","value":"4242"}));
+    assert_eq!(found["count"], 1, "{found}");
+    let score = found["results"][0]["address"].as_str().unwrap().to_owned();
+    let place = found["results"][0]["module"].as_str().unwrap().to_owned();
+    let real = hello["fields"]["score"].as_str().unwrap();
+    assert_eq!(score, real.trim_start_matches("0x").to_uppercase());
+    let read = mcp.ok(
+        "read_memory",
+        json!({"address":place,"kind":"I32","count":1}),
+    );
+    assert_eq!(read["rows"][0]["value"], "4242");
+    // A wrong refinement keeps the scan.
+    assert!(mcp.call("next_scan", json!({"filter":"exact"})).is_err());
+    assert_eq!(mcp.ok("scan_results", json!({}))["count"], 1);
+
+    mcp.ok(
+        "start_watch",
+        json!({"address":score,"access":"write","size":4}),
+    );
+    assert_eq!(game.ask("TOUCH"), "OK");
+    let hits = mcp.ok("watch_results", json!({}));
+    assert_eq!(hits["watching"], false);
+    let writer = &hits["instructions"][0];
+    let at = writer["address"].as_str().unwrap().to_owned();
+    assert!(at.starts_with(FIXTURE), "{hits}");
+    let code = mcp.ok("disassemble", json!({"address":at,"count":3}));
+    let line = code["code"][0].as_str().unwrap();
+    assert!(line.starts_with(&at), "{line}");
+    assert!(
+        line.contains(writer["instruction"].as_str().unwrap()),
+        "{line}"
+    );
+
+    let made = mcp.ok("injection_template", json!({"address":at}));
+    let script = made["script"].as_str().unwrap();
+    let check = mcp.ok("check_script", json!({"script":script}));
+    assert_eq!(check["ok"], true, "{check}");
+    assert!(!check["would_write"].as_array().unwrap().is_empty());
+    let broken = mcp.ok(
+        "check_script",
+        json!({"script":"[ENABLE]\nnonsense eax\n[DISABLE]\n"}),
+    );
+    assert_eq!(broken["ok"], false);
+
+    let added = mcp.ok(
+        "add_address",
+        json!({"name":"Score","address":place,"kind":"I32"}),
+    );
+    assert_eq!(added["now"]["value"], "4243", "{added}");
+    let entry = mcp.ok("add_script", json!({"name":"No score","script":"[ENABLE]"}));
+    mcp.ok(
+        "edit_entry",
+        json!({"entry":entry["entry"],"script":script}),
+    );
+    let wrong = json!({"name":"Wrong","address":"nogame.exe+10","kind":"I32"});
+    assert!(mcp.call("add_address", wrong).is_err());
+    assert_eq!(mcp.ok("status", json!({}))["table_entries"], 2);
+    // Offsets are given in reading order and stored the way Cheat Engine does.
+    let root = hello["fields"]["chain_root"].as_str().unwrap();
+    let chain = mcp.ok(
+        "add_address",
+        json!({"name":"Chain","address":root,"kind":"I32","offsets":["20","18"]}),
+    );
+    assert!(chain["now"]["value"].is_string(), "{chain}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("made.CT");
+    mcp.ok("save_table", json!({"path":path}));
+    let again = mcp.call("save_table", json!({"path":path})).unwrap_err();
+    assert!(again.contains("new file name"), "{again}");
+    let other = dir.path().join("script.sh");
+    assert!(mcp.call("save_table", json!({"path":other})).is_err());
+    let table = cheat_star::Table::open(&path).unwrap();
+    assert_eq!(table.entries[0].description.value, "Score");
+    assert_eq!(table.entries[1].script.as_deref(), Some(script));
+    let shown = mcp.ok("read_table", json!({"entry":1}));
+    assert_eq!(shown["script"], script);
+
+    // The game was only read.
+    assert_eq!(game.ask("READ score"), "4243");
+    assert_eq!(game.ask("QUIT"), "OK");
+    game.child.wait().unwrap();
+    let closed = mcp
+        .call("first_scan", json!({"kind":"I32","value":"1"}))
+        .unwrap_err();
+    assert!(closed.contains("The game was closed"), "{closed}");
+    assert_eq!(mcp.ok("status", json!({}))["game"], Value::Null);
+    mcp.finish();
+}
+
+#[test]
+fn only_games_and_programs_named_by_the_user_can_be_opened() {
+    let (game, _) = game();
+    let mut mcp = server(&[]);
+    let pid = game.child.id();
+    let games = mcp.ok("list_games", json!({}));
+    assert!(
+        games["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["pid"] != pid)
+    );
+    let refused = mcp.call("connect", json!({"pid":pid})).unwrap_err();
+    assert!(refused.contains("--process"), "{refused}");
+    assert!(mcp.call("read_memory", json!({"address":"1000"})).is_err());
+    mcp.finish();
+}
+
+/// Version 2026-07-28 has no handshake: every request names its version.
+#[test]
+fn both_protocol_generations_and_wrong_messages_are_answered() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
+    let mut mcp = Pipe::start(command.arg("--mcp"));
+    let request = |method: &str, version: &str, params: Value| {
+        let mut params = params;
+        params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":version,
+            "io.modelcontextprotocol/clientCapabilities":{}});
+        json!({"jsonrpc":"2.0","id":7,"method":method,"params":params})
+    };
+    let now = "2026-07-28";
+    let found = mcp.json(request("server/discover", now, json!({})));
+    assert_eq!(found["id"], 7);
+    assert_eq!(found["result"]["supportedVersions"], json!([now]));
+    let list = mcp.json(request("tools/list", now, json!({})));
+    assert_eq!(list["result"]["resultType"], "complete");
+    assert!(list["result"]["ttlMs"].is_u64());
+    let called = mcp.json(request("tools/call", now, json!({"name":"status"})));
+    assert_eq!(called["result"]["isError"], false, "{called}");
+
+    let mut code = |message: Value| mcp.json(message)["error"]["code"].clone();
+    assert_eq!(code(request("tools/list", "2099-01-01", json!({}))), -32022);
+    assert_eq!(
+        code(request("tools/call", now, json!({"name":"rm"}))),
+        -32602
+    );
+    assert_eq!(code(request("prompts/list", now, json!({}))), -32601);
+    let bare = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+    assert_eq!(code(bare.clone()), -32602);
+    assert_eq!(code(json!([bare])), -32600);
+    let broken: Value = serde_json::from_str(&mcp.ask("{oops")).unwrap();
+    assert_eq!(broken["error"]["code"], -32700);
+
+    // An unknown old version is answered with one that is supported.
+    let old = mcp.json(json!({"jsonrpc":"2.0","id":2,"method":"initialize",
+        "params":{"protocolVersion":"1999-01-01","capabilities":{}}}));
+    assert_eq!(old["result"]["protocolVersion"], "2025-11-25");
+    let list = mcp.json(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}));
+    assert!(list["result"]["tools"].as_array().unwrap().len() > 10);
+    assert!(list["result"]["resultType"].is_null());
+    mcp.finish();
+}
+
+/// Address, length and original bytes of the instruction that adds a point.
+fn score_writer(mcp: &mut Pipe, game: &mut Pipe, score: &str) -> (String, usize, String) {
+    let watch = json!({"address":score,"access":"write","size":4});
+    mcp.ok("start_watch", watch);
+    assert_eq!(game.ask("TOUCH"), "OK");
+    let hits = mcp.ok("watch_results", json!({}));
+    let at = hits["instructions"][0]["address"].as_str().unwrap();
+    let code = mcp.ok("disassemble", json!({"address":at,"count":1}));
+    let line = code["code"][0].as_str().unwrap().to_owned();
+    let hex: String = line.split(" | ").nth(1).unwrap().replace(' ', "");
+    let bytes: Vec<&str> = (0..hex.len()).step_by(2).map(|i| &hex[i..i + 2]).collect();
+    (at.into(), bytes.len(), bytes.join(" "))
+}
+
+fn place(hello: &Value, field: &str) -> String {
+    let at = hello["fields"][field].as_str().unwrap();
+    at.trim_start_matches("0x").to_uppercase()
+}
+
+#[test]
+fn an_agent_examines_structures_pointers_and_tables() {
+    let (mut game, hello) = game();
+    let mut mcp = server(&["--process", FIXTURE]);
+    mcp.ok("connect", json!({"pid":game.child.id()}));
+    let score = place(&hello, "score");
+
+    // Scans: undo, options and groups.
+    mcp.ok(
+        "first_scan",
+        json!({"kind":"I32","value":"713942875","every_byte":true}),
+    );
+    let before = mcp.ok("scan_results", json!({}))["count"].clone();
+    let none = mcp.ok("next_scan", json!({"filter":"exact","value":"1"}));
+    assert_eq!(none["count"], 0);
+    assert_eq!(mcp.ok("undo_scan", json!({}))["count"], before);
+    assert!(mcp.call("undo_scan", json!({})).is_err());
+    let group = mcp.ok("group_scan", json!({"group":"4:713942875"}));
+    let found = |answer: &Value| {
+        let rows = answer["results"].as_array().unwrap();
+        rows.iter().any(|r| r["address"] == score)
+    };
+    assert!(found(&group), "{group}");
+    assert_eq!(game.ask("SET score 4242"), "OK");
+    let left = mcp.ok("group_scan", json!({"group":"4:4242","refine":true}));
+    assert!(found(&left), "{left}");
+    assert_eq!(mcp.ok("scan_results", json!({}))["count"], before);
+
+    let marker = "DE AD 42 19 7E C3 ?? A8 11 9F 6B 04 E2 3C 8D 77";
+    let all = mcp.ok("find_bytes", json!({"pattern":marker}));
+    let one = mcp.ok("find_bytes", json!({"pattern":marker,"module":FIXTURE}));
+    let places = all["places"].as_array().unwrap();
+    assert!(places.contains(&one["places"][0]), "{all} {one}");
+
+    // Which addresses an instruction uses.
+    let (at, ..) = score_writer(&mut mcp, &mut game, &score);
+    mcp.ok("start_instruction_watch", json!({"address":at}));
+    let busy = json!({"address":score,"access":"write","size":4});
+    assert!(mcp.call("start_watch", busy).is_err());
+    assert_eq!(game.ask("TOUCH"), "OK");
+    let used = mcp.ok("watch_results", json!({}));
+    assert_eq!(used["addresses"][0]["address"], score, "{used}");
+    assert_eq!(used["watching"], false);
+
+    // Pointers and structures.
+    let root = place(&hello, "chain_root");
+    let shown = mcp.ok("read_structure", json!({"address":root,"size":8}));
+    let outer = shown["fields"][0]["pointer_to"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let shown = mcp.ok("read_structure", json!({"address":outer,"size":40}));
+    let inner = shown["fields"][8]["pointer_to"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let target = format!("{:X}", u64::from_str_radix(&inner, 16).unwrap() + 0x18);
+    let paths = mcp.ok(
+        "pointer_scan",
+        json!({"address":target,"max_depth":2,"max_offset":64}),
+    );
+    let paths = paths["paths"].as_array().unwrap();
+    let path = paths.iter().find(|p| p["offsets"] == json!(["20", "18"]));
+    assert!(path.is_some(), "{paths:?}");
+    let moved = game.ask("REBUILD_CHAIN");
+    let moved = moved.split("0x").nth(1).unwrap();
+    assert!(
+        mcp.call("pointer_rescan", json!({"address":score}))
+            .is_err()
+    );
+    let left = mcp.ok("pointer_rescan", json!({"address":moved}));
+    let index = &left["paths"][0]["index"];
+    let chain = mcp.ok(
+        "add_pointer",
+        json!({"index":index,"name":"Chain","kind":"I32"}),
+    );
+    assert!(chain["now"]["value"].is_string(), "{chain}");
+    let same = json!({"group1":[outer],"group2":[inner],"size":32});
+    let compared = mcp.ok("compare_groups", same);
+    assert!(compared["fields"].is_array(), "{compared}");
+
+    // Edit the table.
+    mcp.ok(
+        "add_address",
+        json!({"name":"Score","address":score,"kind":"I32"}),
+    );
+    let script = "[ENABLE]\nregistersymbol(x)\n[DISABLE]\n";
+    mcp.ok("add_script", json!({"name":"Script","script":script}));
+    let group = mcp.ok("group_entries", json!({"entries":[0,1],"name":"Values"}));
+    assert_eq!(group["entry"], 0);
+    let edit = json!({"entry":2,"name":"Points","kind":"U32",
+        "hotkeys":[{"keys":[17,112],"action":"set_value","value":"9"}]});
+    let edited = mcp.ok("edit_entry", edit);
+    assert_eq!(edited["name"], "Points", "{edited}");
+    assert_eq!(edited["now"]["value"], "4244");
+    assert_eq!(edited["hotkeys"][0]["action"], "set_value");
+    // A wrong part changes nothing.
+    let wrong = json!({"entry":2,"name":"Wrong","offsets":["zz"]});
+    assert!(mcp.call("edit_entry", wrong).is_err());
+    let no_value = json!({"entry":2,"hotkeys":[{"keys":[112],"action":"set_value"}]});
+    assert!(mcp.call("edit_entry", no_value).is_err());
+    assert_eq!(mcp.ok("read_table", json!({"entry":2}))["name"], "Points");
+    mcp.ok("move_entries", json!({"entries":[1]}));
+    mcp.ok("table_lua", json!({"script":"print('hello')"}));
+    assert_eq!(mcp.ok("table_lua", json!({}))["script"], "print('hello')");
+    // An address that a script registers later.
+    let later = mcp.ok(
+        "add_address",
+        json!({"name":"Later","address":"base_ptr+8","kind":"I32"}),
+    );
+    assert!(later["note"].is_string(), "{later}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("old.CT"), dir.path().join("new.CT"));
+    mcp.ok("save_table", json!({"path":old}));
+    assert_eq!(mcp.ok("status", json!({}))["unsaved_changes"], false);
+    let list = mcp.ok("read_table", json!({}));
+    let entries = list["entries"].as_array().unwrap();
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Values", "Points", "Script", "Chain", "Later"]);
+    mcp.ok("delete_entries", json!({"entries":[0]}));
+    let unsaved = mcp.call("open_table", json!({"path":old})).unwrap_err();
+    assert!(unsaved.contains("unsaved"), "{unsaved}");
+    mcp.ok("save_table", json!({"path":new}));
+    let changes = mcp.ok("compare_tables", json!({"before":old,"after":new}));
+    assert_eq!(changes["count"], 2, "{changes}");
+    assert_eq!(mcp.ok("open_table", json!({"path":old}))["entries"], 5);
+    let report = mcp.ok("repair_table", json!({}));
+    assert_eq!(report["changed_entries"], 0, "{report}");
+
+    // Nothing here may change the game.
+    for (tool, arguments) in [
+        ("write_value", json!({"entry":1,"value":"1"})),
+        ("freeze", json!({"entry":1})),
+        ("activate_script", json!({"entry":2})),
+        ("run_lua", json!({"code":"print(1)"})),
+        ("list_classes", json!({})),
+    ] {
+        let refused = mcp.call(tool, arguments).unwrap_err();
+        assert!(refused.contains("--allow-write"), "{refused}");
+    }
+    assert_eq!(game.ask("READ score"), "4244");
+    mcp.finish();
+}
+
+#[test]
+fn an_agent_changes_the_game_and_leaves_it_as_it_was() {
+    let (mut game, hello) = game();
+    let mut mcp = server(&["--allow-write", "--process", FIXTURE]);
+    mcp.ok("connect", json!({"pid":game.child.id()}));
+    let score = place(&hello, "score");
+    let (at, length, bytes) = score_writer(&mut mcp, &mut game, &score);
+
+    let by_address = json!({"address":score,"kind":"I32","value":"500"});
+    mcp.ok("write_value", by_address);
+    assert_eq!(game.ask("READ score"), "500");
+    mcp.ok(
+        "add_address",
+        json!({"name":"Score","address":score,"kind":"I32"}),
+    );
+    mcp.ok("write_value", json!({"entry":0,"value":"600"}));
+    assert_eq!(game.ask("READ score"), "600");
+
+    mcp.ok("freeze", json!({"entry":0}));
+    assert!(mcp.call("delete_entries", json!({"entries":[0]})).is_err());
+    assert_eq!(game.ask("SET score 1"), "OK");
+    let frozen = |game: &mut Pipe| {
+        (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            game.ask("READ score") == "600"
+        })
+    };
+    assert!(frozen(&mut game));
+    assert_eq!(
+        mcp.ok("status", json!({}))["frozen_entries"][0]["value"],
+        "600"
+    );
+    mcp.ok("unfreeze", json!({"entry":0}));
+    assert_eq!(game.ask("SET score 10"), "OK");
+
+    // A script in assembler that keeps the score as it is.
+    let nops = vec!["90"; length].join(" ");
+    // Names with other characters than letters need quotes in scripts.
+    let (module, offset) = at.split_once('+').unwrap();
+    let at = format!("\"{module}\"+{offset}");
+    let keep = format!("[ENABLE]\n{at}:\ndb {nops}\n[DISABLE]\n{at}:\ndb {bytes}\n");
+    mcp.ok("add_script", json!({"name":"Keep","script":keep}));
+    let active = mcp.ok("activate_script", json!({"entry":1}));
+    assert_eq!(active["active_entries"], json!([1]));
+    assert_eq!(game.ask("TOUCH"), "OK");
+    assert_eq!(game.ask("READ score"), "10");
+    assert!(mcp.call("activate_script", json!({"entry":1})).is_err());
+    for (tool, arguments) in [
+        (
+            "edit_entry",
+            json!({"entry":1,"script":"[ENABLE]\n[DISABLE]\n"}),
+        ),
+        ("delete_entries", json!({"entries":[1]})),
+        ("table_lua", json!({"script":"x = 1"})),
+    ] {
+        let refused = mcp.call(tool, arguments).unwrap_err();
+        assert!(refused.contains("active"), "{refused}");
+    }
+    // Saving and moving entries must not lose track of it.
+    let dir = tempfile::tempdir().unwrap();
+    mcp.ok("save_table", json!({"path":dir.path().join("a.CT")}));
+    mcp.ok("group_entries", json!({"entries":[0],"name":"Values"}));
+    assert_eq!(mcp.ok("status", json!({}))["active_entries"], json!([2]));
+    mcp.ok("deactivate_script", json!({"entry":2}));
+    assert_eq!(game.ask("TOUCH"), "OK");
+    assert_eq!(game.ask("READ score"), "11");
+
+    // One with Lua, which stays active in the same Lua state.
+    let lua = format!(
+        "[ENABLE]\n{{$lua}}\nif syntaxcheck then return end\nold = readInteger(0x{score})\nwriteInteger(0x{score}, 77)\nprint('on')\n[DISABLE]\n{{$lua}}\nif syntaxcheck then return end\nwriteInteger(0x{score}, old)\n"
+    );
+    let entry = mcp.ok("add_script", json!({"name":"Lua","script":lua}))["entry"].clone();
+    let active = mcp.ok("activate_script", json!({"entry":entry}));
+    assert_eq!(active["messages"], json!(["on"]), "{active}");
+    assert_eq!(game.ask("READ score"), "77");
+    mcp.ok("deactivate_script", json!({"entry":entry}));
+    assert_eq!(game.ask("READ score"), "11");
+    let failing = "[ENABLE]\n{$lua}\nerror('no')\n[DISABLE]\n";
+    let bad = mcp.ok("add_script", json!({"name":"Bad","script":failing}))["entry"].clone();
+    let error = mcp
+        .call("activate_script", json!({"entry":bad}))
+        .unwrap_err();
+    assert!(error.contains("no"), "{error}");
+    let code = format!("print(readInteger(0x{score}))");
+    assert_eq!(mcp.ok("run_lua", json!({"code":code}))["output"], "11");
+
+    // Closing the server restores the game.
+    mcp.ok("activate_script", json!({"entry":2}));
+    mcp.ok("activate_script", json!({"entry":entry}));
+    mcp.ok("freeze", json!({"entry":1}));
+    mcp.finish();
+    assert_eq!(game.ask("READ score"), "11");
+    assert_eq!(game.ask("TOUCH"), "OK");
+    assert_eq!(game.ask("READ score"), "12");
+}
+
+/// Needs `mono` and `mcs`, like tests/mono_live.rs.
+#[test]
+fn an_agent_reads_classes() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("arena.exe");
+    let built = Command::new("mcs")
+        .arg(format!("-out:{}", program.display()))
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/mono.cs"
+        ))
+        .status();
+    if !built.is_ok_and(|s| s.success()) {
+        eprintln!("Skipped: mcs is not installed");
+        return;
+    }
+    let mut game = Pipe::start(
+        Command::new("python3")
+            .args(["-c", READABLE, "mono"])
+            .arg(&program),
+    );
+    assert_eq!(game.line(), "ready");
+    let mut mcp = server(&[
+        "--allow-write",
+        "--process",
+        "mono",
+        "--process",
+        "mono-sgen",
+    ]);
+    mcp.ok("connect", json!({"pid":game.child.id()}));
+    let other = mcp.ok("list_classes", json!({}));
+    assert!(
+        other["assemblies"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("arena")),
+        "{other}"
+    );
+    let list = mcp.ok(
+        "list_classes",
+        json!({"assembly":"arena","filter":"PLAYER"}),
+    );
+    assert!(
+        list["classes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("Arena.Player")),
+        "{list}"
+    );
+    let field = |class: &Value, name: &str| {
+        let fields = class["fields"].as_array().unwrap();
+        let mut found = fields.iter().filter(|f| f["name"] == name);
+        found.next().unwrap_or_else(|| panic!("{class}")).clone()
+    };
+    let class = mcp.ok("read_class", json!({"class":"Arena.Player"}));
+    assert_eq!(field(&class, "coins")["value"], "77", "{class}");
+    let player = field(&class, "instance")["value"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let objects = mcp.ok("find_objects", json!({"class":"Arena.Player"}));
+    assert!(
+        objects["objects"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(player)),
+        "{objects}"
+    );
+    let object = mcp.ok(
+        "read_class",
+        json!({"class":"Arena.Player","object":player}),
+    );
+    assert_eq!(field(&object, "health")["value"], "100", "{object}");
+    assert_eq!(field(&object, "speed")["value"], "2.5", "{object}");
+    let wrong = json!({"class":"Arena.Player+Bag","object":player});
+    assert!(mcp.call("read_class", wrong).is_err());
+    let code = mcp.ok(
+        "method_code",
+        json!({"class":"Arena.Player","method":"Spend"}),
+    );
+    assert!(!code["code"].as_array().unwrap().is_empty(), "{code}");
+    mcp.finish();
+}

@@ -35,6 +35,7 @@ Cheat Star lets you inspect, edit, and run Cheat Engine XML tables (`.CT`) nativ
 
 ### Auto Assembler, Code Caves & Persistent Lua 5.3
 - **Tables for other game versions:** Warns before a script overwrites code it was not written for, and finds the new addresses from the original instructions kept in the table ([guide](GUIDE.md#tables-for-another-game-version)).
+- **AI agents (MCP):** `cheat-star --mcp` lets an AI agent examine a game and write a table while you play. It only reads the game unless you add `--allow-write` ([guide](GUIDE.md#let-an-ai-agent-build-a-table)).
 - **Group scan and speedhack:** Finds several neighbouring values with Cheat Engine's group syntax. Changes the game speed under Wine and Proton, 32-bit and 64-bit.
 - **Unity games (Mono and IL2CPP):** Browses the classes, fields and methods of the running game, and runs scripts that use Cheat Engine's `mono_*` functions or `Class:Method` names ([guide](GUIDE.md#classes-of-mono-and-il2cpp-games)).
 - **Windows of Lua tables:** Forms that a table creates with `createForm` open as real windows.
@@ -134,7 +135,8 @@ cheat-star/
 │   ├── lua/                    # Sandboxed Lua 5.3 VM, CE API parity, persistent live runtime
 │   ├── desktop/                # egui/eframe UI, opt-in script runner, dialogs, profiler
 │   ├── memory/                 # Hex, Disassembly, Watchpoint, Accessed addresses & Commonality windows
-│   └── terminal.rs             # JSONL interactive session protocol
+│   ├── terminal.rs             # JSONL interactive session protocol
+│   └── terminal/mcp.rs         # MCP server for AI agents
 ├── tests/                      # Linux child fixture, Windows Wine/Proton, Lua/AA/GUI suites
 └── packaging/                  # Offline check.sh, AppImage build.sh, verify.sh, windows-check.sh
 ```

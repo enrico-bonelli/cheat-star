@@ -209,24 +209,6 @@ fn answer(
 }
 
 /// How the table should read a field, from its ECMA-335 type number.
-fn value_kind(field: &MonoField, width: usize) -> Kind {
-    match field.kind {
-        2 | 5 => Kind::U8,
-        4 => Kind::I8,
-        3 | 7 => Kind::U16,
-        6 => Kind::I16,
-        9 => Kind::U32,
-        10 => Kind::I64,
-        11 => Kind::U64,
-        12 => Kind::F32,
-        13 => Kind::F64,
-        // Numbers and value types, of which enumerations are the common ones.
-        8 | 0x11 => Kind::I32,
-        _ if width == 4 => Kind::U32,
-        _ => Kind::U64,
-    }
-}
-
 /// Unity's vectors and colors hold several floats: one row for each.
 fn parts(field: MonoField) -> Vec<MonoField> {
     let names = match field.type_name.as_str() {
@@ -453,7 +435,7 @@ impl Classes {
         };
         // Fields that belong to one thread have no usual offset.
         let offset = u64::try_from(field.offset).ok()?;
-        let kind = value_kind(field, width);
+        let kind = field.value_kind(width);
         Some(Address {
             location: base?.checked_add(offset)?,
             kind,
@@ -1012,7 +994,7 @@ mod tests {
             ("Position.z", 0x20),
         ];
         assert_eq!(found, expected);
-        assert!(rows.iter().all(|f| value_kind(f, 8) == Kind::F32));
+        assert!(rows.iter().all(|f| f.value_kind(8) == Kind::F32));
         let other = MonoField {
             type_name: "Game.Team".into(),
             ..field

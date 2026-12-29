@@ -1,5 +1,7 @@
 //! One JSON command and one answer per line. A failed operation never commits
 //! a replacement snapshot or changes the open document.
+pub mod mcp;
+
 use anyhow::{Context, Result, ensure};
 use cheat_star::{
     Table,
@@ -354,6 +356,16 @@ impl State {
             cheat_star::scan::reap_adopted(&exclude);
         }
         Ok(())
+    }
+
+    /// Disconnect after an error if the process has exited or was replaced.
+    fn drop_closed_target(&mut self) -> bool {
+        let closed = matches!(&self.target, Some(Target::Linux { session, .. })
+            if session.process().check().is_err());
+        if closed {
+            let _ = self.reset(None);
+        }
+        closed
     }
 
     fn run(&mut self, cmd: Command) -> Result<Value> {
@@ -1199,11 +1211,7 @@ pub fn session(start: Start) -> Result<()> {
                 .or_else(|| e.chain().find_map(|c| c.downcast_ref::<AccessError>()))
                 .map(AccessError::code)
                 .unwrap_or("request");
-            if let Some(Target::Linux { session, .. }) = &state.target
-                && session.process().check().is_err()
-            {
-                let _ = state.reset(None);
-            }
+            state.drop_closed_target();
             json!({"error":format!("{e:#}"),"code":code})
         });
         writeln!(out, "{reply}")?;

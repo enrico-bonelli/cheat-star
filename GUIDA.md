@@ -324,3 +324,48 @@ Quasi tutti i giochi Unity usano Mono o IL2CPP. Cheat Star può chiedere al gioc
 - Non funziona con i programmi .NET di Microsoft (CoreCLR e .NET Framework), con i giochi Linux nativi a 32 bit e con quelli che nascondono i nomi delle funzioni. `mono_invoke_method` non è disponibile. Non usarlo nei giochi online.
 
 I dettagli sono in [GUIDE.md](GUIDE.md#classes-of-mono-and-il2cpp-games).
+
+## Creare una tabella con un agente AI
+
+`cheat-star --mcp` è un server per il Model Context Protocol (MCP). Con questo un agente AI può esaminare un gioco in esecuzione e scrivere una tabella mentre tu giochi. Di norma l’agente legge soltanto: non può modificare il gioco né eseguire script, e la tabella finita la provi tu in Cheat Star.
+
+Aggiungi il server al tuo agente. Per Claude Code:
+
+```sh
+claude mcp add cheat-star -- /percorso/Cheat_Star-x86_64.AppImage --appimage-extract-and-run --mcp
+```
+
+Gli altri agenti richiedono lo stesso programma e gli stessi argomenti nelle loro impostazioni MCP. Poi avvia il gioco e chiedi, per esempio: «Crea una tabella per la mia salute in questo gioco». L’agente cerca, ti chiede di farti colpire, affina la ricerca, trova l’istruzione che cambia il valore, scrive uno script, controlla che si possa assemblare e salva un nuovo file `.CT`.
+
+### Che cosa può fare l’agente
+
+Sempre:
+
+- cercare valori, gruppi di valori e sequenze di byte, e annullare l’ultima ricerca;
+- leggere memoria, strutture e codice macchina;
+- trovare le istruzioni che usano un indirizzo e gli indirizzi usati da un’istruzione;
+- confrontare due gruppi di strutture, per esempio giocatore e nemici;
+- trovare puntatori e ricontrollarli dopo un riavvio;
+- creare uno script e controllare che si possa assemblare;
+- aprire, modificare, confrontare, riparare e salvare tabelle, con gruppi, tasti rapidi e Lua.
+
+Solo se aggiungi `--allow-write` dopo `--mcp`:
+
+- scrivere e congelare valori;
+- attivare e disattivare gli script della tabella;
+- eseguire codice Lua;
+- cambiare la velocità del gioco;
+- elencare le classi dei giochi Unity, con campi, oggetti e metodi. È qui perché avvia un thread di supporto nel gioco.
+
+Con `--allow-write` l’agente può provare i propri script, e uno sbagliato può far chiudere il gioco. Prima salva la partita. Quando l’agente si disconnette, o apre un altro gioco, Cheat Star disattiva gli script attivi, smette di congelare i valori e riporta la velocità alla normalità. I valori scritti una volta restano. Se invece il server viene terminato a forza, script e velocità restano modificati finché non riavvii il gioco.
+
+### Da sapere
+
+- **Giochi:** l’agente può aprire solo programmi sotto Wine e Proton. Per un gioco Linux nativo aggiungi il nome del suo programma dopo `--mcp`, per esempio `--process miogioco`. Puoi ripetere l’opzione. Così l’agente resta lontano dal browser e dagli altri programmi.
+- **Permesso negato:** molti sistemi Linux non lasciano che un programma ne legga un altro. `sudo sysctl kernel.yama.ptrace_scope=0` lo consente fino al riavvio del computer, e vale per tutti i tuoi programmi.
+- **Privacy:** ciò che l’agente legge dal gioco e dalle tabelle arriva all’azienda che gestisce il modello AI.
+- **File:** l’agente apre e salva solo file `.CT` e non ne sovrascrive mai uno.
+- **Limiti:** uno script assemblato non dimostra di fare ciò che l’agente afferma. Salva la partita prima di provarlo. Gli script con Lua non si possono controllare senza attivarli, e nessuno vede le finestre che aprono: le domande ricevono la risposta predefinita o vengono annullate. Mentre l’agente osserva un indirizzo il gioco è più lento e la finestra di Cheat Star non può usarvi i watchpoint.
+- Non usarlo nei giochi online.
+
+Il server usa MCP 2026-07-28 e le versioni precedenti 2025-11-25, 2025-06-18 e 2024-11-05, su input e output standard. Non apre porte di rete.

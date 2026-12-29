@@ -109,9 +109,30 @@ pub fn dispatch() -> Action {
         ""
     };
     let usage = format!(
-        "Usage: cheat-star {desktop}--session (--pid PID [--allow-write] | --image IMAGE.json | --launch [--allow-write] -- PROGRAM [ARGS...]) | --capabilities TABLE.CT [--memory IMAGE.json] | --check-table TABLE.CT | --check-aa TABLE.CT [--memory IMAGE.json] | --check-mixed TABLE.CT [--local-data] | --check-hotkeys TABLE.CT | --check-lua TABLE.CT | --audit-lua TABLE.CT... | --run-lua TABLE.CT [ID[@ENTRY]] [--memory IMAGE.json [--simulate-writes] | --pid PID [--allow-write] | --launch [--allow-write] -- PROGRAM [ARGS...]] [--allow-record ID[@ENTRY]]... [--local-data ID[@ENTRY]]... [--allow-hotkey ID[@ENTRY]]... [--advance-ms N] [--responses INPUT.json] | --repair-table TABLE.CT (--pid PID | --exe PROGRAM.exe) [--output NEW.CT] | --compare-tables BEFORE.CT AFTER.CT | --version | --help\nCHEAT_STAR_LUA_TIMEOUT sets the watchdog in seconds (1..3600, default 5)"
+        "Usage: cheat-star {desktop}--session (--pid PID [--allow-write] | --image IMAGE.json | --launch [--allow-write] -- PROGRAM [ARGS...]) | --mcp [--allow-write] [--process NAME]... | --capabilities TABLE.CT [--memory IMAGE.json] | --check-table TABLE.CT | --check-aa TABLE.CT [--memory IMAGE.json] | --check-mixed TABLE.CT [--local-data] | --check-hotkeys TABLE.CT | --check-lua TABLE.CT | --audit-lua TABLE.CT... | --run-lua TABLE.CT [ID[@ENTRY]] [--memory IMAGE.json [--simulate-writes] | --pid PID [--allow-write] | --launch [--allow-write] -- PROGRAM [ARGS...]] [--allow-record ID[@ENTRY]]... [--local-data ID[@ENTRY]]... [--allow-hotkey ID[@ENTRY]]... [--advance-ms N] [--responses INPUT.json] | --repair-table TABLE.CT (--pid PID | --exe PROGRAM.exe) [--output NEW.CT] | --compare-tables BEFORE.CT AFTER.CT | --version | --help\nCHEAT_STAR_LUA_TIMEOUT sets the watchdog in seconds (1..3600, default 5)"
     );
     let path = match first.as_deref().and_then(|arg| arg.to_str()) {
+        Some("--mcp") => {
+            let mut allowed = Vec::new();
+            let mut allow_write = false;
+            while let Some(arg) = args.next() {
+                if arg == "--allow-write" {
+                    allow_write = true;
+                    continue;
+                }
+                let name = args.next().and_then(|name| name.into_string().ok());
+                let (true, Some(name)) = (arg == "--process", name) else {
+                    eprintln!("{usage}");
+                    std::process::exit(2);
+                };
+                allowed.push(name);
+            }
+            if let Err(e) = crate::terminal::mcp::serve(allowed, allow_write) {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
+            return Action::Done;
+        }
         Some("--session") => {
             let mut mode = None;
             let mut target_arg: Option<std::ffi::OsString> = None;

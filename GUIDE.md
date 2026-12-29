@@ -654,6 +654,51 @@ How it works and what it cannot do:
 - Games whose functions have been hidden or renamed, and programs on CoreCLR or .NET Framework, are not supported.
 - Do not use it in online games.
 
+## Let an AI agent build a table
+
+`cheat-star --mcp` is a server for the Model Context Protocol (MCP). With it, an AI agent can examine a running game and write a table while you play. Normally the agent only reads: it cannot change the game or run a script, and you try the finished table yourself in Cheat Star.
+
+Add the server to your agent. For Claude Code:
+
+```sh
+claude mcp add cheat-star -- /path/to/Cheat_Star-x86_64.AppImage --appimage-extract-and-run --mcp
+```
+
+Other agents need the same program and arguments in their MCP settings. Then start the game and ask, for example: "Make a table for my health in this game". The agent searches, asks you to take damage, refines the search, finds the instruction that changes the value, writes a script, checks that it can be assembled, and saves a new `.CT` file.
+
+### What the agent can do
+
+Always:
+
+- search for values, groups of values and byte patterns, and undo the last search;
+- read memory, structures and machine code;
+- find the instructions that use an address, and the addresses that an instruction uses;
+- compare two groups of structures, for example player and enemies;
+- find pointers and check them after a restart;
+- create a script and check that it can be assembled;
+- open, edit, compare, repair and save tables, with groups, hotkeys and Lua.
+
+Only if you add `--allow-write` after `--mcp`:
+
+- write and freeze values;
+- activate and deactivate the scripts of the table;
+- run Lua code;
+- change the speed of the game;
+- list the classes of Unity games, with their fields, objects and methods. This is here because it starts a helper thread in the game.
+
+With `--allow-write` the agent can try its own scripts, and a wrong one can crash the game. Save your game first. When the agent disconnects, or opens another game, Cheat Star deactivates active scripts, stops freezing and sets the speed back to normal. Values that were written once stay. If the server is killed instead, scripts and speed stay changed until you restart the game.
+
+### Good to know
+
+- **Games:** the agent can only open programs under Wine and Proton. For a native Linux game, add its program name after `--mcp`, for example `--process mygame`. You can repeat the option. This keeps the agent away from your browser and other programs.
+- **Permission denied:** many Linux systems do not let one program read another. `sudo sysctl kernel.yama.ptrace_scope=0` allows it until you restart the computer. It then applies to all your programs.
+- **Privacy:** what the agent reads from the game and from tables goes to the company that runs the AI model.
+- **Files:** the agent opens and saves only `.CT` files and never overwrites one.
+- **Limits:** an assembled script is not proof that it does what the agent says. Save your game before you try it. Scripts with Lua cannot be checked without activating them, and nobody sees the windows that they open: questions get the default answer or are cancelled. While the agent watches an address, the game is slower and Cheat Star's own window cannot use watchpoints on it.
+- Do not use it in online games.
+
+The server speaks MCP 2026-07-28 and the older versions 2025-11-25, 2025-06-18 and 2024-11-05, over standard input and output. It opens no network port.
+
 ## Organize a table
 
 Use **Organize** above the list, or right-click a selected row. The wider layout also shows **Group** and **Undo edit** directly on the toolbar.
