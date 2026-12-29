@@ -22,6 +22,10 @@ impl Names {
         self.invalidate();
     }
 
+    pub fn spelling(&self, key: &str) -> Option<String> {
+        self.registered.get(key).cloned()
+    }
+
     pub fn invalidate(&mut self) {
         self.reverse = None;
     }

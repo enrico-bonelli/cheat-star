@@ -62,7 +62,7 @@ Cheat Star 0.9.3 builds on 0.9.2 with tools for code that the player and the ene
 - **Accessed addresses:** From a watchpoint hit or a disassembly row, list every address an instruction uses, with live values, and compare up to four structures.
 - **Differences between groups:** Mark the rows of the player and of the enemies to find the registers and fields that tell them apart, with a `cmp` ready to copy.
 - **Injection templates:** Generate an AOB or Code Injection script from an instruction. Each one has its own name, so several can be active together.
-- **`luacall`** now runs after the patches of its script instead of before, and only if every `assert` passed.
+- **`luacall`** now runs after the patches of its script instead of before, and only if every `assert` passed. If it fails while the script is being enabled, the script is undone.
 - **Undo** refuses to change a script while it is active.
 - **Fixes** in the Mono and IL2CPP class window, in the repair of tables for another version, whose search now stops when you close it, and in Lua forms.
 

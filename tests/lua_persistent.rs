@@ -677,6 +677,122 @@ if good then good.destroy(); good = nil end
     target.quit();
 }
 
+/// The script of a record is undone when its `luacall` fails, but memory that
+/// something may still use is never freed.
+#[test]
+fn a_failed_luacall_undoes_the_script_in_a_live_game() {
+    let target = Target::start();
+    let session = target.attach_writable();
+    let score = target.fields["score"];
+    let word = |at: u64| {
+        let bytes = session.read_bytes(at, 4).unwrap();
+        u32::from_le_bytes(bytes.try_into().unwrap())
+    };
+    let before = word(score);
+    let script = |extra: &str, call: &str| {
+        format!(
+            "[ENABLE]\nalloc(newmem,64)\nlabel(spot)\nregistersymbol(spot)\nnewmem:\nspot:\nret\n\
+             {score:X}:\ndd #777\n{extra}\nluacall({call})\n[DISABLE]\nluacall(print())\n"
+        )
+    };
+    let see = format!("assert(readInteger(0x{score:X}) == 777)");
+    let scripts = [
+        script("", &format!("{see} error('boom')")),
+        // Stopped by the time or instruction limit.
+        script("", "while true do end"),
+        // Writes of the command itself stay, and may lead into the cave.
+        script("", "writeInteger(getAddress('spot') + 8, 1) error('boom')"),
+        script("createthread(newmem)", "error('boom')"),
+        script("", &see),
+    ];
+    let entries: String = scripts
+        .iter()
+        .enumerate()
+        .map(|(id, script)| {
+            format!(
+                "<CheatEntry><ID>{id}</ID><Description>\"s{id}\"</Description>\
+                 <VariableType>Auto Assembler Script</VariableType>\
+                 <AssemblerScript><![CDATA[{script}]]></AssemblerScript></CheatEntry>"
+            )
+        })
+        .collect();
+    let table = Table::parse(format!(
+        "<CheatTable><CheatEntries>{entries}</CheatEntries></CheatTable>"
+    ))
+    .unwrap();
+    let vm = PersistentLiveLua::start(
+        table,
+        Arc::clone(&session),
+        WritePolicy::CodePatch,
+        Duration::from_secs(1),
+        None,
+    )
+    .unwrap();
+    for (index, reason, caves) in [
+        (0, "boom", 0),
+        (1, "limit", 0),
+        (2, "boom", 1),
+        (3, "boom", 2),
+    ] {
+        let run = vm.execute_entry(index, true, &BTreeMap::new());
+        let error = match &run {
+            Ok(run) => run.error.clone().unwrap_or_default(),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(error.to_lowercase().contains(reason), "{index}: {error}");
+        assert_eq!(word(score), before, "script {index}");
+        let found = session.remote_allocations().len();
+        // A started thread also has memory of its own.
+        assert!(
+            found == caves || index == 3 && found > caves,
+            "{index}: {found}"
+        );
+        if let Ok(run) = run {
+            assert!(!run.symbols.contains_key("spot"), "script {index}");
+        }
+    }
+    let run = vm.execute_entry(4, true, &BTreeMap::new()).unwrap();
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert_eq!(word(score), 777);
+    assert!(run.symbols.contains_key("spot"));
+    drop(vm);
+    target.quit();
+}
+
+/// Undoing it would put back a jump into memory that is gone.
+#[test]
+fn a_failed_luacall_never_restores_code_that_leads_into_freed_memory() {
+    let target = Target::start();
+    let session = target.attach_writable();
+    let score = target.fields["score"];
+    let table = Table::parse(format!(
+        r#"<CheatTable><CheatEntries><CheatEntry><ID>0</ID><Description>"a"</Description>
+<VariableType>Auto Assembler Script</VariableType><AssemblerScript><![CDATA[{{$lua}}
+[ENABLE]
+local ok, info = autoAssemble("alloc(mem,64)\nmem:\nret\n{score:X}:\ndd #777")
+assert(ok, tostring(info))
+local ok, err = autoAssemble("{score:X}:\ndd #5\ndealloc(mem)\nluacall(error('boom'))", info)
+assert(not ok and err:find('boom'), tostring(err))
+assert(readInteger(0x{score:X}) == 5)
+[DISABLE]
+]]></AssemblerScript></CheatEntry></CheatEntries></CheatTable>"#
+    ))
+    .unwrap();
+    let vm = PersistentLiveLua::start(
+        table,
+        Arc::clone(&session),
+        WritePolicy::CodePatch,
+        Duration::from_secs(5),
+        None,
+    )
+    .unwrap();
+    let run = vm.execute_entry(0, true, &BTreeMap::new()).unwrap();
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert!(session.remote_allocations().is_empty());
+    drop(vm);
+    target.quit();
+}
+
 #[test]
 fn persistent_vm_auto_assemble_disable_info_saved_in_lua_global() {
     let target = Target::start();

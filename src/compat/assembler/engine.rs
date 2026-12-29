@@ -186,6 +186,20 @@ pub trait AaBackend {
     /// commands run so they can see symbols created by the same script.
     fn publish_symbols(&mut self, _result: &AaResult) {}
 
+    /// Take back what `publish_symbols` did, after a `luacall` failed.
+    fn retract_symbols(&mut self) {}
+
+    /// Free a cave of a script that is undone. Like `restore`, this must also
+    /// work once the script was cancelled or ran out of time.
+    fn release(&mut self, address: u64, size: usize) -> Result<()> {
+        self.deallocate(address, size)
+    }
+
+    /// Grows whenever code run by a `luacall` changes the target.
+    fn change_count(&self) -> usize {
+        0
+    }
+
     /// Evaluate an embedded `{$lua}` block and optionally return AA text to
     /// splice directly into the assembly stream.
     fn eval_lua(
@@ -987,7 +1001,7 @@ fn synthesize_placeholder(
 
 fn deallocate_caves_best_effort(backend: &mut dyn AaBackend, caves: &[(String, u64, usize)]) {
     for &(_, addr, size) in caves.iter().rev() {
-        let _ = backend.deallocate(addr, size);
+        let _ = backend.release(addr, size);
     }
 }
 
@@ -1829,11 +1843,13 @@ fn limit_to_hooks(backend: &dyn AaBackend, patches: &mut [AaPatch]) {
     }
 }
 
-/// Restore the target after an `[ENABLE]` whose thread could not start.
+/// Restore the target after an `[ENABLE]` whose thread could not start or whose
+/// `luacall` failed. Frees `caves` unless `keep_caves`.
 fn undo_enable(
     backend: &mut dyn AaBackend,
     patches: &[AaPatch],
     caves: &[(String, u64, usize)],
+    keep_caves: bool,
     cause: anyhow::Error,
 ) -> anyhow::Error {
     let in_cave = |p: &AaPatch| {
@@ -1854,12 +1870,16 @@ fn undo_enable(
         .iter()
         .map(|p| (p.address, p.address.saturating_add(p.bytes.len() as u64)))
         .collect();
-    if let Err(err) = backend.restore_code_patches(&restore, &guarded) {
+    if !restore.is_empty()
+        && let Err(err) = backend.restore_code_patches(&restore, &guarded)
+    {
         // The hooks still lead into the caves, so those must stay.
         return cause.context(format!("The script is still active, undo failed: {err:#}"));
     }
     backend.forget_hooks(&restore);
-    deallocate_caves_best_effort(backend, caves);
+    if !keep_caves {
+        deallocate_caves_best_effort(backend, caves);
+    }
     cause
 }
 
@@ -1965,7 +1985,13 @@ pub fn run_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) ->
             record_caves(backend);
             return Err(err);
         }
-        return Err(undo_enable(backend, &result.patches, &newly_allocated, err));
+        return Err(undo_enable(
+            backend,
+            &result.patches,
+            &newly_allocated,
+            false,
+            err,
+        ));
     }
 
     // 4. Record newly allocated caves on the backend so a future [DISABLE] can free them.
@@ -1987,10 +2013,25 @@ pub fn run_aa_script(backend: &mut dyn AaBackend, script: &str, enable: bool) ->
     // threads, and registered symbols are in place.
     if !lua_calls.is_empty() {
         backend.publish_symbols(&result);
+        let changes = backend.change_count();
         for (line_no, command) in lua_calls {
-            backend
+            let called = backend
                 .call_lua(&command, line_no, true)
-                .with_context(|| format!("Line {line_no}: luacall"))?;
+                .with_context(|| format!("Line {line_no}: luacall"));
+            let Err(err) = called else { continue };
+            if !enable {
+                return Err(err);
+            }
+            if !result.deallocated.is_empty() {
+                // The replaced code may lead into the memory just freed.
+                return Err(err.context("The script's changes stay, because it also freed memory"));
+            }
+            // A thread of the script, or code that an earlier command wrote,
+            // may still use the caves.
+            let keep_caves = !threads.is_empty() || backend.change_count() != changes;
+            let err = undo_enable(backend, &result.patches, &newly_allocated, keep_caves, err);
+            backend.retract_symbols();
+            return Err(err);
         }
     }
 

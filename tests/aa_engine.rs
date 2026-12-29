@@ -831,6 +831,44 @@ print('ok')
 }
 
 #[test]
+fn a_failed_luacall_undoes_the_script() {
+    let table = Table::parse(
+        r#"<CheatTable><LuaScript><![CDATA[
+writeInteger(0x1020, 5)
+assert(autoAssemble("label(Kept)\nregistersymbol(Kept)\n1020:\nKept:"))
+local seen
+function check() seen = readInteger(0x1020) + getAddress('Fresh') error('boom') end
+local ok, err = autoAssemble([[
+label(Fresh)
+label(Kept)
+registersymbol(Fresh)
+registersymbol(Kept)
+luacall(check())
+1020:
+dd #8
+1024:
+Fresh:
+Kept:
+dd #9
+]])
+assert(not ok and tostring(err):find('boom'), tostring(err))
+-- The command saw the script in place, and nothing of it is left.
+assert(seen == 8 + 0x1024, tostring(seen))
+assert(readInteger(0x1020) == 5 and readInteger(0x1024) ~= 9)
+assert(getAddressSafe('Fresh') == nil)
+assert(getAddress('Kept') == 0x1020)
+assert(autoAssemble("1020:\ndd #8\nluacall(seen = 1)") and readInteger(0x1020) == 8)
+print('ok')
+]]></LuaScript></CheatTable>"#
+            .into(),
+    )
+    .unwrap();
+    let img = sample_image();
+    let run = table.run_lua_simulated(None, &img, &[], 0).unwrap();
+    assert_eq!(run.output, ["ok"]);
+}
+
+#[test]
 fn a_region_scan_stays_between_its_ends() {
     let image = MemoryImage::parse(
         br#"{"pointer_size":8,"segments":[{"address":"1000","protection":"XW",

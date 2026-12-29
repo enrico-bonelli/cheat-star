@@ -349,6 +349,16 @@ struct PreparedSymbols {
     remove: std::collections::BTreeSet<String>,
     info: mlua::Table,
     published: bool,
+    /// What the changed names stood for before, to undo a failed `luacall`.
+    replaced: Vec<ReplacedSymbol>,
+}
+
+struct ReplacedSymbol {
+    key: String,
+    address: Option<u64>,
+    owner: Option<mlua::Table>,
+    spelling: Option<String>,
+    export: Option<usize>,
 }
 
 impl LuaAaBackend<'_, '_> {
@@ -397,7 +407,20 @@ impl LuaAaBackend<'_, '_> {
         let mut state = self.offline.borrow_mut();
         let mut names = self.names.borrow_mut();
         let mut owners = self.owners.borrow_mut();
-        for key in std::mem::take(&mut prep.remove) {
+        let remove = std::mem::take(&mut prep.remove);
+        let changed: std::collections::BTreeSet<_> =
+            remove.iter().chain(result.registered.keys()).collect();
+        prep.replaced = changed
+            .into_iter()
+            .map(|key| ReplacedSymbol {
+                key: key.clone(),
+                address: state.symbols.get(key).copied(),
+                owner: owners.get(key).cloned(),
+                spelling: names.spelling(key),
+                export: state.exports.get(key).copied(),
+            })
+            .collect();
+        for key in remove {
             state.exports.remove(&key);
             owners.remove(&key);
             if state.symbols.remove(&key).is_some() {
@@ -537,6 +560,7 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
                 remove,
                 info,
                 published: false,
+                replaced: Vec::new(),
             });
         }
         Ok(())
@@ -756,8 +780,13 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
             return Ok(());
         }
         if !self.memory.has_code_patch_policy() {
+            // `restore` takes the patch to undo, while these already undo one.
             for p in patches {
-                self.restore(p)?;
+                self.restore(&AaPatch {
+                    address: p.address,
+                    original: p.bytes.clone(),
+                    bytes: p.original.clone(),
+                })?;
             }
             return Ok(());
         }
@@ -776,6 +805,49 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
 
     fn publish_symbols(&mut self, result: &AaResult) {
         self.publish_into_state(result);
+    }
+
+    fn retract_symbols(&mut self) {
+        let Some(prep) = self.prepared.take() else {
+            return;
+        };
+        let mut state = self.offline.borrow_mut();
+        let mut names = self.names.borrow_mut();
+        let mut owners = self.owners.borrow_mut();
+        for old in prep.replaced {
+            // Leave a name alone that the command itself registered anew.
+            let ours = owners.get(&old.key) == Some(&prep.info);
+            if !ours && state.symbols.contains_key(&old.key) {
+                continue;
+            }
+            match old.address {
+                Some(address) => state.symbols.insert(old.key.clone(), address),
+                None => state.symbols.remove(&old.key),
+            };
+            match old.owner {
+                Some(owner) => owners.insert(old.key.clone(), owner),
+                None => owners.remove(&old.key),
+            };
+            if let Some(index) = old.export {
+                state.exports.insert(old.key.clone(), index);
+            }
+            names.register(&old.key, old.spelling);
+        }
+    }
+
+    fn release(&mut self, address: u64, size: usize) -> Result<()> {
+        if let Backend::Live {
+            session, policy, ..
+        } = self.memory
+        {
+            session.free_memory_with_policy(address, Some(size), *policy)?;
+            self.names.borrow_mut().invalidate();
+        }
+        Ok(())
+    }
+
+    fn change_count(&self) -> usize {
+        self.writes.get().operations
     }
 
     fn call_lua(&mut self, command: &str, line: usize, run: bool) -> Result<()> {
@@ -822,6 +894,9 @@ impl crate::compat::AaBackend for LuaAaBackend<'_, '_> {
             .into());
         };
         session.start_thread_with_policy(address, *policy)?;
+        let mut report = self.writes.get();
+        report.operations += 1;
+        self.writes.set(report);
         self.names.borrow_mut().invalidate();
         Ok(())
     }
