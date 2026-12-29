@@ -1073,6 +1073,8 @@ impl<'a> Backend<'a> {
             .is_some_and(|session| session.was_named_allocation_freed(owner, name))
     }
 
+    /// Ignores the time limit: a script must also be undone when its time is up,
+    /// and patches that were applied must never be reported as failed.
     pub(super) fn guarded_code_patch(
         &self,
         patches: &[crate::scan::GuardedPatch],
@@ -1084,16 +1086,8 @@ impl<'a> Backend<'a> {
             )
             .into()),
             Self::Live {
-                session,
-                policy,
-                progress,
-                ..
-            } => {
-                progress.check()?;
-                session.guarded_code_patch_with_policy(patches, guarded_ranges, *policy)?;
-                progress.check()?;
-                Ok(())
-            }
+                session, policy, ..
+            } => session.guarded_code_patch_with_policy(patches, guarded_ranges, *policy),
         }
     }
 

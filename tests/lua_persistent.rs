@@ -721,7 +721,7 @@ fn a_failed_luacall_undoes_the_script_in_a_live_game() {
     ))
     .unwrap();
     let vm = PersistentLiveLua::start(
-        table,
+        table.clone(),
         Arc::clone(&session),
         WritePolicy::CodePatch,
         Duration::from_secs(1),
@@ -751,6 +751,26 @@ fn a_failed_luacall_undoes_the_script_in_a_live_game() {
             assert!(!run.symbols.contains_key("spot"), "script {index}");
         }
     }
+    // Time that runs out before the instructions do, as on a busy computer.
+    let hurried = PersistentLiveLua::start(
+        table,
+        Arc::clone(&session),
+        WritePolicy::CodePatch,
+        Duration::from_millis(100),
+        None,
+    )
+    .unwrap();
+    let caves = session.remote_allocations().len();
+    let run = hurried.execute_entry(1, true, &BTreeMap::new());
+    let error = match run {
+        Ok(run) => run.error.unwrap_or_default(),
+        Err(err) => format!("{err:#}"),
+    };
+    assert!(error.contains("time limit"), "{error}");
+    assert_eq!(word(score), before);
+    assert_eq!(session.remote_allocations().len(), caves);
+    drop(hurried);
+
     let run = vm.execute_entry(4, true, &BTreeMap::new()).unwrap();
     assert!(run.error.is_none(), "{:?}", run.error);
     assert_eq!(word(score), 777);
