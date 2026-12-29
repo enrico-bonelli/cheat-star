@@ -18,7 +18,7 @@ pub(super) struct Request {
 }
 
 impl Editor {
-    fn position(&self, key: usize) -> Option<usize> {
+    pub(super) fn position(&self, key: usize) -> Option<usize> {
         self.table.entries.iter().position(|e| e.key() == key)
     }
 

@@ -1,7 +1,11 @@
 use crate::desktop::i18n::tr;
 #[macro_use]
 mod i18n;
+#[path = "desktop/agent.rs"]
+mod agent;
 mod capabilities;
+#[path = "desktop/event_loop.rs"]
+mod event_loop;
 mod hotkeys;
 mod memory;
 mod organize;
@@ -44,18 +48,14 @@ pub(super) fn run() -> eframe::Result {
         ),
         ..Default::default()
     };
-    eframe::run_native(
-        "Cheat Star",
-        options,
-        Box::new(move |cc| {
-            style(&cc.egui_ctx);
-            let mut app = App::from_settings(settings);
-            if let Some(path) = path {
-                i18n::with_language(app.settings.language(), || app.open(path));
-            }
-            Ok(Box::new(app))
-        }),
-    )
+    event_loop::run(options, move |ctx| {
+        style(ctx);
+        let mut app = App::from_settings(settings);
+        if let Some(path) = path {
+            i18n::with_language(app.settings.language(), || app.open(path));
+        }
+        app
+    })
 }
 
 fn style(ctx: &Context) {
@@ -224,6 +224,7 @@ struct App {
     workspace: workspace::Workspace,
     scanner: scanner::Scanner,
     hotkeys: hotkeys::Manager,
+    agent: agent::Agent,
     doc: Option<Editor>,
     pending: Option<Pending>,
     active_scripts: ActiveScripts,
@@ -412,10 +413,12 @@ impl App {
             Pending::Example => self.example(),
             Pending::ReadOnly => {
                 self.hotkeys.disable();
+                self.agent.only_read();
                 self.scanner
                     .change_access(ctx, cheat_star::scan::AccessMode::ReadOnly);
             }
             Pending::DisallowScripts => {
+                self.agent.only_read();
                 if let Some(doc) = &mut self.doc {
                     doc.scripts.set_allow_scripts(false);
                 }
@@ -1089,6 +1092,7 @@ impl App {
                         {
                             self.settings.open = true;
                         }
+                        self.agent_menu(ui);
                         if ui.button(tr("Library")).on_hover_text("Ctrl+B").clicked() {
                             self.open_library();
                         }
@@ -1162,6 +1166,7 @@ impl App {
 
             self.draw_session_bar(ui, &ctx);
         }
+        self.agent_bar(ui);
         if let Some(doc) = &mut self.doc {
             doc.watches.bind(self.scanner.session.as_ref());
             doc.scripts.bind(self.scanner.session.as_ref());
@@ -1664,6 +1669,11 @@ impl eframe::App for App {
         if let Some(error) = self.settings.project_warning() {
             eprintln!("Cheat Star projects: {error}");
         }
+    }
+
+    /// Also runs while the window is minimized, as it often is during a game.
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        i18n::with_language(self.settings.language(), || self.serve_agents(ctx));
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {

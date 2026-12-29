@@ -1,6 +1,6 @@
 //! One JSON command and one answer per line. A failed operation never commits
 //! a replacement snapshot or changes the open document.
-pub mod mcp;
+pub(crate) mod mcp;
 
 use anyhow::{Context, Result, ensure};
 use cheat_star::{
@@ -268,7 +268,7 @@ struct State {
     watcher: Option<AccessWatcher>,
     insn_watcher: Option<InstructionAddressWatcher>,
     table: Option<Table>,
-    snapshot: Option<Snapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     matches: Option<Matches>,
     pointers: Option<PointerScanResult>,
     symbols: BTreeMap<String, u64>,
@@ -478,7 +478,7 @@ impl State {
                 value,
                 high,
             } => {
-                let prior = self.snapshot.as_ref().context("Run first")?;
+                let prior = self.snapshot.as_deref().context("Run first")?;
                 let kind = prior.kind();
                 let filter = match filter.as_str() {
                     "exact" => Filter::exact(kind, &value.context("Missing value")?)?,
@@ -1139,7 +1139,7 @@ impl State {
             .collect();
         let answer = json!({"context":context,"count":snapshot.count(),"rows":rows,"lost":snapshot.lost,"skipped":snapshot.skipped_bytes});
         self.matches = None;
-        self.snapshot = Some(snapshot);
+        self.snapshot = Some(Arc::new(snapshot));
         Ok(answer)
     }
 }
@@ -1269,7 +1269,7 @@ mod tests {
             Some(Target::Linux { session, launched: Some(_) }) if session.process().pid == pid
         ));
         assert_eq!(
-            state.snapshot.as_ref().map(Snapshot::count),
+            state.snapshot.as_deref().map(Snapshot::count),
             Some(before_count)
         );
         let status = state.run(Command::Status).unwrap();
@@ -1289,7 +1289,7 @@ mod tests {
             Some(Target::Linux { session, launched: Some(_) }) if session.process().pid == pid
         ));
         assert_eq!(
-            state.snapshot.as_ref().map(Snapshot::count),
+            state.snapshot.as_deref().map(Snapshot::count),
             Some(before_count)
         );
         drop(state);
@@ -1310,7 +1310,7 @@ mod tests {
             Some(Target::Linux { session, launched: Some(_) }) if session.process().pid == pid
         ));
         assert_eq!(
-            state.snapshot.as_ref().map(Snapshot::count),
+            state.snapshot.as_deref().map(Snapshot::count),
             Some(before_count)
         );
         let status = state.run(Command::Status).unwrap();

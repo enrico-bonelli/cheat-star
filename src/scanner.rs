@@ -9,6 +9,7 @@ mod speed;
 mod visible;
 use super::{ACCENT, AMBER, INK, MUTED, watch};
 use crate::desktop::i18n::tr;
+use crate::terminal::mcp::window::Found;
 use anyhow::{Context, Result};
 use cheat_star::Record;
 use cheat_star::scan::{
@@ -417,6 +418,70 @@ impl Scanner {
         self.selection = Selection::default();
     }
 
+    /// The current results and those before them, for an agent.
+    pub(super) fn lend(&self) -> (Option<Arc<Snapshot>>, Option<Arc<Snapshot>>) {
+        let results = |set: &ResultSet| set.snapshot.clone();
+        (
+            self.results.as_ref().map(results),
+            self.history.front().map(results),
+        )
+    }
+
+    /// Show a scan of an agent like one of the user.
+    pub(super) fn show_found(&mut self, found: Found) -> Result<()> {
+        anyhow::ensure!(!self.busy(), "A scan was started in the window meanwhile");
+        let previous_count = match &self.results {
+            Some(set) if !found.first => Some(set.snapshot.count()),
+            _ => None,
+        };
+        if let Some(previous) = self.results.take() {
+            self.remember(previous);
+        }
+        let mode = match found.filter.as_str() {
+            "exact" => Mode::Exact,
+            "between" => Mode::Between,
+            "unchanged" => Mode::Unchanged,
+            "increased" => Mode::Increased,
+            "decreased" => Mode::Decreased,
+            _ => Mode::Changed,
+        };
+        self.kind = found.results.kind();
+        self.unaligned = found.results.unaligned();
+        self.value.clone_from(&found.low);
+        self.high.clone_from(&found.high);
+        self.mode = mode;
+        self.unknown = false;
+        self.results = Some(ResultSet {
+            snapshot: found.results,
+            duration: found.duration,
+            terms: Terms {
+                unknown: found.filter == "unknown",
+                mode,
+                low: found.low,
+                high: found.high,
+            },
+            previous_count,
+        });
+        self.error = None;
+        self.copied = None;
+        self.selection = Selection::default();
+        self.visible.invalidate();
+        Ok(())
+    }
+
+    pub(super) fn undo_scan(&mut self) -> Result<()> {
+        anyhow::ensure!(!self.busy(), "A scan was started in the window meanwhile");
+        self.restore(0);
+        self.visible.invalidate();
+        Ok(())
+    }
+
+    /// Something else than this window may have written to the game.
+    pub(super) fn game_changed(&mut self) {
+        self.visible.invalidate();
+        self.speed.forget();
+    }
+
     fn history_menu(&mut self, ui: &mut Ui) {
         if self.history.is_empty() || self.job.is_some() {
             return;
@@ -544,7 +609,7 @@ impl Scanner {
         }
     }
 
-    fn poll_attach(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll_attach(&mut self, ctx: &egui::Context) {
         let Some((process, mode)) = self.switching.clone() else {
             return;
         };

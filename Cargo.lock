@@ -298,6 +298,7 @@ dependencies = [
  "cheat-star-ptrace",
  "eframe",
  "iced-x86",
+ "log",
  "memchr",
  "mlua",
  "nix",

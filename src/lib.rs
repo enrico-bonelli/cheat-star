@@ -192,6 +192,8 @@ pub struct Table {
     pub entries: Vec<Entry>,
     /// Table script preview. Separate tabs are joined by a single newline.
     pub lua: Option<String>,
+    /// What the author wrote about the table.
+    pub comments: Option<String>,
     original_lua: Option<Option<String>>,
     lua_tabs: Vec<LuaTab>,
 }
@@ -349,6 +351,7 @@ impl Table {
             collect_entries(container, &source, &mut entries, None, 0)?;
         }
         inspect(root);
+        let comments = child(root, "Comments").map(text);
         let mut symbols = BTreeMap::new();
         let mut symbol_spellings = BTreeMap::new();
         for list in root.children().filter(|n| {
@@ -378,6 +381,7 @@ impl Table {
             entries,
             lua_tabs,
             lua,
+            comments,
             original_lua: None,
         })
     }

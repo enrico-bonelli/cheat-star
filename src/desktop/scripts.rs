@@ -482,6 +482,8 @@ pub(super) struct ScriptRunner {
     active_modal: Option<ActiveUiModal>,
     windows: Windows,
     lua_log: VecDeque<String>,
+    /// All lines that were ever added to the log.
+    lua_lines: u64,
     timer_error: Option<String>,
     profiler: profiler::ProfilePanel,
     lua_timeout: LuaTimeout,
@@ -538,6 +540,7 @@ impl ScriptRunner {
         if self.lua_log.len() >= MAX_LUA_LOG_LINES {
             self.lua_log.pop_front();
         }
+        self.lua_lines += 1;
         self.lua_log.push_back(line);
     }
 
@@ -773,6 +776,16 @@ impl ScriptRunner {
     #[cfg(test)]
     pub(super) fn lua_log(&self) -> &VecDeque<String> {
         &self.lua_log
+    }
+
+    /// Output of scripts that is newer than `seen` and still in the log.
+    pub(super) fn lines_since(&self, seen: &mut u64) -> Vec<String> {
+        // Another table has another runner, which counts again.
+        let start = if *seen > self.lua_lines { 0 } else { *seen };
+        let new = usize::try_from(self.lua_lines - start).unwrap_or(usize::MAX);
+        *seen = self.lua_lines;
+        let skip = self.lua_log.len().saturating_sub(new);
+        self.lua_log.iter().skip(skip).cloned().collect()
     }
 
     pub(super) fn error(&self, key: usize) -> Option<&str> {

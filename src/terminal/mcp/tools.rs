@@ -122,6 +122,8 @@ pub(super) enum Tool {
         entry: Option<usize>,
         #[serde(default)]
         offset: usize,
+        #[serde(default)]
+        comments: bool,
     },
     CompareTables {
         before: PathBuf,
@@ -230,8 +232,8 @@ pub(super) enum Tool {
     },
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Effect {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Effect {
     Read,
     Table,
     /// Changes the running game. Only with `--allow-write`.
@@ -249,9 +251,13 @@ pub(super) struct Definition {
 
 impl Definition {
     pub fn schema(&self) -> Value {
+        let mut about = self.about.to_owned();
+        if self.effect == Effect::Game {
+            about += " Needs the user's permission to change the game.";
+        }
         json!({
             "name": self.name,
-            "description": self.about,
+            "description": about,
             "inputSchema": {"type":"object","properties":self.arguments,"required":self.required,"additionalProperties":false},
             "annotations": {
                 "readOnlyHint": self.effect == Effect::Read,
@@ -450,8 +456,8 @@ pub(super) fn definitions() -> Vec<Definition> {
         tool(
             "read_table",
             Read,
-            "List the entries of the open table, or show one entry with its script or its current value.",
-            json!({"entry":entry,"offset":number("Entries to skip, or characters of the script to skip")}),
+            "List the entries of the open table, or show one entry with its script or its current value and the names of its possible values, or show the comments of the author. Comments often explain how to use the table, so read them first in a table by others.",
+            json!({"entry":entry,"comments":flag("Show the comments instead"),"offset":number("Entries, possible values, or characters of the script or comments to skip")}),
             &[],
         ),
         tool(
@@ -523,7 +529,7 @@ pub(super) fn definitions() -> Vec<Definition> {
         tool(
             "table_lua",
             Table,
-            "Show the Lua script of the table itself, or replace it. An empty text removes it. Cheat Star runs it when a script of the table that needs Lua is activated.",
+            "Show the Lua script of the table itself with the names and first lines of its tabs, or replace it. A script with tabs cannot be replaced. An empty text removes it. Cheat Star runs it when a script of the table that needs Lua is activated.",
             json!({"script":text("New Lua script"),"offset":number("Characters to skip when reading")}),
             &[],
         ),

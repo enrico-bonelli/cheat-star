@@ -42,6 +42,31 @@ pub fn tr(s: &str) -> &str {
         }
         "Scan cancelled" => "Scansione annullata",
         "Writable" => "Scrivibile",
+        "Off" => "Spento",
+        "AI agent" => "Agente AI",
+        "Let an AI agent such as Claude Code work in this window, on the open game and table." => {
+            "Consenti a un agente AI, come Claude Code, di lavorare in questa finestra, sul gioco e sulla tabella aperti."
+        }
+        "Only read the game" => "Può solo leggere il gioco",
+        "Can change the game" => "Può modificare il gioco",
+        "The agent can write values and run scripts. Save your game first." => {
+            "L’agente può scrivere valori ed eseguire script. Prima salva la partita."
+        }
+        "What it reads goes to the provider of the AI model." => {
+            "Ciò che legge arriva al fornitore del modello AI."
+        }
+        "Copy setup for Claude Code" => "Copia configurazione per Claude Code",
+        "Needed once. Paste the command into a terminal." => {
+            "Serve una volta sola. Incolla il comando in un terminale."
+        }
+        "AI agent can change the game" => "L’agente AI può modificare il gioco",
+        "AI agent only reads the game" => "L’agente AI legge soltanto il gioco",
+        "Last:" => "Ultimo:",
+        "Connected" => "Collegato",
+        "Waiting for an agent" => "In attesa di un agente",
+        "Disconnect the agent. Active scripts and frozen values stay as they are." => {
+            "Scollega l’agente. Gli script attivi e i valori bloccati restano come sono."
+        }
         "Attaching…" => "Collegamento…",
         "Enable writes" => "Abilita scritture",
         "Switch to read-only" => "Torna a sola lettura",

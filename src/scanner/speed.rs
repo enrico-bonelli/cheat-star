@@ -19,6 +19,11 @@ pub(super) struct Speed {
 }
 
 impl Speed {
+    /// Read the speed again, since something else may have changed it.
+    pub(super) fn forget(&mut self) {
+        self.session = Default::default();
+    }
+
     fn poll(&mut self, ctx: &egui::Context, session: &Arc<Session>) {
         if !std::ptr::eq(self.session.as_ptr(), Arc::as_ptr(session)) {
             self.session = Arc::downgrade(session);

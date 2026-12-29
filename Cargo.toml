@@ -20,9 +20,10 @@ doc = false
 
 [features]
 default = ["gui"]
-gui = ["dep:winit", "dep:eframe", "dep:rfd", "dep:sha2", "dep:x11rb"]
+gui = ["dep:log", "dep:winit", "dep:eframe", "dep:rfd", "dep:sha2", "dep:x11rb"]
 
 [dependencies]
+log = { optional = true, version = "0.4" }
 winit = { optional = true, version = "0.30", default-features = false }
 anyhow = "1"
 memchr = "2"

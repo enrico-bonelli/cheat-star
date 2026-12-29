@@ -56,8 +56,14 @@ impl Drop for Pipe {
 }
 
 fn server(args: &[&str]) -> Pipe {
+    // Never use a window that is open on this computer.
+    server_near(args, "/nonexistent")
+}
+
+fn server_near(args: &[&str], folder: &str) -> Pipe {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
-    let mut server = Pipe::start(command.arg("--mcp").args(args));
+    command.arg("--mcp").args(args);
+    let mut server = Pipe::start(command.env("XDG_RUNTIME_DIR", folder));
     let hello = server.json(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
         "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}));
     assert_eq!(hello["result"]["protocolVersion"], "2025-06-18");
@@ -235,7 +241,7 @@ fn only_games_and_programs_named_by_the_user_can_be_opened() {
 #[test]
 fn both_protocol_generations_and_wrong_messages_are_answered() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cheat-star"));
-    let mut mcp = Pipe::start(command.arg("--mcp"));
+    let mut mcp = Pipe::start(command.arg("--mcp").env("XDG_RUNTIME_DIR", "/nonexistent"));
     let request = |method: &str, version: &str, params: Value| {
         let mut params = params;
         params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":version,
@@ -619,5 +625,93 @@ fn an_agent_reads_classes() {
         json!({"class":"Arena.Player","method":"Spend"}),
     );
     assert!(!code["code"].as_array().unwrap().is_empty(), "{code}");
+    mcp.finish();
+}
+
+/// The window itself is tested in src/desktop/agent.rs.
+#[test]
+fn calls_go_to_an_open_window() {
+    use std::os::unix::net::UnixListener;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cheat-star-agent.sock");
+    let folder = dir.path().to_str().unwrap();
+    // Opened after the agent has started.
+    let mut mcp = server_near(&[], folder);
+    let window = UnixListener::bind(&socket).unwrap();
+    let answers = std::thread::spawn(move || {
+        let (mut stream, _) = window.accept().unwrap();
+        let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+        let mut calls = Vec::new();
+        for failed in [false, true] {
+            let call: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            calls.push(call);
+            writeln!(stream, "{}", json!({"text":"{}","failed":failed})).unwrap();
+        }
+        calls
+    });
+    mcp.ok("status", json!({}));
+    assert!(mcp.call("save_table", json!({"path":"a.CT"})).is_err());
+    let calls = answers.join().unwrap();
+    assert_eq!(calls[0], json!({"name":"status","arguments":{}}));
+    let path = calls[1]["arguments"]["path"].as_str().unwrap();
+    assert!(path.starts_with('/') && path.ends_with("/a.CT"), "{path}");
+    // The agent never goes on behind the back of the user.
+    let ended = mcp.call("list_games", json!({})).unwrap_err();
+    assert!(ended.contains("window"), "{ended}");
+    let ended = mcp.call("list_games", json!({})).unwrap_err();
+    assert!(ended.contains("switch AI on"), "{ended}");
+    mcp.finish();
+}
+
+#[test]
+fn reads_what_the_author_of_a_table_explains() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("other.CT");
+    let items: String = (1..150).map(|i| format!("{i}:Item {i}\n")).collect();
+    let entry = |id: u32, more: &str| {
+        format!(
+            "<CheatEntry><ID>{id}</ID><Description>\"E{id}\"</Description>{more}<VariableType>4 Bytes</VariableType><Address>1000</Address></CheatEntry>"
+        )
+    };
+    let list = format!("<DropDownList>0:None\n{items}</DropDownList>");
+    let link = "<DropDownListLink>E1</DropDownListLink>";
+    std::fs::write(
+        &path,
+        format!(
+            "<CheatTable><CheatEntries>{}{}</CheatEntries><LuaScript><LuaScriptEntry Name=\"Main\">a = 1\nb = 2</LuaScriptEntry><LuaScriptEntry Name=\"More\">c = 3</LuaScriptEntry></LuaScript><Comments>Load a save first.</Comments></CheatTable>",
+            entry(1, &list),
+            entry(2, link)
+        ),
+    )
+    .unwrap();
+    let mut mcp = server(&[]);
+    mcp.ok("open_table", json!({"path":path}));
+    let table = mcp.ok("read_table", json!({}));
+    assert_eq!(table["comments"], "18 characters");
+    assert_eq!(table["table_lua"], "17 characters");
+    let comments = mcp.ok("read_table", json!({"comments":true}));
+    assert_eq!(comments, json!({"comments":"Load a save first."}));
+    // Also through a link to the list of another entry.
+    for entry in [0, 1] {
+        let shown = mcp.ok("read_table", json!({"entry":entry}));
+        assert_eq!(shown["choices"][0], json!({"value":"0","name":"None"}));
+        assert_eq!(shown["choices_count"], 150);
+        let next = shown["next_offset"].clone();
+        let rest = mcp.ok("read_table", json!({"entry":entry,"offset":next}));
+        assert_eq!(rest["choices"].as_array().unwrap().len(), 50);
+        assert!(rest["next_offset"].is_null());
+    }
+    let lua = mcp.ok("table_lua", json!({}));
+    assert_eq!(lua["script"], "a = 1\nb = 2\nc = 3");
+    assert_eq!(lua["tabs"][1], json!({"name":"More","first_line":3}));
+    assert!(mcp.call("table_lua", json!({"script":"x"})).is_err());
+    // Saving a copy keeps the comments.
+    let copy = dir.path().join("copy.CT");
+    mcp.ok("save_table", json!({"path":copy}));
+    assert!(
+        std::fs::read_to_string(&copy)
+            .unwrap()
+            .contains("Load a save first.")
+    );
     mcp.finish();
 }

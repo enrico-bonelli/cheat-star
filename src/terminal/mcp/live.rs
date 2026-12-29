@@ -1,5 +1,5 @@
 //! Tools that change the running game. Only used with `--allow-write`.
-use super::{MAX_ROWS, Server, module_place, page, text_part};
+use super::{MAX_ROWS, Server, What, module_place, page, text_part};
 use anyhow::{Context, Result, bail, ensure};
 use cheat_star::{
     Address, Table,
@@ -44,6 +44,10 @@ pub(super) struct Live {
 impl Live {
     pub fn is_active(&self, key: usize) -> bool {
         self.active.contains(&key)
+    }
+
+    pub fn set_active(&mut self, keys: Vec<usize>) {
+        self.active = keys;
     }
 
     pub fn any_active(&self) -> bool {
@@ -249,6 +253,17 @@ impl Server {
         let table = self.state.table.as_ref().context("No table is open")?;
         ensure!(index < table.entries.len(), "Missing entry");
         ensure!(toggleable(table, index), "This entry has no script");
+        if let Some(host) = &self.host {
+            let key = table.entries[index].key();
+            let on = self.live.is_active(key);
+            ensure!(
+                on != enable,
+                "Already {}",
+                if on { "active" } else { "inactive" }
+            );
+            let messages = host.change(What::Switch { key, enable, force })?;
+            return Ok(json!({"entry":index,"active":enable,"messages":messages}));
+        }
         let mut todo = Vec::new();
         steps(table, &self.live, index, enable, &mut todo);
         ensure!(
@@ -334,6 +349,11 @@ impl Server {
                 now.editable
             }
         };
+        if let Some(host) = &self.host {
+            let frozen_at = value.clone();
+            host.change(What::Freeze { key, value })?;
+            return Ok(json!({"entry":index,"frozen_at":frozen_at}));
+        }
         let failed = |f: &Freezer| f.status().fatal.is_some();
         if self.state.freezer.as_ref().is_some_and(failed)
             && let Some(old) = self.state.freezer.take()
@@ -351,6 +371,18 @@ impl Server {
     }
 
     pub(super) fn unfreeze(&mut self, index: Option<usize>) -> Result<Value> {
+        if let Some(host) = &self.host {
+            let table = self.state.table.as_ref().context("No table is open")?;
+            let key = match index {
+                Some(index) => Some(table.entries.get(index).context("Missing entry")?.key()),
+                None => None,
+            };
+            host.change(What::Unfreeze(key))?;
+            match key {
+                Some(key) => drop(self.frozen.remove(&key)),
+                None => self.frozen.clear(),
+            }
+        }
         if let Some(freezer) = &self.state.freezer {
             match index {
                 Some(index) => {
@@ -364,15 +396,13 @@ impl Server {
     }
 
     pub(super) fn frozen_entries(&self) -> Vec<Value> {
-        let Some(freezer) = &self.state.freezer else {
-            return Vec::new();
-        };
-        let errors = freezer.status().errors;
+        let freezer = self.state.freezer.as_ref();
+        let errors = freezer.map(|f| f.status().errors).unwrap_or_default();
         let entries = self.state.table.iter().flat_map(|t| &t.entries);
         entries
             .enumerate()
             .filter_map(|(i, e)| {
-                let mut row = json!({"entry":i,"value":freezer.value(e.key())?});
+                let mut row = json!({"entry":i,"value":self.frozen(e.key())?});
                 if let Some(error) = errors.get(&e.key()) {
                     row["error"] = json!(error);
                 }

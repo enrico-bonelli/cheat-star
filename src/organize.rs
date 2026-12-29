@@ -30,6 +30,8 @@ enum Undo {
     Values(Vec<(usize, Entry)>),
     Fields(usize, String, String),
     TableLua(Option<String>),
+    /// The whole table, before an agent changed it.
+    Table(Box<Table>, Vec<bool>, Option<usize>),
 }
 
 #[derive(Default)]
@@ -70,6 +72,13 @@ impl State {
                     .sum(),
                 Undo::Fields(_, desc, addr) => desc.len() + addr.len(),
                 Undo::TableLua(text) => text.as_ref().map_or(0, String::len),
+                Undo::Table(table, ..) => table
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        std::mem::size_of::<Entry>() + e.script.as_ref().map_or(0, String::len)
+                    })
+                    .sum(),
             };
             if keep == 64 || (keep > 0 && cost > 16 * 1024 * 1024) {
                 break;
@@ -500,6 +509,53 @@ impl Editor {
         Ok(())
     }
 
+    /// Show the table that an agent has changed. One undo brings the old back.
+    pub(super) fn exchange_table(&mut self, table: Table) {
+        let known: BTreeSet<_> = self.table.entries.iter().map(Entry::key).collect();
+        let folds: HashMap<_, _> = self
+            .table
+            .entries
+            .iter()
+            .zip(&self.collapsed)
+            .map(|(e, fold)| (e.key(), *fold))
+            .collect();
+        let selected = self
+            .selected
+            .and_then(|i| self.table.entries.get(i))
+            .map(Entry::key);
+        let folded = self.collapsed.clone();
+        let old = self.put_table(table);
+        let undo = Undo::Table(Box::new(old), folded, self.selected);
+        self.organization.push(undo);
+        self.collapsed = self.table.initial_folds();
+        for (fold, entry) in self.collapsed.iter_mut().zip(&self.table.entries) {
+            if let Some(old) = folds.get(&entry.key()) {
+                *fold = *old;
+            }
+        }
+        let entries = &self.table.entries;
+        let added = entries.iter().position(|e| !known.contains(&e.key()));
+        let place = || entries.iter().position(|e| Some(e.key()) == selected);
+        self.selected = added.or_else(place);
+        self.organization.reset_selection();
+        self.rename = false;
+        self.support = None;
+        self.reveal_selection();
+    }
+
+    /// Returns the previous table.
+    fn put_table(&mut self, table: Table) -> Table {
+        let old = std::mem::replace(&mut self.table, table);
+        let kept: BTreeSet<_> = self.table.entries.iter().map(Entry::key).collect();
+        let keys: Vec<_> = old.entries.iter().map(Entry::key).collect();
+        for key in keys.iter().filter(|key| !kept.contains(key)) {
+            self.watches.unfreeze(*key);
+        }
+        self.watches.remap(&keys, &self.table);
+        self.scripts.remap(&self.table);
+        old
+    }
+
     fn undo(&mut self) -> anyhow::Result<()> {
         let Some(next) = self.organization.history.back() else {
             return Ok(());
@@ -515,6 +571,18 @@ impl Editor {
             Undo::Values(entries) => entries.iter().any(|(i, _)| touches_live(*i)),
             Undo::Fields(index, _, _) => touches_live(*index),
             Undo::TableLua(_) => self.scripts.engaged(),
+            Undo::Table(old, ..) => {
+                self.scripts.engaged()
+                    && (old.lua != self.table.lua
+                        || self.table.entries.iter().any(|e| {
+                            let key = e.key();
+                            (self.scripts.is_active(key) || self.scripts.is_running(key))
+                                && !old
+                                    .entries
+                                    .iter()
+                                    .any(|o| o.key() == key && o.script == e.script)
+                        }))
+            }
             Undo::Structure(snapshot, _) => self.table.entries.iter().any(|e| {
                 let key = e.key();
                 (self.scripts.is_active(key) || self.scripts.is_running(key))
@@ -566,6 +634,12 @@ impl Editor {
             Undo::TableLua(previous) => {
                 let _ = self.table.set_lua(previous);
                 self.scripts.remap(&self.table);
+            }
+            Undo::Table(table, collapsed, selected) => {
+                self.put_table(*table);
+                self.collapsed = collapsed;
+                self.selected = selected;
+                self.organization.reset_selection();
             }
         }
         self.reveal_selection();

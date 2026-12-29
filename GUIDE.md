@@ -656,7 +656,7 @@ How it works and what it cannot do:
 
 ## Let an AI agent build a table
 
-`cheat-star --mcp` is a server for the Model Context Protocol (MCP). With it, an AI agent can examine a running game and write a table while you play. Normally the agent only reads: it cannot change the game or run a script, and you try the finished table yourself in Cheat Star.
+`cheat-star --mcp` is a server for the Model Context Protocol (MCP). With it, an AI agent can examine a running game and write a table while you play. It can work in the open window of Cheat Star, where you see what it does, or on its own without a window. You decide whether it may change the game.
 
 Add the server to your agent. For Claude Code:
 
@@ -665,6 +665,20 @@ claude mcp add cheat-star -- /path/to/Cheat_Star-x86_64.AppImage --appimage-extr
 ```
 
 Other agents need the same program and arguments in their MCP settings. Then start the game and ask, for example: "Make a table for my health in this game". The agent searches, asks you to take damage, refines the search, finds the instruction that changes the value, writes a script, checks that it can be assembled, and saves a new `.CT` file.
+
+### Work together in the window
+
+1. Open your game in Cheat Star, and a table if you want to extend one.
+2. Click **AI** at the top and choose **Only read the game** or **Can change the game**. The same menu has a button that copies the setup command for Claude Code.
+3. Ask your agent.
+
+The agent then uses the game and the table that are open in the window. Its searches, new entries and active scripts appear there like your own, and **Undo edit** also undoes its changes to the table. It also works while the window is minimized or behind the game.
+
+A line at the bottom shows what the agent is doing. **Stop** disconnects it at once. You can change the level at any time, and Cheat Star starts with **Off** each time. If you make the game read-only again or no longer allow scripts, the agent can also only read.
+
+Only you can choose another game. If a table has unsaved changes, the agent cannot open another one. Active scripts and frozen values stay as they are when the agent leaves, so you can keep using them. Only one window at a time can accept agents.
+
+If no window has AI switched on, the agent works on its own, and the rest of this section applies.
 
 ### What the agent can do
 
@@ -675,10 +689,11 @@ Always:
 - find the instructions that use an address, and the addresses that an instruction uses;
 - compare two groups of structures, for example player and enemies;
 - find pointers and check them after a restart;
+- read a whole table, with its scripts, the comments of the author and the names in drop-down lists, and explain it to you;
 - create a script and check that it can be assembled;
 - open, edit, compare, repair and save tables, with groups, hotkeys and Lua.
 
-Only if you add `--allow-write` after `--mcp`:
+Only if you choose **Can change the game** in the window, or, without a window, add `--allow-write` after `--mcp`:
 
 - write and freeze values;
 - activate and deactivate the scripts of the table;
@@ -686,18 +701,18 @@ Only if you add `--allow-write` after `--mcp`:
 - change the speed of the game;
 - list the classes of Unity games, with their fields, objects and methods. This is here because it starts a helper thread in the game.
 
-With `--allow-write` the agent can try its own scripts, and a wrong one can crash the game. Save your game first. When the agent disconnects, or opens another game, Cheat Star deactivates active scripts, stops freezing and sets the speed back to normal. Values that were written once stay. If the server is killed instead, scripts and speed stay changed until you restart the game.
+The agent can then try its own scripts, and a wrong one can crash the game. Save your game first. Without a window, when the agent disconnects, or opens another game, Cheat Star deactivates active scripts, stops freezing and sets the speed back to normal. Values that were written once stay. If the server is killed instead, scripts and speed stay changed until you restart the game.
 
 ### Good to know
 
-- **Games:** the agent can only open programs under Wine and Proton. For a native Linux game, add its program name after `--mcp`, for example `--process mygame`. You can repeat the option. This keeps the agent away from your browser and other programs.
+- **Games:** without a window, the agent can only open programs under Wine and Proton. For a native Linux game, add its program name after `--mcp`, for example `--process mygame`. You can repeat the option. This keeps the agent away from your browser and other programs.
 - **Permission denied:** many Linux systems do not let one program read another. `sudo sysctl kernel.yama.ptrace_scope=0` allows it until you restart the computer. It then applies to all your programs.
 - **Privacy:** what the agent reads from the game and from tables goes to the company that runs the AI model.
 - **Files:** the agent opens and saves only `.CT` files and never overwrites one.
-- **Limits:** an assembled script is not proof that it does what the agent says. Save your game before you try it. Scripts with Lua cannot be checked without activating them, and nobody sees the windows that they open: questions get the default answer or are cancelled. While the agent watches an address, the game is slower and Cheat Star's own window cannot use watchpoints on it.
+- **Limits:** an assembled script is not proof that it does what the agent says. Save your game before you try it. Scripts with Lua cannot be checked without activating them, and without Cheat Star's window nobody sees the windows that they open: questions get the default answer or are cancelled. While the agent watches an address, the game is slower and Cheat Star's own window cannot use watchpoints on it.
 - Do not use it in online games.
 
-The server speaks MCP 2026-07-28 and the older versions 2025-11-25, 2025-06-18 and 2024-11-05, over standard input and output. It opens no network port.
+The server speaks MCP 2026-07-28 and the older versions 2025-11-25, 2025-06-18 and 2024-11-05, over standard input and output. It opens no network port. It reaches the window through a socket in `$XDG_RUNTIME_DIR` that only your user account can open.
 
 ## Organize a table
 

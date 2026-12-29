@@ -62,8 +62,8 @@ Cheat Star 0.9.3 builds on 0.9.2 with tools for code that the player and the ene
 - **Accessed addresses:** From a watchpoint hit or a disassembly row, list every address an instruction uses, with live values, and compare up to four structures.
 - **Differences between groups:** Mark the rows of the player and of the enemies to find the registers and fields that tell them apart, with a `cmp` ready to copy.
 - **Injection templates:** Generate an AOB or Code Injection script from an instruction. Each one has its own name, so several can be active together.
-- **AI agents:** `cheat-star --mcp` lets an agent examine a game and write a table. With `--allow-write` it can also change values, try scripts and read the classes of Unity games. See [the guide](GUIDE.md#let-an-ai-agent-build-a-table).
-- **`luacall`** now runs after the patches of its script instead of before, and only if every `assert` passed. If it fails while the script is being enabled, the script is undone.
+- **AI agents:** `cheat-star --mcp` lets an agent examine a game and write a table. With `--allow-write` it can also change values, try scripts and read the classes of Unity games. See [the guide](GUIDE.md#let-an-ai-agent-build-a-table). Switch on **AI** in the window to let it work there on the open game and table, where you can watch, undo and stop it.
+- **`luacall`** now runs after the patches of its script instead of before, and only if every `assert` passed. If it fails while the script is being enabled, the script is undone. This also works when the script has run out of time on a busy computer.
 - **Undo** refuses to change a script while it is active.
 - **Fixes** in the Mono and IL2CPP class window, in the repair of tables for another version, whose search now stops when you close it, and in Lua forms.
 
