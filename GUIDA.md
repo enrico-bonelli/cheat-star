@@ -310,6 +310,25 @@ Le sessioni aprono il processo in sola lettura per impostazione predefinita; le 
 - **Velocità** nella ricerca valori accelera o rallenta gli orologi del gioco (da 0 a 1000×). Funziona con i giochi Windows a 64 e 32 bit sotto Wine e Proton e richiede le scritture abilitate. In Lua usa `speedhack_setSpeed(2)`, in una sessione da terminale `{"op":"speed","speed":2,"allow_code_patch":true}`. I giochi che misurano il tempo in altro modo, per esempio con `rdtsc`, non reagiscono. Riporta la velocità a 1 prima di scollegarti. Non usarla nei giochi online.
 - **Ricerca per intervallo → Gruppo** trova più valori vicini, con la sintassi di Cheat Engine, per esempio `4:100 F:1.5 W:8 2R:1-50`. La tabella completa dei simboli è in [GUIDE.md](GUIDE.md#group-scan).
 
+## Debugger passo passo
+
+Il debugger ferma il gioco a un’istruzione e lo fa avanzare un passo alla volta.
+
+1. Collega il gioco e apri **Browser memoria → Disassemblaggio**. Seleziona un’istruzione e premi **Breakpoint**. Puoi anche fare clic destro su un’istruzione trovata con **Trova cosa scrive a questo indirizzo** e scegliere **Metti un breakpoint**.
+2. Fai nel gioco ciò che esegue quell’istruzione. Il gioco si ferma per intero e vedi il codice, i registri e lo stack di quel momento.
+3. Prosegui con questi comandi:
+   - **Entra** (**F7**) esegue un’istruzione, entrando nelle funzioni chiamate.
+   - **Passa oltre** (**F8**) esegue per intero la funzione chiamata.
+   - **Esci dalla funzione** (**Maiusc+F8**) va avanti finché la funzione corrente ritorna.
+   - **Esegui fin qui** (**F4**) arriva all’istruzione selezionata.
+   - **Continua** (**F9**) lascia andare il gioco fino al prossimo breakpoint.
+
+Fai doppio clic su un’istruzione, o un clic sul suo bordo sinistro, per mettere o togliere un breakpoint. Sono al massimo tre, senza condizioni. Usano i registri di debug del processore, quindi il codice del gioco non cambia.
+
+I registri cambiati dall’ultima pausa sono gialli. Fai clic su un valore per modificarlo: serve **Abilita scritture**. Nello stack, ↩ indica dove ritorna una funzione.
+
+Usa il gioco in finestra: a schermo intero, in pausa, può trattenere il mouse. Se chiudi il debugger il gioco riprende. Finché è aperto, watchpoint e script non possono intervenire sul gioco e segnalano che è occupato.
+
 ## Classi dei giochi Mono e IL2CPP
 
 Quasi tutti i giochi Unity usano Mono o IL2CPP. Cheat Star può chiedere al gioco in esecuzione le sue classi.
@@ -370,6 +389,7 @@ Solo se scegli **Può modificare il gioco** nella finestra oppure, senza finestr
 - attivare e disattivare gli script della tabella;
 - eseguire codice Lua;
 - cambiare la velocità del gioco;
+- usare il debugger: fermare il gioco a un’istruzione, seguire il codice passo passo, leggere e modificare i registri;
 - elencare le classi dei giochi Unity, con campi, oggetti e metodi. È qui perché avvia un thread di supporto nel gioco.
 
 L’agente può allora provare i propri script, e uno sbagliato può far chiudere il gioco. Prima salva la partita. Senza finestra, quando l’agente si disconnette, o apre un altro gioco, Cheat Star disattiva gli script attivi, smette di congelare i valori e riporta la velocità alla normalità. I valori scritti una volta e ciò che il codice Lua ha cambiato direttamente restano. Se invece il server viene terminato a forza, script e velocità restano modificati finché non riavvii il gioco.
@@ -381,6 +401,7 @@ L’agente può allora provare i propri script, e uno sbagliato può far chiuder
 - **Privacy:** ciò che l’agente legge dal gioco e dalle tabelle arriva all’azienda che gestisce il modello AI.
 - **File:** l’agente apre e salva solo file `.CT` e non ne sovrascrive mai uno. Per riparare una tabella può leggere anche un file `.exe` o `.dll` del gioco. Dalla finestra salva una copia: la tua tabella lì resta non salvata finché non la salvi tu.
 - **Osservazione:** per vedere quale codice usa un valore, l’agente ferma per un attimo i thread del gioco e usa i loro registri di debug. Può farlo anche con **Può solo leggere il gioco**. Nel gioco non cambia nulla, ma un gioco protetto dai debugger può chiudersi.
+- **Debugger:** quando l’agente mette in pausa il gioco, questo si ferma per intero, quindi usalo in finestra. Se l’agente non fa nulla per 2 minuti il gioco riprende. Riprende anche quando l’agente se ne va, quando premi **Ferma** o quando togli il permesso. Osservazione, script, Lua, velocità e classi Unity devono aspettare che l’agente chiuda il debugger.
 - **Limiti:** uno script assemblato non dimostra di fare ciò che l’agente afferma. Salva la partita prima di provarlo. Gli script con Lua non si possono controllare senza attivarli, e senza la finestra di Cheat Star nessuno vede le finestre che aprono: le domande ricevono la risposta predefinita o vengono annullate. Mentre l’agente osserva un indirizzo il gioco è più lento e la finestra di Cheat Star non può usarvi i watchpoint.
 - Non usarlo nei giochi online.
 

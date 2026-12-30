@@ -1,6 +1,7 @@
 //! Memory browser bound to the current scanner session.
 mod accessed;
 mod commonality;
+mod debugger;
 mod disasm;
 mod grid;
 mod structure;
@@ -18,6 +19,7 @@ use cheat_star::{
     },
 };
 pub use commonality::{CommonalityAction, CommonalityWindow};
+pub use debugger::DebuggerWindow;
 use eframe::egui::{self, Align2, Color32, Context, FontId, Key, RichText, Sense, Ui, pos2, vec2};
 use std::time::{Duration, Instant};
 pub use structure::StructureWindow;
@@ -122,6 +124,7 @@ pub struct Viewer {
     pub draft: Option<super::watch::Draft>,
     pub dissect: Option<u64>,
     pub find_accessed_addresses: Option<u64>,
+    pub breakpoint: Option<u64>,
     pub generate_template: Option<(u64, cheat_star::compat::InjectionKind)>,
     pub request_writes: bool,
     pub wrote: bool,
@@ -559,6 +562,10 @@ impl Viewer {
                     }
                     disasm::Event::FindAccessedAddresses(address) => {
                         self.find_accessed_addresses = Some(address);
+                        ui.ctx().request_repaint();
+                    }
+                    disasm::Event::Breakpoint(address) => {
+                        self.breakpoint = Some(address);
                         ui.ctx().request_repaint();
                     }
                     disasm::Event::GenerateTemplate { address, kind } => {

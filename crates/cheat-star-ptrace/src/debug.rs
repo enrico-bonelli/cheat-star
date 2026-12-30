@@ -379,7 +379,7 @@ pub fn encode_dr7_slots(configs: &[WatchConfig]) -> Result<u64, PtraceError> {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod imp {
+pub(crate) mod imp {
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
@@ -400,13 +400,13 @@ mod imp {
         waitpid_tid_nohang,
     };
 
-    const STOP_TIMEOUT: Duration = Duration::from_millis(1000);
+    pub(crate) const STOP_TIMEOUT: Duration = Duration::from_millis(1000);
     const TEARDOWN_STOP_TIMEOUT: Duration = Duration::from_secs(3);
     const MIN_IDLE_POLL_SLEEP: Duration = Duration::from_micros(250);
     const MAX_IDLE_POLL_SLEEP: Duration = Duration::from_millis(4);
-    const EFLAGS_RF: u64 = 1 << 16;
+    pub(crate) const EFLAGS_RF: u64 = 1 << 16;
 
-    fn registers_from_libc(r: &libc::user_regs_struct) -> Registers {
+    pub(crate) fn registers_from_libc(r: &libc::user_regs_struct) -> Registers {
         Registers {
             rip: r.rip,
             rsp: r.rsp,
@@ -518,11 +518,13 @@ mod imp {
     }
 
     #[derive(Clone, Copy, Debug)]
-    struct TrackedTid {
-        programmed: bool,
-        stopped: bool,
-        pending_signal: libc::c_int,
-        group_stopped: bool,
+    pub(crate) struct TrackedTid {
+        pub(crate) programmed: bool,
+        pub(crate) stopped: bool,
+        pub(crate) pending_signal: libc::c_int,
+        pub(crate) group_stopped: bool,
+        /// A single step may still raise its `SIGTRAP`.
+        pub(crate) stepping: bool,
     }
 
     fn program_dr(tid: u32, configs: &[WatchConfig], dr7: u64) -> Result<(), PtraceError> {
@@ -581,7 +583,7 @@ mod imp {
     /// cannot be detached by the kernel until they leave `D`-state; in that case
     /// all other stopped threads are detached and [`PtraceError::Timeout`] is
     /// returned.
-    fn detach_all_cleanly(
+    pub(crate) fn detach_all_cleanly(
         tracked: &mut BTreeMap<u32, TrackedTid>,
         slot_count: usize,
     ) -> Result<(), PtraceError> {
@@ -887,6 +889,7 @@ mod imp {
                         stopped: false,
                         pending_signal: 0,
                         group_stopped: false,
+                        stepping: false,
                     },
                 ));
             }
@@ -895,8 +898,11 @@ mod imp {
             info.pending_signal = 0;
         } else if event == 0 && sig == libc::SIGTRAP {
             let dr6 = ptrace_get_debugreg(tid, 6).unwrap_or(0);
-            if (dr6 & active_mask) != 0 || stopped_by_hardware_trap(tid).unwrap_or(false) {
-                // Our own hardware breakpoint triggered right during shutdown.
+            if (dr6 & active_mask) != 0
+                || info.stepping
+                || stopped_by_hardware_trap(tid).unwrap_or(false)
+            {
+                // Our own breakpoint or step triggered right during shutdown.
                 info.pending_signal = 0;
             } else {
                 info.pending_signal = libc::SIGTRAP;
@@ -906,7 +912,7 @@ mod imp {
         }
     }
 
-    fn initial_attach_and_arm(
+    pub(crate) fn initial_attach_and_arm(
         pid: u32,
         configs: &[WatchConfig],
         dr7: u64,
@@ -941,6 +947,7 @@ mod imp {
                             stopped: false,
                             pending_signal: 0,
                             group_stopped: false,
+                            stepping: false,
                         },
                     );
                     added = true;
@@ -1202,6 +1209,7 @@ mod imp {
                                             stopped: false,
                                             pending_signal: 0,
                                             group_stopped: false,
+                                            stepping: false,
                                         });
                                     }
                                 }

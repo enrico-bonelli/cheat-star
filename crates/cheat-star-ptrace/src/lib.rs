@@ -11,6 +11,7 @@ pub mod debug;
 pub mod error;
 pub mod lock;
 pub mod remote;
+pub mod stepper;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod exit;
@@ -28,4 +29,7 @@ pub use remote::{
     CodePatch, MemProt, THREAD_RUNNING, THREAD_STARTED, find_nearby_map_gaps,
     find_nearby_map_gaps_bounded, guarded_code_patch, is_wine_exe_name, is_wine_process,
     remote_mmap, remote_mmap32, remote_mprotect, remote_munmap, remote_start_thread,
+};
+pub use stepper::{
+    DebugCommand, DebugRegister, DebugSnapshot, DebugThread, Debugger, MAX_BREAKPOINTS, StopReason,
 };

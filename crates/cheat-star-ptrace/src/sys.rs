@@ -158,6 +158,26 @@ pub(crate) fn ptrace_cont(tid: u32, signal: libc::c_int) -> Result<(), PtraceErr
     }
 }
 
+/// Lets a stopped tracee run one instruction, optionally delivering `signal`.
+pub(crate) fn ptrace_singlestep(tid: u32, signal: libc::c_int) -> Result<(), PtraceError> {
+    let raw_tid = to_pid_t(tid)?;
+    // SAFETY: `PTRACE_SINGLESTEP` takes `addr=0` and `data=signal` by value,
+    // like `PTRACE_CONT`. No pointers are read.
+    let rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_SINGLESTEP,
+            raw_tid,
+            std::ptr::null_mut::<c_void>(),
+            signal as usize as *mut c_void,
+        )
+    };
+    if rc == -1 {
+        Err(PtraceError::from_errno(last_errno()))
+    } else {
+        Ok(())
+    }
+}
+
 /// Resumes a tracee stopped in a job-control group-stop (`PTRACE_EVENT_STOP`
 /// with `SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`) into `PTRACE_LISTEN` state so
 /// it remains stopped until an external `SIGCONT` (or `PTRACE_INTERRUPT`) arrives.
@@ -407,6 +427,10 @@ pub(crate) fn ptrace_geteventmsg(tid: u32) -> Result<u64, PtraceError> {
     }
 }
 
+/// `si_code` of the `SIGTRAP` sent after a single step over a system call.
+const TRAP_BRKPT: libc::c_int = 1;
+/// `si_code` of the `SIGTRAP` sent after any other single step.
+const TRAP_TRACE: libc::c_int = 2;
 /// `si_code` of the `SIGTRAP` sent for a hit in `DR0`–`DR3`.
 const TRAP_HWBKPT: libc::c_int = 4;
 
@@ -442,6 +466,18 @@ pub(crate) fn stopped_by_hardware_trap(tid: u32) -> Result<bool, PtraceError> {
 /// Returns `true` if the stopped `tid` still has the `SIGTRAP` of a hardware
 /// breakpoint waiting in its own signal queue.
 pub(crate) fn hardware_trap_queued(tid: u32) -> Result<bool, PtraceError> {
+    signal_queued(tid, is_hardware_trap)
+}
+
+/// Like [`hardware_trap_queued`], also for the `SIGTRAP` of a single step.
+pub(crate) fn step_trap_queued(tid: u32) -> Result<bool, PtraceError> {
+    signal_queued(tid, |info| {
+        info.si_signo == libc::SIGTRAP
+            && matches!(info.si_code, TRAP_BRKPT | TRAP_TRACE | TRAP_HWBKPT)
+    })
+}
+
+fn signal_queued(tid: u32, wanted: fn(&libc::siginfo_t) -> bool) -> Result<bool, PtraceError> {
     #[repr(C)]
     struct PeekArgs {
         off: u64,
@@ -474,7 +510,7 @@ pub(crate) fn hardware_trap_queued(tid: u32) -> Result<bool, PtraceError> {
         let count = (count as usize).min(BATCH);
         let found = queued[..count].iter().any(|info| {
             // SAFETY: the kernel initialised the first `count` records.
-            is_hardware_trap(unsafe { info.assume_init_ref() })
+            wanted(unsafe { info.assume_init_ref() })
         });
         if found || count < BATCH {
             return Ok(found);

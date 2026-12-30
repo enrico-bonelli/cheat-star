@@ -620,6 +620,7 @@ impl App {
         for err in [
             self.scanner.watchpoint.take_closed_error(),
             self.scanner.insn_access.take_closed_error(),
+            self.scanner.debugger.take_closed_error(),
         ]
         .into_iter()
         .flatten()
@@ -1337,6 +1338,7 @@ impl App {
                     active
                         && !self.scanner.viewer.is_open()
                         && !self.scanner.watchpoint.is_open()
+                        && !self.scanner.debugger.is_open()
                         && !self.scanner.insn_access.is_open()
                         && !self.scanner.commonality.is_open()
                         && !self.scanner.structure.is_open(),
@@ -1450,6 +1452,11 @@ impl App {
                         self.scanner.start_instruction_access(session, insn_addr);
                     }
                 }
+                memory::WatchpointAction::Breakpoint(insn_addr) => {
+                    if let Some(session) = self.scanner.session.as_ref().cloned() {
+                        self.scanner.set_breakpoint(session, insn_addr);
+                    }
+                }
                 memory::WatchpointAction::GenerateAobTemplate(insn_addr) => {
                     if let Some(session) = self.scanner.session.as_ref().cloned() {
                         self.request_injection_template(
@@ -1559,6 +1566,18 @@ impl App {
             && let Some(session) = self.scanner.session.as_ref().cloned()
         {
             self.scanner.start_instruction_access(session, insn_addr);
+        }
+        if let Some(address) = self.scanner.viewer.breakpoint.take()
+            && let Some(session) = self.scanner.session.as_ref().cloned()
+        {
+            self.scanner.set_breakpoint(session, address);
+        }
+        if !self.settings.open
+            && self.pending.is_none()
+            && self.consent.is_none()
+            && let Some(at) = self.scanner.debugger.draw(&ctx)
+        {
+            self.scanner.viewer.browse(at, cheat_star::scan::Kind::I32);
         }
         if let Some((insn_addr, kind)) = self.scanner.viewer.generate_template.take()
             && let Some(session) = self.scanner.session.as_ref().cloned()

@@ -73,6 +73,8 @@ pub(crate) struct Link {
     /// Connections with a number of their own.
     agents: Mutex<Vec<(u64, UnixStream)>>,
     accepted: AtomicU64,
+    /// The debugger of an agent has paused the game.
+    paused: AtomicBool,
 }
 
 impl Link {
@@ -115,6 +117,10 @@ impl Link {
     pub fn looked(&self, session: Option<&Arc<Session>>) {
         self.looks.fetch_add(1, SeqCst);
         *lock(&self.session) = session.map(Arc::downgrade).unwrap_or_default();
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(SeqCst)
     }
 
     pub fn agents(&self) -> usize {
@@ -259,6 +265,15 @@ impl Host {
         }
     }
 
+    pub(super) fn allows_debugger(&self) -> Result<()> {
+        self.link.allows(Effect::Game)
+    }
+
+    pub(super) fn show_paused(&self, paused: bool) {
+        self.link.paused.store(paused, SeqCst);
+        (self.wake)();
+    }
+
     /// Without waiting for an answer.
     fn tell(&self, what: What) {
         let (reply, _) = mpsc::channel();
@@ -388,17 +403,21 @@ impl Server {
         {
             done = Err(err);
         }
-        // Keep only what a watch needs, so that the window can let go of the game.
+        // Keep only what a watch or the debugger needs, so that the window can let go of the game.
         self.state.table = None;
         self.state.snapshot = None;
         self.earlier = None;
-        if self.state.watcher.is_none() && self.state.insn_watcher.is_none() {
+        if self.state.watcher.is_none()
+            && self.state.insn_watcher.is_none()
+            && self.debugging.is_none()
+        {
             self.state.target = None;
         }
         done
     }
 
     pub(super) fn stop_watching(&mut self) {
+        self.debugging = None;
         if let Some(mut watcher) = self.state.watcher.take() {
             let _ = watcher.stop();
         }
@@ -435,6 +454,10 @@ impl Server {
     }
 
     fn leave_closed_game(&mut self, host: &Host) {
+        // The user may have taken the permission back.
+        if self.debugging.is_some() && host.allows_debugger().is_err() {
+            self.debugging = None;
+        }
         if let Some(Target::Linux { session, .. }) = &self.state.target
             && !lock(&host.link.session).ptr_eq(&Arc::downgrade(session))
         {

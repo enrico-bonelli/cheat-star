@@ -21,6 +21,7 @@ pub(super) enum Event {
     Follow(u64),
     Back,
     FindAccessedAddresses(u64),
+    Breakpoint(u64),
     GenerateTemplate {
         address: u64,
         kind: InjectionKind,
@@ -296,6 +297,10 @@ impl View {
                                 event = Some(Event::FindAccessedAddresses(insn.address));
                                 ui.close();
                             }
+                            if ui.button(tr("Set breakpoint")).clicked() {
+                                event = Some(Event::Breakpoint(insn.address));
+                                ui.close();
+                            }
                             if ui.button(tr("AOB Injection template")).clicked() {
                                 event = Some(Event::GenerateTemplate {
                                     address: insn.address,
@@ -377,6 +382,19 @@ impl View {
             if ui
                 .add_enabled(
                     current.as_ref().is_some_and(|i| i.valid),
+                    egui::Button::new(tr("Breakpoint")),
+                )
+                .on_hover_text(tr(
+                    "Pause the game when it reaches this instruction, and go on step by step",
+                ))
+                .clicked()
+                && let Some(insn) = current.as_ref()
+            {
+                event = Some(Event::Breakpoint(insn.address));
+            }
+            if ui
+                .add_enabled(
+                    current.as_ref().is_some_and(|i| i.valid),
                     egui::Button::new(tr("AOB Injection")),
                 )
                 .on_hover_text(tr(
@@ -454,7 +472,7 @@ impl View {
     }
 }
 
-fn draw_cell(p: &egui::Painter, x: f32, w: f32, y: f32, text: &str, color: Color32) {
+pub(super) fn draw_cell(p: &egui::Painter, x: f32, w: f32, y: f32, text: &str, color: Color32) {
     let clip = egui::Rect::from_min_size(pos2(x, y - H / 2.), vec2(w, H));
     p.with_clip_rect(clip).text(
         pos2(x, y),

@@ -57,8 +57,10 @@ The package checks include a synthetic Lua converter, a private memory stream an
 
 ## Checking the 0.9.4 changes
 
-Cheat Star 0.9.4 makes working with AI agents safer ([guide](GUIDE.md#let-an-ai-agent-build-a-table)):
+Cheat Star 0.9.4 adds a step-by-step debugger and makes working with AI agents safer ([guide](GUIDE.md#let-an-ai-agent-build-a-table)):
 
+- **Debugger:** Pause a game at up to three instructions, look at code, registers and stack, change registers, and step into, over or out of functions. The code of the game stays unchanged. See [Memory viewer](GUIDE.md#memory-viewer).
+- **Debugger for agents:** With the permission to change the game, an agent can use it too. A game that it has paused goes on after 2 minutes without a call, and when the agent leaves or loses the permission.
 - **Stop and permissions:** Taking a permission back also counts for calls that are still waiting. Agents can cancel a running call.
 - **Leaving the game as it was:** `cheat-star --mcp` also restores the game when it is ended by a signal. The window removes the watches of agents before it closes.
 - **Your table stays yours:** What an agent saves from the window is a copy. Your table keeps its undo history and stays unsaved until you save it.

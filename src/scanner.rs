@@ -190,6 +190,9 @@ pub(super) struct Scanner {
     pub commonality: crate::desktop::memory::CommonalityWindow,
     pub structure: crate::desktop::memory::StructureWindow,
     pending_watchpoint: Option<(Arc<Session>, u64, WatchAccess, u8)>,
+    pub debugger: crate::desktop::memory::DebuggerWindow,
+    /// Waits until the watches have left the game.
+    pending_breakpoint: Option<(Arc<Session>, u64)>,
     pending_insn_access: Option<(Arc<Session>, u64)>,
     pub(super) visible: visible::VisibleValues,
     picker_open: bool,
@@ -324,7 +327,24 @@ impl Scanner {
         }
     }
 
+    pub fn set_breakpoint(&mut self, session: Arc<Session>, address: u64) {
+        self.pending_watchpoint = None;
+        self.pending_insn_access = None;
+        self.watchpoint.stop();
+        self.insn_access.stop();
+        self.pending_breakpoint = Some((session, address));
+    }
+
     pub fn poll_watchers(&mut self, ctx: &eframe::egui::Context) {
+        self.debugger.poll(ctx);
+        if self.pending_breakpoint.is_some()
+            && !self.watchpoint.is_busy()
+            && !self.insn_access.is_busy()
+            && let Some((session, address)) = self.pending_breakpoint.take()
+        {
+            self.debugger.add_breakpoint(session, address);
+            ctx.request_repaint();
+        }
         self.watchpoint.poll_state(ctx);
         self.insn_access.poll_state(ctx);
         if self.pending_insn_access.is_some()
@@ -353,6 +373,8 @@ impl Scanner {
         self.switching = None;
         self.session = None;
         self.viewer = Default::default();
+        self.pending_breakpoint = None;
+        self.debugger.close();
         self.pending_watchpoint = None;
         self.pending_insn_access = None;
         self.watchpoint.close();
@@ -632,8 +654,11 @@ impl Scanner {
                 {
                     self.checking.invalidate();
                     self.last_check = None;
-                    self.session = Some(Arc::new(reattached));
+                    let session = Arc::new(reattached);
+                    self.debugger.access_changed(&session);
+                    self.session = Some(session);
                     self.viewer.access_changed();
+                    self.pending_breakpoint = None;
                     self.pending_watchpoint = None;
                     self.pending_insn_access = None;
                     self.watchpoint.close();

@@ -438,6 +438,58 @@ pub fn tr(s: &str) -> &str {
             "Genera un template Auto Assembler con firma AOB univoca nell’Editor script"
         }
         "Hardware watchpoint" => "Watchpoint hardware",
+        "Debugger" => "Debugger",
+        "Breakpoint" => "Breakpoint",
+        "Set breakpoint" => "Metti un breakpoint",
+        "Pause the game when it reaches this instruction, and go on step by step" => {
+            "Ferma il gioco quando raggiunge questa istruzione e procedi passo passo"
+        }
+        "Step into" => "Entra",
+        "Step over" => "Passa oltre",
+        "Step out" => "Esci dalla funzione",
+        "Run to here" => "Esegui fin qui",
+        "Continue" => "Continua",
+        "Pause" => "Pausa",
+        "Run until the current function returns · Shift+F8" => {
+            "Esegui finché la funzione corrente non ritorna · Maiusc+F8"
+        }
+        "Run one instruction, and a called function as a whole · F8" => {
+            "Esegui un’istruzione, e per intero la funzione chiamata · F8"
+        }
+        "Run one instruction, also into a called function · F7" => {
+            "Esegui un’istruzione, entrando nella funzione chiamata · F7"
+        }
+        "Run until the selected instruction · F4" => "Esegui fino all’istruzione selezionata · F4",
+        "Let the game run until the next breakpoint · F9" => {
+            "Lascia andare il gioco fino al prossimo breakpoint · F9"
+        }
+        "Stop the game wherever it is" => "Ferma il gioco nel punto in cui si trova",
+        "A step is running…" => "Passo in corso…",
+        "The game is running" => "Il gioco è in esecuzione",
+        "Paused at a breakpoint" => "In pausa a un breakpoint",
+        "Paused" => "In pausa",
+        "Add" => "Aggiungi",
+        "The agent has paused the game" => "L’agente ha messo in pausa il gioco",
+        "Remove this breakpoint" => "Togli questo breakpoint",
+        "Enter a hexadecimal number" => "Inserisci un numero esadecimale",
+        "The game pauses as a whole when it reaches a breakpoint. Do in it what makes the instruction run." => {
+            "Quando raggiunge un breakpoint, il gioco si ferma per intero. Fai nel gioco ciò che esegue l’istruzione."
+        }
+        "Use a windowed game: a paused full-screen game may keep the mouse. Closing this window lets the game go on." => {
+            "Usa il gioco in finestra: a schermo intero, in pausa, può trattenere il mouse. Chiudendo questa finestra il gioco riprende."
+        }
+        "Click to select. Double-click, or click at the left edge, to set or remove a breakpoint." => {
+            "Clic per selezionare. Doppio clic, o clic sul bordo sinistro, per mettere o togliere un breakpoint."
+        }
+        "Click to change it. Changed ones are yellow." => {
+            "Clic per modificarlo. Quelli cambiati sono gialli."
+        }
+        "Stack" => "Stack",
+        "The debugger could not start" => "Impossibile avviare il debugger",
+        "The debugger is open. Close it, or stop the AI agent that uses it" => {
+            "Il debugger è aperto. Chiudilo, o ferma l’agente AI che lo usa"
+        }
+        "This thread cannot be stopped right now" => "Questo thread ora non può essere fermato",
         "Writes" => "Scritture",
         "Accesses" => "Accessi",
         "Execute" => "Esecuzione",

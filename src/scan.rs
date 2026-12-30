@@ -148,6 +148,7 @@ mod access;
 pub mod asm;
 mod chains;
 mod commonality;
+mod debugger;
 pub mod disasm;
 mod elf;
 mod freeze;
@@ -163,6 +164,10 @@ pub use chains::Chain;
 pub use commonality::{
     CommonalityOptions, CommonalityReport, CompareKind, OffsetCommonality, RegisterCommonality,
     SeparationKind, analyze_registers, classify_separation,
+};
+pub use debugger::{
+    CodeView, DebugCommand, DebugRegister, DebugSnapshot, GameDebugger, GpReg, MAX_BREAKPOINTS,
+    StackSlot, StopReason,
 };
 pub use disasm::{
     Instruction, disassemble_bytes, format_ce_disassembly, instruction_size_bytes, nop_bytes,

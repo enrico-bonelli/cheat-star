@@ -575,6 +575,9 @@ impl App {
                             tr("AI agent only reads the game")
                         },
                     );
+                    if self.agent.link.paused() {
+                        ui.colored_label(AMBER, tr("The agent has paused the game"));
+                    }
                     match self.agent.tool {
                         Some((tool, true)) => {
                             ui.spinner();
@@ -706,6 +709,40 @@ mod tests {
         let regions = session.readable_regions().unwrap();
         let stack = regions.iter().find(|r| r.name == "[stack]").unwrap();
         (game, format!("{:X}", stack.span.start))
+    }
+
+    #[test]
+    fn the_user_can_end_a_pause_of_the_agent() {
+        let (game, _) = game();
+        let mut desk = Desk::open("Can change the game", &game);
+        let stopped = || {
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", game.pid())).unwrap();
+            stat.rsplit_once(") ").unwrap().1.starts_with('t')
+        };
+        for leave in [false, true] {
+            desk.ok("set_breakpoints", json!({"addresses":[]}));
+            desk.ok("debugger_run", json!({"action":"pause"}));
+            assert!(stopped());
+            let started = Instant::now();
+            let text = "The agent has paused the game";
+            loop {
+                let out = frame(&desk.ctx, &mut desk.app, vec![]);
+                if label(&out, text).is_some() {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let level = if leave { Level::Off } else { Level::Read };
+            desk.app.agent.set_level(level, &desk.ctx);
+            while stopped() || desk.app.agent.link.paused() {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !leave {
+                desk.app.agent.set_level(Level::Write, &desk.ctx);
+            }
+        }
     }
 
     #[test]

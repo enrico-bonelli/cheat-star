@@ -230,6 +230,10 @@ pub(super) fn map_ptrace_error(err: cheat_star_ptrace::PtraceError) -> anyhow::E
         PtraceError::PermissionDenied => anyhow::Error::new(AccessError::Denied),
         PtraceError::ProcessExited => anyhow::Error::new(AccessError::Closed),
         PtraceError::ProcessReplaced => anyhow::Error::new(AccessError::Replaced),
+        PtraceError::Busy(msg) if msg.ends_with("Debugger") => AccessError::Busy(
+            "The debugger is open. Close it, or stop the AI agent that uses it".into(),
+        )
+        .into(),
         PtraceError::Busy(msg) => anyhow::Error::new(AccessError::Busy(msg)),
         PtraceError::Unsupported(msg) => anyhow::Error::new(AccessError::Unsupported(msg)),
         PtraceError::Timeout => anyhow::Error::new(AccessError::Timeout),

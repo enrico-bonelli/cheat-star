@@ -729,6 +729,69 @@ fn reads_what_the_author_of_a_table_explains() {
     mcp.finish();
 }
 
+#[test]
+fn an_agent_debugs_the_game() {
+    let (mut game, hello) = game();
+    let mut mcp = server(&["--allow-write", "--process", FIXTURE]);
+    mcp.ok("connect", json!({"pid":game.child.id()}));
+    let score = place(&hello, "score");
+    let (at, ..) = score_writer(&mut mcp, &mut game, &score);
+    assert!(mcp.call("debugger_state", json!({})).is_err());
+    let data = json!({"addresses":["1000"]});
+    assert!(mcp.call("set_breakpoints", data).is_err());
+    let set = mcp.ok("set_breakpoints", json!({"addresses":[at]}));
+    assert_eq!(set["state"], "running", "{set}");
+    assert!(mcp.call("debugger_run", json!({"action":"into"})).is_err());
+
+    game.send("TOUCH");
+    let hit = mcp.ok("debugger_state", json!({"wait_seconds":20}));
+    assert_eq!(
+        (&hit["reason"], &hit["at"]),
+        (&json!("breakpoint"), &json!(at)),
+        "{hit}"
+    );
+    assert_eq!(hit["breakpoints"][0], json!({"address":at,"hits":1}));
+    assert!(hit["code"][0].as_str().unwrap().starts_with(&at));
+    assert!(!hit["stack"].as_array().unwrap().is_empty());
+    // The memory can be examined meanwhile, but scripts have to wait.
+    mcp.ok("read_memory", json!({"address":score,"kind":"I32"}));
+    assert_eq!(mcp.ok("status", json!({}))["debugging"], true);
+    let lua = mcp.call("run_lua", json!({"code":"print(1)"})).unwrap_err();
+    assert!(lua.contains("stop_debugger"), "{lua}");
+
+    let ran = mcp.ok("debugger_run", json!({"action":"into","count":5}));
+    let steps = ran["steps"].as_array().unwrap();
+    assert_eq!((steps.len(), &ran["reason"]), (5, &json!("step")), "{ran}");
+    assert_eq!(steps[0]["at"], json!(at));
+    assert!(steps.iter().all(|s| s["changed"].is_object()), "{ran}");
+
+    let old = ran["registers"]["r15"].as_str().unwrap().to_owned();
+    let change = json!({"register":"r15","value":"1234"});
+    let changed = mcp.ok("set_register", change);
+    assert_eq!(changed["registers"]["r15"], "1234");
+    assert!(
+        mcp.call("set_register", json!({"register":"eax","value":"1"}))
+            .is_err()
+    );
+    mcp.ok("set_register", json!({"register":"r15","value":old}));
+
+    mcp.ok("debugger_run", json!({"action":"continue"}));
+    assert_eq!(game.line(), "OK");
+    let paused = mcp.ok("debugger_run", json!({"action":"pause"}));
+    assert_eq!(paused["reason"], "pause", "{paused}");
+    assert_eq!(mcp.ok("stop_debugger", json!({}))["stopped"], true);
+    assert_eq!(game.ask("TOUCH"), "OK");
+    mcp.ok("run_lua", json!({"code":"print(1)"}));
+
+    // An agent that leaves, or is ended, does not leave the game paused.
+    mcp.ok("set_breakpoints", json!({"addresses":[]}));
+    mcp.ok("debugger_run", json!({"action":"pause"}));
+    let id = mcp.child.id().to_string();
+    assert!(Command::new("kill").arg(id).status().unwrap().success());
+    assert!(mcp.child.wait().unwrap().success());
+    assert_eq!(game.ask("TOUCH"), "OK");
+}
+
 /// A server that may change the game, and an active script that sets the
 /// score to 777. Returns the score of before.
 fn changed_game() -> (Pipe, Pipe, String) {
@@ -874,6 +937,7 @@ fn nothing_changes_the_game_without_permission() {
         ("deactivate_script", json!({"entry":0})),
         ("run_lua", json!({"code":"print(1)"})),
         ("set_speed", json!({"speed":2})),
+        ("set_breakpoints", json!({"addresses":[]})),
         ("list_classes", json!({})),
         ("read_class", json!({"class":"A"})),
         ("find_objects", json!({"class":"A"})),

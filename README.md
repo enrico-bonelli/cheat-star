@@ -30,6 +30,7 @@ Cheat Star lets you inspect, edit, and run Cheat Engine XML tables (`.CT`) nativ
 ### Live Editing, Freezing & Memory Browser
 - **Opt-in live writes & Freezer:** Explicit `ReadWrite` mode with conservative `WritePolicy::PrivateData` (`rw-p`) by default, `WritePolicy::CodePatch` opt-in for executable code, and a concurrent `Freezer` engine with synchronization barriers on both fixed addresses and moving pointer chains.
 - **Resizable Memory Browser (Hex + Disassembly):** Pure-Rust x86/x86-64 disassembly and inline assembly powered by `iced-x86` (`Follow target`, `Back`, `NOP`, inline instruction replacement, `F2` live byte/value editing, remembered data type on right-click `Add address…`).
+- **Step-by-step Debugger:** Pause a game at an instruction, look at the code, registers and stack, change registers, and step into, over or out of functions. Up to three hardware breakpoints that leave the game’s code unchanged.
 - **Hardware Watchpoints (`DR0–DR3` — "Find what writes / accesses"):** Up to 4 simultaneous hardware watchpoints across all threads (`PTRACE_SEIZE` + `PTRACE_O_TRACECLONE` + `PTRACE_O_TRACEEXEC` + `PTRACE_LISTEN`), per-hit `CS` 32/64-bit trap-RIP decoding, register inspector, and 1-click jump to Disassembly.
 - **Shared-code tools:** Find every address an instruction accesses, compare two groups of structures to find the field that tells them apart, and generate AOB or Code Injection scripts ([guide](GUIDE.md#memory-viewer)).
 

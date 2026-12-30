@@ -7,7 +7,10 @@ use cheat_star::{
         repair::{Outcome, VersionCheck, repair_table},
         run_aa_script_session,
     },
-    scan::{Process, RemoteProt, Session, WritePolicy},
+    scan::{
+        DebugCommand, DebugRegister, DebugSnapshot, GameDebugger, GpReg, Process, RemoteProt,
+        Session, WritePolicy,
+    },
 };
 use std::{
     collections::BTreeMap,
@@ -422,4 +425,63 @@ fn scripts_for_another_version_are_recognised_and_repaired() {
         game.run(&text(i), false);
         assert_eq!(check.mismatches(&text(i)), []);
     }
+}
+
+#[test]
+fn the_debugger_steps_through_32_bit_code() {
+    let Some(game) = Game::start() else { return };
+    let session = Process::by_pid(game.child.id())
+        .unwrap()
+        .attach_writable()
+        .unwrap();
+    let mut debugger = GameDebugger::start(std::sync::Arc::new(session)).unwrap();
+    let wait = |seen: u64| -> DebugSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let now = debugger.snapshot();
+            assert!(now.active && now.refused.is_none(), "{now:?}");
+            if now.paused.is_some() && !now.stepping && now.revision > seen {
+                return now;
+            }
+            assert!(Instant::now() < deadline, "{now:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    // The call of the function that lowers health.
+    let call = u64::from(HIT) + 0x118;
+    debugger
+        .send(DebugCommand::Breakpoints(vec![call]))
+        .unwrap();
+    let hit = wait(0);
+    assert_eq!(hit.registers.unwrap().rip, call);
+    debugger.send(DebugCommand::StepInto).unwrap();
+    let inside = wait(hit.revision);
+    let regs = inside.registers.unwrap();
+    assert_eq!(regs.rip, 0x1083_4B0B);
+    let view = debugger.view(regs.rip, regs.rsp, 32)();
+    assert_eq!(
+        (view.bits, view.code[0].text.as_str()),
+        (32, "subss xmm0,xmm3")
+    );
+    assert_eq!(
+        (view.stack[0].value, view.stack[0].returns),
+        (call + 5, true)
+    );
+    debugger
+        .send(DebugCommand::SetRegister(
+            DebugRegister::General(GpReg::Rdi),
+            0x1234,
+        ))
+        .unwrap();
+    debugger.send(DebugCommand::StepOut).unwrap();
+    let out = wait(inside.revision + 1);
+    let regs = out.registers.unwrap();
+    assert_eq!((regs.rip, regs.rdi), (call + 5, 0x1234));
+    debugger.send(DebugCommand::Continue).unwrap();
+    let again = wait(out.revision);
+    assert_eq!(again.registers.unwrap().rip, call);
+    debugger.send(DebugCommand::StepOver).unwrap();
+    assert_eq!(wait(again.revision).registers.unwrap().rip, call + 5);
+    debugger.stop().unwrap();
+    assert_eq!(game.health(), 90.0);
 }

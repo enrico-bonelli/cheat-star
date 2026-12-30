@@ -92,6 +92,23 @@ pub(super) enum Tool {
         #[serde(default)]
         keep_watching: bool,
     },
+    SetBreakpoints {
+        addresses: Vec<String>,
+    },
+    DebuggerState {
+        #[serde(default)]
+        wait_seconds: u64,
+    },
+    DebuggerRun {
+        action: String,
+        address: Option<String>,
+        count: Option<usize>,
+    },
+    SetRegister {
+        register: String,
+        value: String,
+    },
+    StopDebugger {},
     CompareGroups {
         group1: Vec<String>,
         group2: Vec<String>,
@@ -274,11 +291,12 @@ impl Definition {
 /// Allowed without the permission to change the game, since they change nothing
 /// in it. But a watch stops its threads for a moment and uses their debug
 /// registers, and connecting ends what was active in the previous game.
-const TOUCHES_GAME: [&str; 4] = [
+const TOUCHES_GAME: [&str; 5] = [
     "connect",
     "start_watch",
     "start_instruction_watch",
     "watch_results",
+    "stop_debugger",
 ];
 
 /// Replace or remove parts of the open table, though never of a file.
@@ -424,6 +442,41 @@ pub(super) fn definitions() -> Vec<Definition> {
             Read,
             "Show what start_watch or start_instruction_watch recorded, with the registers of the last use, then stop the watch.",
             json!({"keep_watching":flag("Leave the watch active")}),
+            &[],
+        ),
+        tool(
+            "set_breakpoints",
+            Game,
+            "Start the debugger: the whole game pauses when it reaches one of these instructions. Replaces earlier breakpoints. Leave the list empty to only use debugger_run with pause. Then ask the user to do what runs the instruction, and call debugger_state. If the game is paused for 2 minutes without a call, it goes on and the debugger ends. Games with protection against debuggers may close. Watches, scripts, Lua, the speed and the classes of Unity games are not available until stop_debugger.",
+            json!({"addresses":{"type":"array","items":{"type":"string"},"maxItems":3,"description":"Up to 3 addresses of instructions, such as game.exe+1A2B"}}),
+            &["addresses"],
+        ),
+        tool(
+            "debugger_state",
+            Game,
+            "Show whether the game is paused, and then where, with the next instructions, the registers and the stack. return_address marks where a function returns to, so these show who called it.",
+            json!({"wait_seconds":{"type":"integer","minimum":0,"maximum":30,"description":"How long to wait for a pause, 0 if missing"}}),
+            &[],
+        ),
+        tool(
+            "debugger_run",
+            Game,
+            "Move the paused game on. into runs one instruction, over also a called function as a whole, out runs until the current function returns, to runs until an address, continue until the next breakpoint. pause stops a running game anywhere. into and over list each instruction with the registers that it changed.",
+            json!({"action":{"type":"string","enum":["into","over","out","to","continue","pause"]},"address":text("Only for to: where to stop"),"count":{"type":"integer","minimum":1,"maximum":100,"description":"Only for into and over: how many steps, 1 if missing. A breakpoint ends them early"}}),
+            &["action"],
+        ),
+        tool(
+            "set_register",
+            Game,
+            "Change a register of the paused thread, for example to test what a value does. A wrong one can crash the game.",
+            json!({"register":text("Such as rax, r8, rip or flags, in 32-bit code eax or eip"),"value":text("Hexadecimal number")}),
+            &["register", "value"],
+        ),
+        tool(
+            "stop_debugger",
+            Read,
+            "Remove the breakpoints, let the game go on and end the debugger.",
+            json!({}),
             &[],
         ),
         tool(

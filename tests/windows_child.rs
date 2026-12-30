@@ -3,8 +3,8 @@
 use cheat_star::{
     Table,
     scan::{
-        AccessError, AccessMode, Kind, ModuleFormat, PointerScanOptions, Process, Progress,
-        Request, WritePolicy,
+        AccessError, AccessMode, DebugCommand, DebugRegister, GameDebugger, GpReg, Kind,
+        ModuleFormat, PointerScanOptions, Process, Progress, Request, StopReason, WritePolicy,
     },
 };
 use std::{
@@ -681,6 +681,65 @@ print(string.format('lua-alloc=%X', mem))
         assert_eq!(read(), 42);
         eprintln!("Verified live Lua allocateMemory/deAlloc on PE {exe_basename}");
     }
+
+    // Stop in the function, step through it and change what it returns.
+    child.stdin.as_mut().unwrap().write_all(b"a").unwrap();
+    let function = read();
+    let wait = |debugger: &GameDebugger, seen: u64| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let now = debugger.snapshot();
+            assert!(now.active && now.refused.is_none(), "{now:?}");
+            if now.paused.is_some() && !now.stepping && now.revision > seen {
+                return now;
+            }
+            assert!(std::time::Instant::now() < deadline, "{now:?}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let debugged = std::sync::Arc::new(
+        processes[0]
+            .attach_writable_with_policy(WritePolicy::CodePatch)
+            .unwrap(),
+    );
+    for _ in 0..5 {
+        let mut debugger = GameDebugger::start(debugged.clone()).unwrap();
+        debugger
+            .send(DebugCommand::Breakpoints(vec![function]))
+            .unwrap();
+        while debugger.snapshot().breakpoints.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        child.stdin.as_mut().unwrap().write_all(b"b").unwrap();
+        let hit = wait(&debugger, 0);
+        assert_eq!(hit.paused, Some(StopReason::Breakpoint));
+        let regs = hit.registers.unwrap();
+        assert_eq!(regs.rip, function);
+        assert_eq!(regs.cs, if width == 4 { 0x23 } else { 0x33 });
+        let view = debugger.view(function, regs.rsp, 8 * width as u32)();
+        assert_eq!(view.code[0].address, function);
+        // On top is where the function returns to.
+        assert!(view.stack[0].returns, "{:?}", view.stack[0]);
+        debugger.send(DebugCommand::StepOver).unwrap();
+        let next = wait(&debugger, hit.revision);
+        assert_eq!(next.registers.unwrap().rip, view.code[1].address);
+        debugger.send(DebugCommand::StepOut).unwrap();
+        let out = wait(&debugger, next.revision);
+        let regs = out.registers.unwrap();
+        assert_eq!((regs.rip, regs.rax as u32), (view.stack[0].value, 42));
+        debugger
+            .send(DebugCommand::SetRegister(
+                DebugRegister::General(GpReg::Rax),
+                77,
+            ))
+            .unwrap();
+        debugger.send(DebugCommand::Continue).unwrap();
+        assert_eq!(read(), 77);
+        debugger.stop().unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"b").unwrap();
+        assert_eq!(read(), 42);
+    }
+    eprintln!("Verified breakpoints and steps on PE {exe_basename}");
 
     child.stdin.take().unwrap().write_all(b"q").unwrap();
     assert!(child.wait().unwrap().success());

@@ -68,7 +68,7 @@ fn format_module_symbol(name: &str, base: u64, target: u64) -> String {
     }
 }
 
-fn resolve_module_in(modules: &[Module], target: u64) -> Option<String> {
+pub(super) fn resolve_module_in(modules: &[Module], target: u64) -> Option<String> {
     let end = modules.partition_point(|m| m.base <= target);
     let module = modules[..end]
         .iter()

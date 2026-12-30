@@ -83,6 +83,7 @@ enum WatchState {
 pub enum WatchpointAction {
     OpenDisassembly(u64),
     FindAccessedAddresses(u64),
+    Breakpoint(u64),
     GenerateAobTemplate(u64),
 }
 
@@ -665,6 +666,12 @@ impl WatchpointWindow {
                                     action = Some(WatchpointAction::OpenDisassembly(
                                         hit.instruction_address,
                                     ));
+                                    ui.close();
+                                }
+                                if ui.button(tr("Set breakpoint")).clicked() {
+                                    selected_rip = Some(hit.rip);
+                                    action =
+                                        Some(WatchpointAction::Breakpoint(hit.instruction_address));
                                     ui.close();
                                 }
                                 if ui.button(tr("AOB Injection template")).clicked() {
