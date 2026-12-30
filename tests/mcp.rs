@@ -269,6 +269,19 @@ fn both_protocol_generations_and_wrong_messages_are_answered() {
     assert_eq!(code(bare.clone()), -32602);
     assert_eq!(code(json!([bare])), -32600);
     let broken: Value = serde_json::from_str(&mcp.ask("{oops")).unwrap();
+    // The client can tell which of its requests was wrong.
+    for wrong in [
+        json!({"jsonrpc":"2.0","id":8}),
+        json!({"id":8,"method":"ping"}),
+        json!({"jsonrpc":"2.0","id":8,"method":"ping","params":[]}),
+    ] {
+        let answer = mcp.json(wrong);
+        assert_eq!(answer["id"], 8);
+        assert!(answer["error"]["code"].is_i64(), "{answer}");
+    }
+    // A message that is too long does not end the server.
+    let long = json!({"jsonrpc":"2.0","id":9,"method":"ping","params":{"x":"y".repeat(3 << 20)}});
+    assert_eq!(mcp.json(long)["error"]["code"], -32600);
     assert_eq!(broken["error"]["code"], -32700);
 
     // An unknown old version is answered with one that is supported.
@@ -713,5 +726,161 @@ fn reads_what_the_author_of_a_table_explains() {
             .unwrap()
             .contains("Load a save first.")
     );
+    mcp.finish();
+}
+
+/// A server that may change the game, and an active script that sets the
+/// score to 777. Returns the score of before.
+fn changed_game() -> (Pipe, Pipe, String) {
+    let (mut game, hello) = game();
+    let mut mcp = server(&["--allow-write", "--process", FIXTURE]);
+    mcp.ok("connect", json!({"pid":game.child.id()}));
+    let score = place(&hello, "score");
+    let before = game.ask("READ score");
+    let script = format!(
+        "[ENABLE]\nalloc(cave,64)\nregistersymbol(cave)\n{score}:\ndd #777\n[DISABLE]\n{score}:\ndd #{before}\nunregistersymbol(cave)\ndealloc(cave)\n"
+    );
+    mcp.ok("add_script", json!({"name":"Score","script":script}));
+    mcp.ok("activate_script", json!({"entry":0}));
+    assert_eq!(game.ask("READ score"), "777");
+    (game, mcp, before)
+}
+
+#[test]
+fn a_signal_also_restores_the_game() {
+    for signal in ["TERM", "INT", "HUP"] {
+        let (mut game, mut mcp, before) = changed_game();
+        // Old Windows games have their values in executable memory.
+        let cave = json!({"address":"cave+8","kind":"I32","value":"5"});
+        mcp.ok("write_value", cave);
+        let read = mcp.ok(
+            "read_memory",
+            json!({"address":"cave+8","kind":"I32","count":1}),
+        );
+        assert_eq!(read["rows"][0]["value"], "5");
+        let watch = json!({"address":"cave+8","access":"write","size":4});
+        mcp.ok("start_watch", watch);
+        let mut quit = Command::new("kill");
+        quit.args([format!("-{signal}"), mcp.child.id().to_string()]);
+        assert!(quit.status().unwrap().success());
+        assert!(mcp.child.wait().unwrap().success(), "{signal}");
+        assert_eq!(game.ask("READ score"), before, "{signal}");
+        assert_eq!(game.ask("TOUCH"), "OK");
+    }
+}
+
+#[test]
+fn a_running_call_can_be_cancelled() {
+    let (mut game, mut mcp, before) = changed_game();
+    let endless = |id: u32| {
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"run_lua",
+            "arguments":{"code":"while true do sleep(1) end"}}})
+        .to_string()
+    };
+    mcp.send(&endless(41));
+    // One that has not started yet.
+    mcp.send(&endless(42));
+    // Answered although a tool runs.
+    let pong = mcp.json(json!({"jsonrpc":"2.0","id":43,"method":"ping"}));
+    assert_eq!(pong["id"], 43);
+    // Wrong ones are not answered as if they were right.
+    mcp.send(r#"{"jsonrpc":"2.0","method":"ping"}"#);
+    mcp.send(r#"{"jsonrpc":"2.0","id":45,"method":"ping","params":[]}"#);
+    mcp.send(r#"{"id":46,"method":"ping"}"#);
+    let started = std::time::Instant::now();
+    for id in [42, 41] {
+        let cancel =
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}});
+        mcp.send(&cancel.to_string());
+    }
+    // Cancelled calls get no answer, so the next ones are for these.
+    for (id, code) in [(45, -32602), (46, -32600)] {
+        let wrong: Value = serde_json::from_str(&mcp.line()).unwrap();
+        assert_eq!(wrong["id"], id, "{wrong}");
+        assert_eq!(wrong["error"]["code"], code);
+    }
+    assert_eq!(mcp.ok("status", json!({}))["active_entries"], json!([0]));
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    // A signal does not wait for a running call.
+    mcp.send(&endless(44));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let id = mcp.child.id().to_string();
+    assert!(Command::new("kill").arg(id).status().unwrap().success());
+    assert!(mcp.child.wait().unwrap().success());
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    assert_eq!(game.ask("READ score"), before);
+}
+
+#[test]
+fn another_table_ends_the_timers_of_the_first() {
+    let (mut game, mut mcp, _) = changed_game();
+    mcp.ok("deactivate_script", json!({"entry":0}));
+    let hello = mcp.ok("read_table", json!({"entry":0}));
+    let script = hello["script"].as_str().unwrap();
+    let score = script
+        .split(":\ndd")
+        .next()
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap();
+    let lua = format!(
+        "t = createTimer()\nt.Interval = 20\nt.OnTimer = function() writeInteger(0x{score}, readInteger(0x{score}) + 1) end"
+    );
+    mcp.ok("table_lua", json!({"script":lua}));
+    mcp.ok("activate_script", json!({"entry":0}));
+    let moves = |game: &mut Pipe| {
+        let first = game.ask("READ score");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        first != game.ask("READ score")
+    };
+    assert!(moves(&mut game));
+    mcp.ok("deactivate_script", json!({"entry":0}));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.CT");
+    mcp.ok("save_table", json!({"path":path}));
+    mcp.ok("open_table", json!({"path":path}));
+    assert!(!moves(&mut game));
+}
+
+#[test]
+fn nothing_changes_the_game_without_permission() {
+    let (game, hello) = game();
+    let mut mcp = server(&["--process", FIXTURE]);
+    mcp.ok("connect", json!({"pid":game.child.id()}));
+    let modules = mcp.ok("list_modules", json!({"filter":FIXTURE}));
+    assert_eq!(modules["modules"][0]["name"], FIXTURE);
+    let score = place(&hello, "score");
+    mcp.ok(
+        "add_address",
+        json!({"name":"S","address":score,"kind":"I32"}),
+    );
+    let list = mcp.json(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}));
+    let hint = |name: &str, hint: &str| {
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        tool["annotations"][hint].as_bool().unwrap()
+    };
+    assert!(hint("read_memory", "readOnlyHint"));
+    for name in ["start_watch", "connect", "open_table"] {
+        assert!(!hint(name, "readOnlyHint"), "{name}");
+    }
+    assert!(hint("delete_entries", "destructiveHint"));
+    for (name, arguments) in [
+        ("write_value", json!({"entry":0,"value":"1"})),
+        ("freeze", json!({"entry":0})),
+        ("unfreeze", json!({})),
+        ("activate_script", json!({"entry":0})),
+        ("deactivate_script", json!({"entry":0})),
+        ("run_lua", json!({"code":"print(1)"})),
+        ("set_speed", json!({"speed":2})),
+        ("list_classes", json!({})),
+        ("read_class", json!({"class":"A"})),
+        ("find_objects", json!({"class":"A"})),
+        ("method_code", json!({"class":"A","method":"b"})),
+    ] {
+        let refused = mcp.call(name, arguments).unwrap_err();
+        assert!(refused.contains("--allow-write"), "{name}: {refused}");
+    }
     mcp.finish();
 }

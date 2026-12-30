@@ -1,6 +1,6 @@
 # Cheat Star · Matrice di compatibilità
 
-Linux x86_64, 29 dicembre 2026 (versione 0.9.3: base 0.7.2 + Fase 2 Step 1–5, Fase 3 Step 6–9, Step 11–12 e rilasci 0.8.1–0.9.3 — parità Auto Assembler CE, speedhack, code cave 32-bit, ispettore classi Mono/IL2CPP, dissezione strutture, indirizzi acceduti e template di iniezione, VM Lua live persistente, watchpoint multi-slot `DR0–DR7` ed esecuzione script `.CT` opt-in in GUI). Ogni riga riguarda solo il contesto indicato. **S** significa superato, **B** bloccato dal limite indicato, **N** non provato, **—** non applicabile. Una prova negativa passa quando il motore rifiuta l'operazione attesa. Il rifiuto resta un limite per chi usa la tabella.
+Linux x86_64, 30 dicembre 2026 (versione 0.9.4: base 0.7.2 + Fase 2 Step 1–5, Fase 3 Step 6–9, Step 11–12 e rilasci 0.8.1–0.9.4 — parità Auto Assembler CE, speedhack, code cave 32-bit, ispettore classi Mono/IL2CPP, dissezione strutture, indirizzi acceduti e template di iniezione, VM Lua live persistente, watchpoint multi-slot `DR0–DR7` ed esecuzione script `.CT` opt-in in GUI). Ogni riga riguarda solo il contesto indicato. **S** significa superato, **B** bloccato dal limite indicato, **N** non provato, **—** non applicabile. Una prova negativa passa quando il motore rifiuta l'operazione attesa. Il rifiuto resta un limite per chi usa la tabella.
 
 ## Casi riproducibili
 

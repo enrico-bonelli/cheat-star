@@ -416,6 +416,10 @@ impl Progress {
         use std::sync::atomic::Ordering::SeqCst;
         self.cancelled.store(true, SeqCst);
     }
+    /// Lets a run that has a progress of its own stop together with this one.
+    pub fn cancel_flag(&self) -> std::sync::Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
     pub(crate) fn external_cancelled(&self) -> bool {
         self.external_cancel
             .as_ref()

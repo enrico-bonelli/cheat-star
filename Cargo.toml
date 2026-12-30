@@ -3,7 +3,7 @@ members = [".", "crates/cheat-star-ptrace"]
 
 [package]
 name = "cheat-star"
-version = "0.9.3"
+version = "0.9.4"
 default-run = "cheat-star"
 edition = "2024"
 license = "MIT"
@@ -39,8 +39,8 @@ mlua = { version = "0.11", features = ["lua53", "vendored", "error-send"] }
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "intel", "encoder", "block_encoder"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1", default-features = false, features = ["process", "time"] }
-nix = { version = "0.31", default-features = false, features = ["resource"] }
+rustix = { version = "1.1", default-features = false, features = ["net", "process", "time"] }
+nix = { version = "0.31", default-features = false, features = ["resource", "signal"] }
 cheat-star-ptrace = { path = "crates/cheat-star-ptrace" }
 
 # Keep the integer search loop responsive in debug builds too.

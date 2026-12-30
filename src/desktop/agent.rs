@@ -2,7 +2,7 @@
 use crate::desktop::{ACCENT, AMBER, App, Editor, MUTED, Pending, SURFACE, i18n, i18n::tr};
 use crate::terminal::mcp::{
     Effect,
-    window::{self, Answer, Ask, Lent, Level, Link, Listener, What},
+    window::{self, Answer, Ask, Lent, Level, Link, Listener, Switched, What},
 };
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cheat_star::{
@@ -22,8 +22,19 @@ const GONE: &str = "The user has deleted this entry in the meantime";
 enum Waiting {
     /// The game is opened again with write access.
     Writes(Ask),
-    /// A script runs. Holds the key of its entry and the wanted state.
-    Script(Ask, usize, bool, Instant),
+    Script(Box<Running>),
+}
+
+/// A script that an agent has switched.
+struct Running {
+    ask: Ask,
+    key: usize,
+    enable: bool,
+    started: Instant,
+    /// Lines of output before it.
+    seen: u64,
+    /// Scripts for other code that may run just this once.
+    accepted: Vec<String>,
 }
 
 /// A script may wait for an answer of the user for as long as they like.
@@ -37,8 +48,6 @@ pub(super) struct Agent {
     waiting: Option<Waiting>,
     /// The running tool, then the last one.
     tool: Option<(&'static str, bool)>,
-    /// Lines of script output that agents have seen.
-    seen: u64,
     error: Option<String>,
     /// Wakes the window, also while it is hidden.
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -49,6 +58,29 @@ pub(super) struct Agent {
 }
 
 impl Agent {
+    /// A refused script then belongs to the answer for the agent.
+    pub(super) fn runs_script(&self) -> bool {
+        matches!(self.waiting, Some(Waiting::Script(_)))
+    }
+
+    /// Disconnect agents before the program ends. A watch that stays behind
+    /// would crash the game.
+    pub(super) fn close(&mut self) {
+        self.disconnect();
+        let started = Instant::now();
+        while self.link.serving() > 0 && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Closes the connections and cancels a running search.
+    fn disconnect(&mut self) {
+        self.listener = None;
+        self.asks = None;
+        self.waiting = None;
+        self.tool = None;
+    }
+
     fn socket(&self) -> Result<PathBuf> {
         #[cfg(test)]
         if let Some(path) = &self.socket {
@@ -68,12 +100,9 @@ impl Agent {
     pub(super) fn set_level(&mut self, level: Level, ctx: &Context) {
         self.error = None;
         if level == Level::Off {
-            // Closes the connections and cancels a running search.
-            self.listener = None;
-            self.asks = None;
-            self.waiting = None;
-            self.tool = None;
+            self.disconnect();
         } else if self.listener.is_none() {
+            self.link = Arc::new(self.link.renewed());
             let (send, asks) = mpsc::channel();
             let repaint = ctx.clone();
             let wake = self.wake.clone();
@@ -118,6 +147,11 @@ fn setup_command() -> String {
 }
 
 impl Editor {
+    fn active_keys(&self) -> Vec<usize> {
+        let keys = self.table.entries.iter().map(Entry::key);
+        keys.filter(|key| self.scripts.is_active(*key)).collect()
+    }
+
     /// Something is being edited that an exchanged table would break.
     fn being_edited(&self) -> bool {
         self.dialog.is_some()
@@ -144,7 +178,8 @@ impl App {
             let Some(ask) = asks.and_then(|asks| asks.try_recv().ok()) else {
                 break;
             };
-            if !ask.given_up.load(SeqCst) {
+            // The end of a call counts even if nobody waits for the answer.
+            if !ask.given_up.load(SeqCst) || matches!(ask.what, What::End { .. }) {
                 self.answer(ask, ctx);
             }
             ctx.request_repaint();
@@ -162,29 +197,39 @@ impl App {
                     self.agent.waiting = Some(Waiting::Writes(ask));
                     return;
                 }
-                let lent = self.lend().and_then(|lent| {
+                let seen = match &ask.what {
+                    What::Begin { seen, .. } => *seen,
+                    _ => 0,
+                };
+                // The user may have taken the permission back while it opened.
+                let allowed = self.agent.link.allows(Effect::Game);
+                let lent = allowed.and_then(|()| self.lend(seen)).and_then(|lent| {
                     let writable = lent.session.as_ref().is_none_or(|s| s.is_writable());
                     ensure!(writable, "The game could not be opened for writing");
                     Ok(Answer::Lent(Box::new(lent)))
                 });
                 let _ = ask.reply.send(lent);
             }
-            Waiting::Script(ask, key, enable, started) => {
+            Waiting::Script(running) => {
                 let Some(doc) = &mut self.doc else {
-                    let _ = ask.reply.send(Err(anyhow!("The table was closed")));
+                    let _ = running.ask.reply.send(Err(anyhow!("The table was closed")));
                     return;
                 };
                 if doc.poll_scripts(ctx) {
                     self.scanner.visible.invalidate();
                 }
+                if doc.scripts.busy() && running.started.elapsed() < SCRIPT_PATIENCE {
+                    self.agent.waiting = Some(Waiting::Script(running));
+                    return;
+                }
+                for script in &running.accepted {
+                    doc.scripts.revoke_version(script);
+                }
+                let (ask, key, enable) = (running.ask, running.key, running.enable);
                 if doc.scripts.busy() {
-                    if started.elapsed() < SCRIPT_PATIENCE {
-                        self.agent.waiting = Some(Waiting::Script(ask, key, enable, started));
-                    } else {
-                        let _ = ask.reply.send(Err(anyhow!(
-                            "The script is still running, or it waits for an answer of the user in the window. Ask them, then call status"
-                        )));
-                    }
+                    let _ = ask.reply.send(Err(anyhow!(
+                        "The script is still running, or it waits for an answer of the user in the window. Ask them, then call status"
+                    )));
                     return;
                 }
                 let done = if let Some(refused) = doc.scripts.take_refused() {
@@ -196,7 +241,12 @@ impl App {
                         place.map_or("?", |p| &p.found),
                     ))
                 } else if doc.scripts.is_active(key) == enable {
-                    Ok(Answer::Done(doc.scripts.lines_since(&mut self.agent.seen)))
+                    let mut seen = running.seen;
+                    Ok(Answer::Switched(Switched {
+                        messages: doc.scripts.lines_since(&mut seen),
+                        active: doc.active_keys(),
+                        seen,
+                    }))
                 } else {
                     let why = doc.scripts.error(key).unwrap_or("The script did not run");
                     Err(anyhow!("{why}"))
@@ -220,15 +270,21 @@ impl App {
         };
         let now = self.scanner.session.as_ref().map(Arc::downgrade);
         let same = now.unwrap_or_default().ptr_eq(&self.agent.lent);
+        if let Some(effect) = what.effect()
+            && let Err(err) = self.agent.link.allows(effect)
+        {
+            let _ = reply.send(Err(err));
+            return;
+        }
         let done = match what {
-            What::Begin { tool, effect } => match self.begin(effect, ctx) {
+            What::Begin { tool, effect, seen } => match self.begin(effect, ctx) {
                 Ok(true) => {
                     self.agent.tool = Some((tool, true));
-                    self.lend().map(|lent| Answer::Lent(Box::new(lent)))
+                    self.lend(seen).map(|lent| Answer::Lent(Box::new(lent)))
                 }
                 Ok(false) => {
                     self.agent.tool = Some((tool, true));
-                    let ask = again(What::Begin { tool, effect });
+                    let ask = again(What::Begin { tool, effect, seen });
                     self.agent.waiting = Some(Waiting::Writes(ask));
                     return;
                 }
@@ -245,14 +301,32 @@ impl App {
                     "The user has opened or closed a game in the meantime"
                 ))
             }
-            What::Switch { key, enable, force } => match self.switch(key, enable, force, ctx) {
-                Ok(()) => {
-                    let ask = again(What::Switch { key, enable, force });
-                    self.agent.waiting = Some(Waiting::Script(ask, key, enable, Instant::now()));
+            What::Switch {
+                key,
+                enable,
+                force,
+                seen,
+            } => match self.switch(key, enable, force, ctx) {
+                Ok(accepted) => {
+                    let ask = again(What::Switch {
+                        key,
+                        enable,
+                        force,
+                        seen,
+                    });
+                    self.agent.waiting = Some(Waiting::Script(Box::new(Running {
+                        ask,
+                        key,
+                        enable,
+                        started: Instant::now(),
+                        seen,
+                        accepted,
+                    })));
                     return;
                 }
                 Err(err) => Err(err),
             },
+            What::Open(path) => self.open_for_agent(path).map(Answer::Opened),
             What::End { effect } => {
                 if let Some((_, running)) = &mut self.agent.tool {
                     *running = false;
@@ -263,9 +337,9 @@ impl App {
                         doc.watches.refresh();
                     }
                 }
-                Ok(Answer::Done(Vec::new()))
+                Ok(Answer::Done)
             }
-            other => self.change(other, ctx).map(|()| Answer::Done(Vec::new())),
+            other => self.change(other, ctx).map(|()| Answer::Done),
         };
         let _ = reply.send(done);
     }
@@ -301,7 +375,7 @@ impl App {
         Ok(true)
     }
 
-    fn lend(&mut self) -> Result<Lent> {
+    fn lend(&mut self, mut seen: u64) -> Result<Lent> {
         let session = self.scanner.session.clone();
         self.agent.link.looked(session.as_ref());
         self.agent.lent = session.as_ref().map(Arc::downgrade).unwrap_or_default();
@@ -310,6 +384,7 @@ impl App {
             session,
             results,
             earlier,
+            limit_mib: self.scanner.limit_mib.unwrap_or(512),
             ..Default::default()
         };
         if let Some(doc) = &mut self.doc {
@@ -317,20 +392,29 @@ impl App {
             doc.scripts.bind(self.scanner.session.as_ref());
             lent.symbols = doc.watches.effective_symbols();
             for key in doc.table.entries.iter().map(Entry::key) {
-                if doc.scripts.is_active(key) {
-                    lent.active.push(key);
-                }
                 if let Some(value) = doc.watches.frozen_value(key) {
                     lent.frozen.insert(key, value);
                 }
+                if let Some(error) = doc.watches.freeze_error(key) {
+                    lent.frozen_errors.insert(key, error);
+                }
             }
-            lent.messages = doc.scripts.lines_since(&mut self.agent.seen);
+            lent.active = doc.active_keys();
+            lent.messages = doc.scripts.lines_since(&mut seen);
             lent.table = Some(doc.table.clone());
         }
+        lent.seen = seen;
         Ok(lent)
     }
 
-    fn switch(&mut self, key: usize, enable: bool, force: bool, ctx: &Context) -> Result<()> {
+    /// Returns the scripts that were accepted for this time.
+    fn switch(
+        &mut self,
+        key: usize,
+        enable: bool,
+        force: bool,
+        ctx: &Context,
+    ) -> Result<Vec<String>> {
         let doc = self.doc.as_mut().context("No table is open")?;
         let index = doc.position(key).context(GONE)?;
         doc.watches.bind(self.scanner.session.as_ref());
@@ -340,19 +424,35 @@ impl App {
             !doc.scripts.busy() && doc.scripts.is_active(key) != enable,
             "The script was switched in the window in the meantime"
         );
+        let mut accepted = Vec::new();
         if force {
             let end = doc.table.entries[index].end;
             for entry in &doc.table.entries[index..end] {
-                if let Some(script) = &entry.script {
-                    doc.scripts.accept_version(script.clone());
+                if let Some(script) = &entry.script
+                    && doc.scripts.accept_version(script.clone())
+                {
+                    accepted.push(script.clone());
                 }
             }
         }
-        // The output so far belongs to other scripts.
-        doc.scripts.lines_since(&mut self.agent.seen);
-        doc.scripts
-            .toggle(ctx, &doc.table, index)
-            .map_err(|why| anyhow!("{why}"))
+        if let Err(why) = doc.scripts.toggle(ctx, &doc.table, index) {
+            for script in &accepted {
+                doc.scripts.revoke_version(script);
+            }
+            bail!("{why}");
+        }
+        Ok(accepted)
+    }
+
+    fn open_for_agent(&mut self, path: PathBuf) -> Result<usize> {
+        ensure!(
+            !self.must_ask(&Pending::Open(path.clone())),
+            "The open table has active scripts, or changes that are not saved in the window. Ask the user to save or close it there"
+        );
+        let table = Table::open(&path)?;
+        let entries = table.entries.len();
+        self.show_table(table, path);
+        Ok(entries)
     }
 
     fn change(&mut self, what: What, ctx: &Context) -> Result<()> {
@@ -360,29 +460,13 @@ impl App {
             What::Found(found) => self.scanner.show_found(found)?,
             What::UndoScan => self.scanner.undo_scan()?,
             What::Table(before, table) => self.exchange_table(&before, *table)?,
-            What::Open(path) => {
-                ensure!(
-                    !self.must_ask(&Pending::Open(path.clone())),
-                    "The open table has unsaved changes or active scripts"
-                );
-                let table = Table::open(&path);
-                table?;
-                self.open(path);
-            }
             What::Save(path) => {
                 let doc = self.doc.as_ref().context("No table is open")?;
                 ensure!(!path.exists(), "Choose a new file name");
-                ensure!(
-                    !doc.being_edited(),
-                    "The user is editing the table in a dialog. Try again when it is closed"
-                );
-                let before = self.error.take();
-                self.save_to(path);
-                if let Some(err) = self.error.take() {
-                    self.error = before;
-                    bail!("{err}");
-                }
-                self.error = before;
+                // Only a copy: the user decides about their table, and can
+                // still undo what the agent has changed.
+                doc.table.save_copy(&path)?;
+                self.settings.remember(&path);
             }
             What::Freeze { key, value } => {
                 let doc = self.doc.as_mut().context("No table is open")?;
@@ -398,7 +482,7 @@ impl App {
                     }
                 }
             }
-            What::Begin { .. } | What::Switch { .. } | What::End { .. } => {
+            What::Begin { .. } | What::Switch { .. } | What::Open(_) | What::End { .. } => {
                 unreachable!("answered before")
             }
         }
@@ -685,11 +769,21 @@ mod tests {
         assert!(busy.unwrap_err().contains("editing"));
         desk.app.doc.as_mut().unwrap().dialog = None;
 
+        desk.ok("add_script", json!({"name":"God","script":script}));
         let path = desk._folder.path().join("agent.CT");
         desk.ok("save_table", json!({"path":path}));
-        assert!(!desk.doc().table.changed());
         assert!(desk.call("save_table", json!({"path":path})).is_err());
-        assert_eq!(Table::open(&path).unwrap().entries.len(), 1);
+        // A copy takes neither the undo nor the unsaved table from the user.
+        assert_eq!(desk.ok("status", json!({}))["unsaved_changes"], false);
+        let refused = desk.call("open_table", json!({"path":path}));
+        assert!(refused.unwrap_err().contains("Ask the user"));
+        assert!(desk.doc().path.is_none());
+        let doc = desk.app.doc.as_mut().unwrap();
+        doc.execute_command(crate::desktop::organize::Command::Undo)
+            .unwrap();
+        assert_eq!(desk.names(), ["Health"]);
+        desk.app.doc = None;
+        assert_eq!(Table::open(&path).unwrap().entries.len(), 2);
         desk.ok("open_table", json!({"path":path}));
         assert_eq!(desk.doc().path.as_deref(), Some(path.as_path()));
 
@@ -782,6 +876,193 @@ mod tests {
         let error = answer.recv().unwrap().err().unwrap();
         assert!(error.to_string().contains("opened or closed a game"));
         desk.ok("status", json!({}));
+    }
+
+    #[test]
+    fn a_permission_taken_back_also_counts_for_waiting_calls() {
+        let (game, _) = game();
+        let mut desk = Desk::open("Can change the game", &game);
+        let ctx = desk.ctx.clone();
+        let begin = |desk: &mut Desk| {
+            let (reply, answer) = mpsc::channel();
+            let what = What::Begin {
+                tool: "write_value",
+                effect: Effect::Game,
+                seen: 0,
+            };
+            let given_up = Arc::default();
+            let ask = Ask {
+                what,
+                reply,
+                given_up,
+            };
+            desk.app.answer(ask, &ctx);
+            answer
+        };
+        // While the game is opened for writing.
+        let answer = begin(&mut desk);
+        assert!(desk.app.agent.waiting.is_some());
+        desk.app.agent.only_read();
+        while desk.app.agent.waiting.is_some() {
+            desk.app.serve_agents(&desk.ctx.clone());
+        }
+        assert!(answer.recv().unwrap().is_err());
+        // Before the window has looked at the call.
+        assert!(begin(&mut desk).recv().unwrap().is_err());
+        assert!(desk.app.agent.waiting.is_none());
+    }
+
+    #[test]
+    fn a_script_for_another_version_is_explained_to_the_agent() {
+        let (game, _) = game();
+        let mut desk = Desk::open("Can change the game", &game);
+        let at = "\"sleep\"+3000:";
+        let script = format!("[ENABLE]\n{at}\ndb 90 90\n[DISABLE]\n{at}\ndb 12 34\n");
+        desk.ok("add_script", json!({"name":"Old","script":script.clone()}));
+        let refused = desk.call("activate_script", json!({"entry":0}));
+        let refused = refused.unwrap_err();
+        assert!(refused.contains("another version"), "{refused}");
+        assert!(desk.doc().repair.is_none());
+        let force = json!({"entry":0,"despite_different_code":true});
+        let on = desk.ok("activate_script", force);
+        assert_eq!(on["active_entries"], json!([0]));
+        let off = desk.ok("deactivate_script", json!({"entry":0}));
+        assert_eq!(off["active_entries"], json!([]));
+        // The user will still be warned.
+        let doc = desk.app.doc.as_mut().unwrap();
+        assert!(doc.scripts.accept_version(script));
+    }
+
+    #[test]
+    fn output_of_scripts_waits_until_the_agent_asks() {
+        let (game, _) = game();
+        let mut desk = Desk::open("Can change the game", &game);
+        let script =
+            "[ENABLE]\n{$lua}\nif syntaxcheck then return end\nprint('by the user')\n[DISABLE]\n";
+        desk.ok("add_script", json!({"name":"Print","script":script}));
+        desk.ok("unfreeze", json!({}));
+        let ctx = desk.ctx.clone();
+        let session = desk.app.scanner.session.clone();
+        let doc = desk.app.doc.as_mut().unwrap();
+        doc.scripts.bind(session.as_ref());
+        doc.scripts.set_allow_scripts(true);
+        doc.scripts.toggle(&ctx, &doc.table, 0).unwrap();
+        while desk.doc().scripts.busy() {
+            frame(&ctx, &mut desk.app, vec![]);
+        }
+        desk.ok("read_table", json!({}));
+        let status = desk.ok("status", json!({}));
+        assert_eq!(status["messages"], json!(["by the user"]));
+        let status = desk.ok("status", json!({}));
+        assert_eq!(status["messages"], json!([]));
+    }
+
+    /// Both real sides of the connection.
+    #[test]
+    fn the_server_passes_calls_to_the_window() {
+        let (game, _) = game();
+        let mut desk = Desk::open("Only read the game", &game);
+        let path = desk.app.agent.socket.clone();
+        let (send, answers) = mpsc::channel();
+        let agent = std::thread::spawn(move || {
+            let mut front = window::Front::default();
+            front.at = path;
+            let progress = cheat_star::scan::Progress::default();
+            for name in ["status", "write_value"] {
+                let arguments = json!({"value":"1","address":"10","kind":"I32"});
+                let arguments = if name == "status" {
+                    json!({})
+                } else {
+                    arguments
+                };
+                send.send(front.call(true, name, &arguments, &progress))
+                    .unwrap();
+            }
+            // Cancelled before the window could start it.
+            progress.cancel();
+            let scan = json!({"kind":"I8"});
+            send.send(front.call(false, "first_scan", &scan, &progress))
+                .unwrap();
+            // Until the window is closed.
+            while !front
+                .call(false, "status", &json!({}), &progress)
+                .unwrap()
+                .1
+            {}
+        });
+        let next = |desk: &mut Desk| {
+            loop {
+                desk.app.serve_agents(&desk.ctx.clone());
+                if let Ok(answer) = answers.recv_timeout(Duration::from_millis(5)) {
+                    return answer.unwrap();
+                }
+            }
+        };
+        let (status, failed) = next(&mut desk);
+        assert!(!failed && status.contains("\"window\":true"), "{status}");
+        let (refused, failed) = next(&mut desk);
+        assert!(failed && refused.contains("Can change the game"));
+        assert_eq!(next(&mut desk), ("Cancelled".into(), true));
+        desk.app.agent.close();
+        assert_eq!(desk.app.agent.link.serving(), 0);
+        agent.join().unwrap();
+    }
+
+    #[test]
+    fn one_agent_too_many_is_told_why() {
+        let (game, _) = game();
+        let mut desk = Desk::open("Only read the game", &game);
+        desk.ok("status", json!({}));
+        let path = desk.app.agent.socket.clone();
+        let connect = || UnixStream::connect(path.as_ref().unwrap()).unwrap();
+        let others: Vec<_> = (0..7).map(|_| connect()).collect();
+        let link = desk.app.agent.link.clone();
+        let wait = |count| {
+            while link.serving() != count {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(8);
+        let mut front = window::Front::default();
+        front.at = path.clone();
+        let progress = cheat_star::scan::Progress::default();
+        for _ in 0..2 {
+            let refused = front.call(true, "status", &json!({}), &progress);
+            let (text, failed) = refused.unwrap();
+            assert!(failed && text.contains("already connected"), "{text}");
+        }
+        assert_eq!(link.serving(), 8);
+        // It gets the place of one that leaves.
+        drop(others);
+        wait(1);
+        let next = std::thread::spawn(move || front.call(false, "status", &json!({}), &progress));
+        while !next.is_finished() {
+            desk.app.serve_agents(&desk.ctx.clone());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (text, failed) = next.join().unwrap().unwrap();
+        assert!(!failed, "{text}");
+    }
+
+    #[test]
+    fn a_call_that_could_not_begin_is_not_shown_as_running() {
+        let (game, _) = game();
+        let mut desk = Desk::open("Can change the game", &game);
+        desk.send(
+            "write_value",
+            json!({"address":"10","kind":"I32","value":"1"}),
+        );
+        while desk.app.agent.waiting.is_none() {
+            desk.app.serve_agents(&desk.ctx.clone());
+        }
+        assert!(matches!(desk.app.agent.tool, Some(("write_value", true))));
+        desk.app.agent.only_read();
+        assert!(desk.receive().is_err());
+        let started = Instant::now();
+        while matches!(desk.app.agent.tool, Some((_, true))) {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            desk.app.serve_agents(&desk.ctx.clone());
+        }
     }
 
     #[test]

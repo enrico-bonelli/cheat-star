@@ -5,17 +5,18 @@
 //! every call the server borrows the game, the table and the results from the
 //! window, and hands changes back for the window to make.
 #![cfg_attr(not(feature = "gui"), allow(dead_code))]
-use super::{Effect, MAX_MESSAGE, Server, State, Target, definitions, live::Live};
+use super::{Effect, MAX_MESSAGE, MAX_ROWS, Server, Target, definitions, read_line};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cheat_star::{
     Table,
     scan::{Progress, Session, Snapshot},
 };
+use rustix::net::sockopt::socket_peercred;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::Permissions,
-    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    io::{BufRead, BufReader, Write},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
@@ -23,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::SeqCst},
         mpsc,
     },
     thread,
@@ -67,12 +68,38 @@ pub(crate) struct Link {
     progress: Mutex<Arc<Progress>>,
     /// Held during a call: agents take turns.
     turn: Mutex<()>,
+    /// Threads that serve agents, also of earlier links.
+    serving: Arc<AtomicUsize>,
     /// Connections with a number of their own.
     agents: Mutex<Vec<(u64, UnixStream)>>,
     accepted: AtomicU64,
 }
 
 impl Link {
+    /// A new link, so that a tool that still runs for the old one neither
+    /// blocks others nor regains its permission.
+    pub fn renewed(&self) -> Self {
+        Self {
+            serving: self.serving.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Threads that have not finished, for example with removing a watch.
+    pub fn serving(&self) -> usize {
+        self.serving.load(SeqCst)
+    }
+
+    pub fn allows(&self, effect: Effect) -> Result<()> {
+        let level = self.level();
+        ensure!(level != Level::Off, "The user has switched the agent off");
+        ensure!(
+            level == Level::Write || effect != Effect::Game,
+            "This changes the game. Only the user can allow this, by choosing “Can change the game” under AI in Cheat Star's window"
+        );
+        Ok(())
+    }
+
     pub fn level(&self) -> Level {
         match self.level.load(SeqCst) {
             0 => Level::Off,
@@ -107,8 +134,21 @@ pub(crate) struct Lent {
     pub active: Vec<usize>,
     /// Values of frozen entries by key.
     pub frozen: BTreeMap<usize, String>,
-    /// New output of scripts.
+    /// Why freezing an entry fails, by key.
+    pub frozen_errors: BTreeMap<usize, String>,
+    /// Output of scripts that this agent has not got yet.
     pub messages: Vec<String>,
+    /// Lines of output up to now, for the next call.
+    pub seen: u64,
+    /// Memory that the window allows for a scan.
+    pub limit_mib: usize,
+}
+
+/// A script was switched.
+pub(crate) struct Switched {
+    pub active: Vec<usize>,
+    pub messages: Vec<String>,
+    pub seen: u64,
 }
 
 /// How a scan was made, to show it like one of the user.
@@ -125,6 +165,7 @@ pub(crate) enum What {
     Begin {
         tool: &'static str,
         effect: Effect,
+        seen: u64,
     },
     Found(Found),
     UndoScan,
@@ -137,6 +178,7 @@ pub(crate) enum What {
         key: usize,
         enable: bool,
         force: bool,
+        seen: u64,
     },
     Freeze {
         key: usize,
@@ -148,10 +190,25 @@ pub(crate) enum What {
     },
 }
 
+impl What {
+    /// What the user must have allowed for this.
+    pub fn effect(&self) -> Option<Effect> {
+        match self {
+            Self::Begin { effect, .. } => Some(*effect),
+            Self::Found(_) | Self::UndoScan => Some(Effect::Read),
+            Self::Table(..) | Self::Open(_) | Self::Save(_) => Some(Effect::Table),
+            Self::Switch { .. } | Self::Freeze { .. } | Self::Unfreeze(_) => Some(Effect::Game),
+            Self::End { .. } => None,
+        }
+    }
+}
+
 pub(crate) enum Answer {
     Lent(Box<Lent>),
-    /// The change was made. Holds new output of scripts.
-    Done(Vec<String>),
+    Done,
+    /// A table was opened. Holds the number of its entries.
+    Opened(usize),
+    Switched(Switched),
 }
 
 pub(crate) struct Ask {
@@ -202,32 +259,46 @@ impl Host {
         }
     }
 
-    pub fn change(&self, what: What) -> Result<Vec<String>> {
+    /// Without waiting for an answer.
+    fn tell(&self, what: What) {
+        let (reply, _) = mpsc::channel();
+        let given_up = Arc::default();
+        let ask = Ask {
+            what,
+            reply,
+            given_up,
+        };
+        if self.asks.send(ask).is_ok() {
+            (self.wake)();
+        }
+    }
+
+    pub fn change(&self, what: What) -> Result<()> {
+        self.ask(what).map(drop)
+    }
+
+    pub fn open(&self, path: PathBuf) -> Result<usize> {
+        match self.ask(What::Open(path))? {
+            Answer::Opened(entries) => Ok(entries),
+            _ => bail!("Unexpected answer of the window"),
+        }
+    }
+
+    pub fn switch(&self, key: usize, enable: bool, force: bool, seen: u64) -> Result<Switched> {
+        let what = What::Switch {
+            key,
+            enable,
+            force,
+            seen,
+        };
         match self.ask(what)? {
-            Answer::Done(messages) => Ok(messages),
-            Answer::Lent(_) => bail!("Unexpected answer of the window"),
+            Answer::Switched(done) => Ok(done),
+            _ => bail!("Unexpected answer of the window"),
         }
     }
 }
 
 impl Server {
-    fn in_window(host: Host) -> Self {
-        Self {
-            state: State::default(),
-            live: Live::default(),
-            earlier: None,
-            saved: None,
-            allowed: Vec::new(),
-            handshake: false,
-            host: Some(host),
-            frozen: BTreeMap::new(),
-            messages: Vec::new(),
-            progress: Arc::default(),
-            front: Front::default(),
-            last_game: Weak::new(),
-        }
-    }
-
     /// Run one tool on what is open in the window.
     fn call_in_window(&mut self, host: &Host, name: &str, arguments: &Value) -> Result<Value> {
         let all = definitions();
@@ -235,27 +306,31 @@ impl Server {
         let tool = tool.with_context(|| format!("Unknown tool: {name}"))?;
         let link = host.link.clone();
         let _turn = lock(&link.turn);
-        let level = link.level();
-        ensure!(level != Level::Off, "The user has switched the agent off");
-        ensure!(
-            level == Level::Write || tool.effect != Effect::Game,
-            "{name} changes the game. Only the user can allow this, by choosing “Can change the game” under AI in Cheat Star's window"
-        );
+        link.allows(tool.effect)?;
         let call = serde_json::from_value(json!({"name":name,"arguments":arguments}))?;
         let begin = What::Begin {
             tool: tool.name,
             effect: tool.effect,
+            seen: self.seen,
         };
-        let Answer::Lent(lent) = host.ask(begin)? else {
-            bail!("Unexpected answer of the window");
-        };
-        self.progress = Arc::default();
+        // Stop also ends searches from now on.
         *lock(&link.progress) = self.progress.clone();
-        // The user may have pressed Stop in the meantime.
-        if link.level() == Level::Off {
-            self.progress.cancel();
-        }
-        let done = self.borrow(*lent, tool.effect, |server| server.call(call));
+        let lent = match host.ask(begin) {
+            Ok(Answer::Lent(lent)) => lent,
+            other => {
+                // The window may already show the tool as running.
+                host.tell(What::End {
+                    effect: tool.effect,
+                });
+                other?;
+                bail!("Unexpected answer of the window");
+            }
+        };
+        // The user may have changed their mind in the meantime.
+        let done = link.allows(tool.effect).and_then(|()| {
+            ensure!(!self.progress.cancelled(), "Cancelled");
+            self.borrow(*lent, tool.effect, |server| server.call(call))
+        });
         let ended = host.change(What::End {
             effect: tool.effect,
         });
@@ -293,7 +368,12 @@ impl Server {
         self.earlier = lent.earlier;
         self.live.set_active(lent.active);
         self.frozen = lent.frozen;
-        self.messages = lent.messages;
+        self.frozen_errors = lent.frozen_errors;
+        self.messages.extend(lent.messages);
+        let surplus = self.messages.len().saturating_sub(MAX_ROWS);
+        self.messages.drain(..surplus);
+        self.seen = lent.seen;
+        self.limit_mib = self.limit_mib.max(lent.limit_mib);
         let before = match (&self.state.table, effect) {
             (Some(table), Effect::Table) => table.to_xml()?,
             _ => String::new(),
@@ -318,7 +398,7 @@ impl Server {
         done
     }
 
-    fn stop_watching(&mut self) {
+    pub(super) fn stop_watching(&mut self) {
         if let Some(mut watcher) = self.state.watcher.take() {
             let _ = watcher.stop();
         }
@@ -329,27 +409,24 @@ impl Server {
 
     /// Serve one agent until it leaves or the user switches agents off.
     fn serve_window(&mut self, stream: UnixStream, host: &Host) -> Result<()> {
-        // Wake up now and then to see whether the game is still open.
-        stream.set_read_timeout(Some(Duration::from_millis(500)))?;
         let mut out = stream.try_clone()?;
-        let mut input = BufReader::new(stream);
-        let mut line = Vec::new();
+        let (send, calls) = mpsc::channel();
+        thread::Builder::new()
+            .name("agent calls".into())
+            .spawn(move || read_calls(stream, &send))?;
         loop {
-            let left = (MAX_MESSAGE + 1).saturating_sub(line.len()) as u64;
-            match input.by_ref().take(left).read_until(b'\n', &mut line) {
-                Ok(_) if line.ends_with(b"\n") => {}
-                Ok(_) => return Ok(()),
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            // Wake up now and then to see whether the game is still open.
+            let (call, progress) = match calls.recv_timeout(Duration::from_millis(500)) {
+                Ok(next) => next,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
                     self.leave_closed_game(host);
                     continue;
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            }
-            let request: Value = serde_json::from_slice(&line)?;
-            line.clear();
-            let name = request["name"].as_str().unwrap_or_default();
-            let (text, failed) = match self.call_in_window(host, name, &request["arguments"]) {
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            };
+            self.progress = progress;
+            let name = call["name"].as_str().unwrap_or_default();
+            let (text, failed) = match self.call_in_window(host, name, &call["arguments"]) {
                 Ok(value) => (value.to_string(), false),
                 Err(err) => (format!("{err:#}"), true),
             };
@@ -366,6 +443,33 @@ impl Server {
             self.state.matches = None;
         }
     }
+}
+
+/// Pass on the calls of an agent. Cancels the last one if the agent asks for
+/// it or leaves.
+fn read_calls(stream: UnixStream, calls: &mpsc::Sender<(Value, Arc<Progress>)>) {
+    let mut input = BufReader::new(stream);
+    let mut last = Arc::<Progress>::default();
+    // The other side has limited the message, which is inside another here.
+    while let Ok(Some(Some(line))) = read_line(&mut input, 2 * MAX_MESSAGE) {
+        let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+            break;
+        };
+        if message["cancel"] == true {
+            last.cancel();
+            continue;
+        }
+        last = Arc::default();
+        if calls.send((message, last.clone())).is_err() {
+            break;
+        }
+    }
+    last.cancel();
+}
+
+/// Both sides of the socket must belong to the same user.
+fn same_user(stream: &UnixStream) -> bool {
+    socket_peercred(stream).is_ok_and(|peer| peer.uid == rustix::process::getuid())
 }
 
 /// Accepts agents while it exists.
@@ -404,43 +508,82 @@ impl Listener {
                         break;
                     }
                     let Ok(stream) = stream else { continue };
-                    accept(stream, host.clone());
+                    accept(stream, host.clone(), &stop);
                 }
             })?;
         Ok(Self { path, link, closed })
     }
 }
 
-fn accept(stream: UnixStream, host: Host) {
+fn accept(stream: UnixStream, host: Host, closed: &AtomicBool) {
+    if !same_user(&stream) {
+        return;
+    }
     let Ok(copy) = stream.try_clone() else { return };
     let number = host.link.accepted.fetch_add(1, SeqCst);
-    {
-        let mut agents = lock(&host.link.agents);
+    let link = host.link.clone();
+    let guard = {
+        let mut agents = lock(&link.agents);
+        // The listener sets this before it closes the connections in the list.
+        if closed.load(SeqCst) {
+            return;
+        }
         if agents.len() >= MAX_AGENTS {
+            drop(agents);
+            refuse(stream);
             return;
         }
         agents.push((number, copy));
-    }
-    let link = host.link.clone();
-    let wake = host.wake.clone();
+        Serving::new(host, number)
+    };
     let serve = move || {
-        let mut server = Server::in_window(host.clone());
+        let host = guard.host.clone();
+        let mut server = Server::new(Vec::new(), Some(host.clone()));
         if let Err(err) = server.serve_window(stream, &host) {
             eprintln!("Agent: {err:#}");
         }
         server.stop_watching();
-        // The last copies of the connection close it.
-        lock(&host.link.agents).retain(|(n, _)| *n != number);
-        (host.wake)();
     };
-    if thread::Builder::new()
-        .name("agent".into())
-        .spawn(serve)
-        .is_err()
-    {
-        lock(&link.agents).retain(|(n, _)| *n != number);
+    // Without a thread, the guard ends the connection.
+    let _ = thread::Builder::new().name("agent".into()).spawn(serve);
+}
+
+/// Tell one agent too many why it cannot work here, without waiting for its
+/// call. The line fits into the empty buffer of the connection.
+fn refuse(mut stream: UnixStream) {
+    let text = format!(
+        "{MAX_AGENTS} agents are already connected to Cheat Star's window. Try again when one of them has finished"
+    );
+    let answer = json!({"text":text,"failed":true,"refused":true});
+    let _ = writeln!(stream, "{answer}");
+}
+
+/// Counts a connection for as long as its thread runs, also if it panics.
+struct Serving {
+    host: Host,
+    number: u64,
+}
+
+impl Serving {
+    fn new(host: Host, number: u64) -> Self {
+        host.link.serving.fetch_add(1, SeqCst);
+        (host.wake)();
+        Self { host, number }
     }
-    wake();
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        // The last copies of the connection close it.
+        lock(&self.host.link.agents).retain(|(n, stream)| {
+            if *n == self.number {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            *n != self.number
+        });
+        self.host.link.serving.fetch_sub(1, SeqCst);
+        (self.host.wake)();
+    }
 }
 
 impl Drop for Listener {
@@ -457,9 +600,30 @@ impl Drop for Listener {
     }
 }
 
+/// Reaches a call that the window runs for `--mcp`.
+#[derive(Default)]
+pub(crate) struct Passing(Mutex<Option<UnixStream>>);
+
+impl Passing {
+    pub fn cancel(&self) {
+        if let Some(window) = &mut *lock(&self.0) {
+            let _ = writeln!(window, "{}", json!({"cancel":true}));
+        }
+    }
+
+    pub fn close(&self) {
+        if let Some(window) = &*lock(&self.0) {
+            let _ = window.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 /// The side of `--mcp`: hands calls to the window, if one accepts them.
 #[derive(Default)]
-pub(super) struct Front {
+pub(crate) struct Front {
+    pub passing: Arc<Passing>,
+    /// Another place than usual, for tests.
+    pub at: Option<PathBuf>,
     window: Option<BufReader<UnixStream>>,
     /// A window was used before, so never go on without it.
     joined: bool,
@@ -472,10 +636,13 @@ impl Front {
         may_join: bool,
         name: &str,
         arguments: &Value,
+        progress: &Progress,
     ) -> Option<(String, bool)> {
         if self.window.is_none() && (may_join || self.joined) {
-            let stream = socket().and_then(|path| Ok(UnixStream::connect(path)?));
-            self.window = stream.ok().map(BufReader::new);
+            let path = self.at.clone().map_or_else(socket, Ok);
+            let stream = path.and_then(|path| Ok(UnixStream::connect(path)?));
+            let stream = stream.ok().filter(same_user);
+            self.window = stream.map(BufReader::new);
             self.joined |= self.window.is_some();
         }
         let Some(window) = &mut self.window else {
@@ -486,22 +653,30 @@ impl Front {
                 )
             });
         };
-        let answer = pass_on(window, name, arguments);
-        Some(answer.unwrap_or_else(|_| {
+        let answer = pass_on(window, name, arguments, &self.passing, progress);
+        *lock(&self.passing.0) = None;
+        if !matches!(answer, Ok((_, _, false))) {
+            // The next call connects again.
             self.window = None;
+        }
+        Some(answer.map_or_else(|_| {
             (
                 "The connection to Cheat Star's window has ended: it was closed, or the user has stopped the agent".into(),
                 true,
             )
-        }))
+        }, |(text, failed, _)| (text, failed)))
     }
 }
 
+/// Returns the text, whether the call failed, and whether the window has
+/// refused the connection.
 fn pass_on(
     window: &mut BufReader<UnixStream>,
     name: &str,
     arguments: &Value,
-) -> Result<(String, bool)> {
+    passing: &Passing,
+    progress: &Progress,
+) -> Result<(String, bool, bool)> {
     let mut arguments = arguments.clone();
     // The window runs in another folder.
     for key in ["path", "before", "after", "program"] {
@@ -509,16 +684,24 @@ fn pass_on(
             arguments[key] = json!(path?);
         }
     }
-    writeln!(
+    // If the window has refused the connection, this fails, but the reason can
+    // still be read.
+    let _ = writeln!(
         window.get_mut(),
         "{}",
         json!({"name":name,"arguments":arguments})
-    )?;
+    );
+    *lock(&passing.0) = Some(window.get_ref().try_clone()?);
+    // It may have been cancelled before it could be reached.
+    if progress.cancelled() {
+        passing.cancel();
+    }
     let mut line = String::new();
     ensure!(window.read_line(&mut line)? > 0, "Closed");
     let answer: Value = serde_json::from_str(&line)?;
     let text = answer["text"].as_str().context("Missing text")?;
-    Ok((text.into(), answer["failed"] == true))
+    let refused = answer["refused"] == true;
+    Ok((text.into(), answer["failed"] == true, refused))
 }
 
 /// The filter of a scan in words that the window understands.
@@ -536,5 +719,40 @@ pub(super) fn found(
         low: low.unwrap_or_default(),
         high: high.unwrap_or_default(),
         duration: started.elapsed(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_is_accepted_after_the_listener_has_closed() {
+        let (asks, _asked) = mpsc::channel();
+        let link = Arc::<Link>::default();
+        let host = Host {
+            asks,
+            link: link.clone(),
+            wake: Arc::new(|| {}),
+        };
+        let connect = |closed| {
+            let (agent, window) = UnixStream::pair().unwrap();
+            accept(window, host.clone(), &AtomicBool::new(closed));
+            agent
+        };
+        let agent = connect(false);
+        assert_eq!(link.serving(), 1);
+        drop(agent);
+        while link.serving() > 0 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut late = connect(true);
+        assert_eq!(link.serving(), 0);
+        assert!(lock(&link.agents).is_empty());
+        let mut nothing = String::new();
+        assert_eq!(
+            std::io::Read::read_to_string(&mut late, &mut nothing).unwrap(),
+            0
+        );
     }
 }

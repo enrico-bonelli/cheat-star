@@ -18,21 +18,28 @@ use cheat_star::{
     scan::{
         AccessError, CommonalityOptions, Filter, GROUP, InstructionWatchReport, Kind, Module,
         OffsetCommonality, PointerPath, PointerScanOptions, Process, Progress, Request,
-        ScanOptions, Session, Snapshot, WatchRegisters, WatchReport,
+        ScanOptions, Session, Snapshot, WatchRegisters, WatchReport, WritePolicy,
     },
 };
 use live::Live;
+use nix::sys::signal::{SigSet, Signal};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::{self, BufRead, Read, Write},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering::SeqCst},
+        mpsc,
+    },
+    thread,
     time::Instant,
 };
 pub(crate) use tools::Effect;
 use tools::{ACTIONS, Apply, Definition, Key, Tool, definitions};
-use window::{Front, Host, What, found};
+use window::{Front, Host, Passing, What, found};
 
 const CURRENT: &str = "2026-07-28";
 /// Versions with a handshake, newest first. 2025-03-26 is missing because it
@@ -122,6 +129,8 @@ fn split_address(text: &str) -> Result<(Option<&str>, u64)> {
         return Ok((None, address));
     }
     let (module, offset) = match text.rsplit_once('+') {
+        // Some libraries have a plus in their name, such as libstdc++.so.
+        Some((_, end)) if hex(end).is_err() && end.contains('.') => (text, 0),
         Some((module, offset)) => (module, hex(offset)?),
         None => (text, 0),
     };
@@ -151,7 +160,8 @@ fn page<T>(all: &[T], offset: usize) -> &[T] {
 fn text_part(text: &str, offset: usize) -> (String, Option<usize>) {
     let mut rest = text.chars().skip(offset);
     let part: String = rest.by_ref().take(SCRIPT_PART).collect();
-    let next = rest.next().is_some().then_some(offset + SCRIPT_PART);
+    let next = rest.next().is_some();
+    let next = next.then(|| offset.saturating_add(SCRIPT_PART));
     (part, next)
 }
 
@@ -247,8 +257,14 @@ struct Server {
     host: Option<Host>,
     /// Values that the window keeps, by the key of the entry.
     frozen: BTreeMap<usize, String>,
-    /// Output of scripts in the window since the last call.
+    frozen_errors: BTreeMap<usize, String>,
+    /// Output of scripts in the window that `status` has not shown yet.
     messages: Vec<String>,
+    /// Lines of script output in the window that this agent has got.
+    seen: u64,
+    /// Memory that the first scan was allowed to use.
+    limit_mib: usize,
+    /// Of the running call.
     progress: Arc<Progress>,
     front: Front,
     /// The game of the previous call in the window.
@@ -349,6 +365,20 @@ impl Server {
                 );
                 ensure!(
                     self.frozen(e.key()).is_none(),
+                    "Entry {i} is frozen. Unfreeze it first"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn not_frozen(&self, entries: &[usize]) -> Result<()> {
+        let table = self.state.table.as_ref().context("No table is open")?;
+        for &index in entries {
+            let end = table.entries.get(index).context("Missing entry")?.end;
+            for (i, entry) in table.entries.iter().enumerate().take(end).skip(index) {
+                ensure!(
+                    self.frozen(entry.key()).is_none(),
                     "Entry {i} is frozen. Unfreeze it first"
                 );
             }
@@ -791,6 +821,7 @@ impl Server {
         if scan.skipped_bytes > 0 {
             answer["skipped_bytes"] = json!(scan.skipped_bytes);
         }
+        shorten(&mut answer);
         Ok(answer)
     }
 
@@ -927,6 +958,7 @@ impl Server {
                     (_, None) => "exact",
                     _ => "between",
                 };
+                self.limit_mib = options.limit_mib;
                 self.scan(true, filter, options, (name.into(), value, max))
             }
             Tool::NextScan { filter, value, max } => {
@@ -948,7 +980,9 @@ impl Server {
                         "Use exact with value, between with value and max, or changed, unchanged, increased or decreased alone"
                     ),
                 };
-                self.scan(false, filter, 512.into(), terms)
+                // The first scan may have needed more memory than usual.
+                let limit = self.limit_mib.max(512);
+                self.scan(false, filter, limit.into(), terms)
             }
             Tool::ScanResults { offset } => self.results(offset),
             Tool::UndoScan {} => {
@@ -1041,6 +1075,10 @@ impl Server {
                 ensure!(
                     self.state.watcher.is_none() && self.state.insn_watcher.is_none(),
                     "A watch is already active. Call watch_results to stop it"
+                );
+                ensure!(
+                    matches!(access.as_str(), "write" | "access"),
+                    "access must be write or access"
                 );
                 let address = self.address(&address)?;
                 self.game()?;
@@ -1138,11 +1176,12 @@ impl Server {
                     "The open table has unsaved changes. Call save_table first"
                 );
                 if let Some(host) = &self.host {
-                    host.change(What::Open(path))?;
-                    return Ok(json!({"opened":true,"next":"Call read_table"}));
+                    return Ok(json!({"entries":host.open(path)?}));
                 }
                 let table = Table::open(&path)?;
                 self.unfreeze(None)?;
+                // Timers of the previous table must not go on.
+                self.live.stop_engine();
                 let entries = table.entries.len();
                 self.state.table = Some(table);
                 Ok(json!({"entries":entries}))
@@ -1229,6 +1268,8 @@ impl Server {
             ),
             Tool::GroupEntries { entries, name } => self.group_entries(&entries, name),
             Tool::MoveEntries { entries, group } => {
+                // The address of an entry can depend on its group.
+                self.not_frozen(&entries)?;
                 let moved = self.table()?.arrange(&entries, Arrange::MoveTo(group))?;
                 Ok(json!({"moved":moved}))
             }
@@ -1270,6 +1311,8 @@ impl Server {
                 self.table()?;
                 if let Some(host) = &self.host {
                     host.change(What::Save(path.clone()))?;
+                    let saved = self.table()?.to_xml()?;
+                    self.saved = Some(saved);
                     return Ok(json!({"saved":path}));
                 }
                 let table = self.table()?;
@@ -1329,7 +1372,12 @@ impl Server {
                 assembly,
                 offset,
             } => self.list_classes(filter, assembly, offset),
-            Tool::ReadClass { class, object } => self.read_class(&class, object),
+            Tool::ReadClass {
+                class,
+                object,
+                filter,
+                offset,
+            } => self.read_class(&class, object, filter, offset),
             Tool::FindObjects { class, offset } => self.find_objects(&class, offset),
             Tool::MethodCode {
                 class,
@@ -1417,8 +1465,9 @@ impl Server {
                     .map(|i| json!({"value":i.value,"name":i.label}))
                     .collect();
                 answer["choices_count"] = json!(list.items.len());
-                if offset + MAX_ROWS < list.items.len() {
-                    answer["next_offset"] = json!(offset + MAX_ROWS);
+                let next = offset.saturating_add(MAX_ROWS);
+                if next < list.items.len() {
+                    answer["next_offset"] = json!(next);
                 }
             }
         }
@@ -1495,7 +1544,8 @@ impl Server {
     fn run(&mut self, tool: &Definition, arguments: Value) -> (String, bool) {
         // What was opened here stays here.
         let unused = self.state.target.is_none() && self.state.table.is_none();
-        if let Some(answer) = self.front.call(unused, tool.name, &arguments) {
+        let progress = self.progress.clone();
+        if let Some(answer) = self.front.call(unused, tool.name, &arguments, &progress) {
             return answer;
         }
         let name = tool.name;
@@ -1523,21 +1573,26 @@ impl Server {
     }
 
     /// Answer one message. Notifications have no answer.
-    fn answer(&mut self, message: &[u8]) -> Option<Value> {
-        let fail = |id: &Value, code: i32, text: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":text}});
-        let Ok(message) = serde_json::from_slice::<Value>(message) else {
-            return Some(fail(&Value::Null, -32700, "Parse error"));
-        };
+    fn answer(&mut self, message: &Value) -> Option<Value> {
         let id = &message["id"];
         let method = message["method"].as_str();
         if message.get("id").is_none() && method.is_some() {
             return None;
         }
-        let (Some(method), true) = (method, id.is_string() || id.is_i64() || id.is_u64()) else {
+        let known = valid_id(id);
+        let (Some(method), true, "2.0") = (
+            method,
+            known,
+            message["jsonrpc"].as_str().unwrap_or_default(),
+        ) else {
             // Answers to requests are not expected, since none are sent.
             let stray = message.get("result").is_some() || message.get("error").is_some();
-            return (!stray).then(|| fail(&Value::Null, -32600, "Invalid request"));
+            let id = if known { id } else { &Value::Null };
+            return (!stray).then(|| fail(id, -32600, "Invalid request"));
         };
+        if message.get("params").is_some_and(|p| !p.is_object()) {
+            return Some(fail(id, -32602, "params must be an object"));
+        }
         let params = &message["params"];
         let about =
             json!({"name":"cheat-star","title":"Cheat Star","version":env!("CARGO_PKG_VERSION")});
@@ -1610,6 +1665,22 @@ impl Server {
     }
 }
 
+fn valid_id(id: &Value) -> bool {
+    id.is_string() || id.is_i64() || id.is_u64()
+}
+
+/// A correct request that needs nothing but an empty answer.
+fn plain_ping(message: &Value) -> bool {
+    let params = message.get("params");
+    message["jsonrpc"] == "2.0"
+        && valid_id(&message["id"])
+        && params.is_none_or(|p| p.is_object() && p["_meta"].is_null())
+}
+
+fn fail(id: &Value, code: i32, text: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":text}})
+}
+
 /// Parts of an entry to change.
 struct Edit {
     name: Option<String>,
@@ -1621,48 +1692,212 @@ struct Edit {
     hotkeys: Option<Vec<Key>>,
 }
 
-/// Serve one agent until it closes stdin.
+/// Read one line. `Some(None)` is a line that was too long and skipped.
+fn read_line(input: &mut impl BufRead, longest: usize) -> io::Result<Option<Option<Vec<u8>>>> {
+    let mut line = vec![];
+    let limit = longest as u64 + 1;
+    if input.by_ref().take(limit).read_until(b'\n', &mut line)? == 0 {
+        return Ok(None);
+    }
+    if line.len() <= longest || line.ends_with(b"\n") {
+        return Ok(Some(Some(line)));
+    }
+    loop {
+        let part = input.fill_buf()?;
+        if part.is_empty() {
+            return Ok(Some(None));
+        }
+        match part.iter().position(|b| *b == b'\n') {
+            Some(end) => {
+                input.consume(end + 1);
+                return Ok(Some(None));
+            }
+            None => {
+                let all = part.len();
+                input.consume(all);
+            }
+        }
+    }
+}
+
+fn say(message: &Value) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{message}")?;
+    out.flush()
+}
+
+enum Incoming {
+    Message(Value, Arc<Progress>),
+    /// Nothing that could be answered as a request.
+    Wrong(Value),
+    End(io::Result<()>),
+}
+
+/// Requests that wait or run, oldest first. Lets the thread that reads
+/// messages cancel them.
+#[derive(Default)]
+struct Requests {
+    open: Mutex<Vec<(Value, Arc<Progress>)>>,
+    /// The connection to a window that runs the oldest request.
+    window: Arc<Passing>,
+    stopping: AtomicBool,
+}
+
+impl Requests {
+    fn open(&self) -> MutexGuard<'_, Vec<(Value, Arc<Progress>)>> {
+        self.open.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cancel(&self, id: &Value) {
+        let open = self.open();
+        if let Some(place) = open.iter().position(|(known, _)| known == id) {
+            open[place].1.cancel();
+            if place == 0 {
+                self.window.cancel();
+            }
+        }
+    }
+
+    /// End everything at once, because the program was told to quit.
+    fn stop(&self) {
+        self.stopping.store(true, SeqCst);
+        for (_, progress) in self.open().iter() {
+            progress.cancel();
+        }
+        self.window.close();
+    }
+
+    /// Take in one line. Answers pings itself while a tool runs.
+    fn read(&self, line: Option<Vec<u8>>) -> Option<Incoming> {
+        let Some(line) = line else {
+            let wrong = fail(&Value::Null, -32600, "Message exceeds 1 MiB");
+            return Some(Incoming::Wrong(wrong));
+        };
+        if line.trim_ascii().is_empty() {
+            return None;
+        }
+        let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+            return Some(Incoming::Wrong(fail(&Value::Null, -32700, "Parse error")));
+        };
+        let progress = Arc::<Progress>::default();
+        match message["method"].as_str() {
+            Some("notifications/cancelled") => {
+                self.cancel(&message["params"]["requestId"]);
+                return None;
+            }
+            // Any other ping waits for its turn and is checked like the rest.
+            Some("ping") if plain_ping(&message) && !self.open().is_empty() => {
+                let id = &message["id"];
+                let _ = say(&json!({"jsonrpc":"2.0","id":id,"result":{}}));
+                return None;
+            }
+            Some("tools/call") => self.open().push((message["id"].clone(), progress.clone())),
+            _ => {}
+        }
+        Some(Incoming::Message(message, progress))
+    }
+}
+
+/// Serve one agent until it closes stdin or ends this program.
 pub fn serve(allowed: Vec<String>, allow_write: bool) -> Result<()> {
-    let mut server = Server {
-        state: State::default(),
-        live: Live::default(),
-        earlier: None,
-        saved: None,
-        allowed,
-        handshake: false,
-        host: None,
-        frozen: BTreeMap::new(),
-        messages: Vec::new(),
-        progress: Arc::default(),
-        front: Front::default(),
-        last_game: Weak::new(),
-    };
+    // Agents often end their servers with a signal. Scripts must not stay
+    // active in the game then, so wait for it instead of just ending. Threads
+    // started from here on inherit this.
+    let signals = SigSet::from_iter([Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP]);
+    signals.thread_block()?;
+    let requests = Arc::<Requests>::default();
+    let (send, incoming) = mpsc::sync_channel(64);
+    let (reader, sender) = (requests.clone(), send.clone());
+    thread::Builder::new()
+        .name("messages".into())
+        .spawn(move || {
+            let mut input = io::stdin().lock();
+            loop {
+                let next = match read_line(&mut input, MAX_MESSAGE) {
+                    Ok(Some(line)) => reader.read(line),
+                    Ok(None) => Some(Incoming::End(Ok(()))),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => None,
+                    Err(e) => Some(Incoming::End(Err(e))),
+                };
+                let Some(next) = next else { continue };
+                let end = matches!(next, Incoming::End(_));
+                if sender.send(next).is_err() || end {
+                    return;
+                }
+            }
+        })?;
+    let stopper = requests.clone();
+    thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            if signals.wait().is_ok() {
+                stopper.stop();
+                // Wakes the main thread. If the queue is full, it is awake.
+                let _ = send.try_send(Incoming::End(Ok(())));
+                // Somebody is in a hurry.
+                let _ = signals.wait();
+                std::process::exit(1);
+            }
+        })?;
+    let mut server = Server::new(allowed, None);
     server.state.allow_write = allow_write;
-    let served = server.serve();
+    // Values of old games under Wine are in executable memory.
+    server.state.policy = WritePolicy::PrivateWritable;
+    server.front.passing = requests.window.clone();
     // Also after an error, or scripts would stay active in the game.
+    let served = catch_unwind(AssertUnwindSafe(|| server.serve(&incoming, &requests)));
     server.restore_game();
-    served.and(server.state.reset(None))
+    let reset = server.state.reset(None);
+    served
+        .unwrap_or_else(|panic| resume_unwind(panic))
+        .and(reset)
 }
 
 impl Server {
-    fn serve(&mut self) -> Result<()> {
-        let mut input = io::stdin().lock();
-        let mut out = io::stdout().lock();
-        loop {
-            let mut line = vec![];
-            let limit = MAX_MESSAGE as u64 + 1;
-            if input.by_ref().take(limit).read_until(b'\n', &mut line)? == 0 {
+    fn new(allowed: Vec<String>, host: Option<Host>) -> Self {
+        Self {
+            state: State::default(),
+            live: Live::default(),
+            earlier: None,
+            saved: None,
+            allowed,
+            handshake: false,
+            host,
+            frozen: BTreeMap::new(),
+            frozen_errors: BTreeMap::new(),
+            messages: Vec::new(),
+            seen: 0,
+            limit_mib: 512,
+            progress: Arc::default(),
+            front: Front::default(),
+            last_game: Weak::new(),
+        }
+    }
+
+    fn serve(&mut self, incoming: &mpsc::Receiver<Incoming>, requests: &Requests) -> Result<()> {
+        while let Ok(next) = incoming.recv() {
+            if requests.stopping.load(SeqCst) {
                 return Ok(());
             }
-            ensure!(line.len() <= MAX_MESSAGE, "Message exceeds 1 MiB");
-            if line.trim_ascii().is_empty() {
-                continue;
-            }
-            if let Some(answer) = self.answer(&line) {
-                writeln!(out, "{answer}")?;
-                out.flush()?;
+            let (message, progress) = match next {
+                Incoming::Message(message, progress) => (message, progress),
+                Incoming::Wrong(answer) => {
+                    say(&answer)?;
+                    continue;
+                }
+                Incoming::End(end) => return Ok(end?),
+            };
+            self.progress = progress.clone();
+            // Nobody waits for the answer to a cancelled request.
+            let answer = (!progress.cancelled()).then(|| self.answer(&message));
+            requests.open().retain(|(_, p)| !Arc::ptr_eq(p, &progress));
+            if let Some(answer) = answer.flatten()
+                && !progress.cancelled()
+            {
+                say(&answer)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -1714,6 +1949,7 @@ mod tests {
             ("\"my game.exe\"+0x1A", Some("my game.exe"), 0x1A),
             ("libstdc++.so+10", Some("libstdc++.so"), 0x10),
             ("game.exe", Some("game.exe"), 0),
+            ("libstdc++.so.6", Some("libstdc++.so.6"), 0),
         ] {
             assert_eq!(split_address(text).unwrap(), (module, number), "{text}");
         }

@@ -286,11 +286,7 @@ impl App {
                 if let Some(i) = project {
                     self.change_project(settings::projects::Change::Switch(i));
                 }
-                self.home = None;
-                self.settings.remember(&path);
-                self.doc = Some(Editor::new(table, Some(path)));
-
-                self.error = None;
+                self.show_table(table, path);
             }
             Err(err) => {
                 self.error = Some(format!(
@@ -300,6 +296,13 @@ impl App {
                 ))
             }
         }
+    }
+
+    fn show_table(&mut self, table: Table, path: PathBuf) {
+        self.home = None;
+        self.settings.remember(&path);
+        self.doc = Some(Editor::new(table, Some(path)));
+        self.error = None;
     }
 
     fn request(&mut self, action: Pending, ctx: &Context) {
@@ -1621,7 +1624,9 @@ impl App {
             doc.draw_script_dialog(&ctx);
             doc.draw_hotkey_dialog(&ctx);
             doc.draw_batch_edit(&ctx);
-            doc.draw_repair(&ctx);
+            if !self.agent.runs_script() {
+                doc.draw_repair(&ctx);
+            }
             doc.draw_report(&ctx);
             doc.scripts.draw_dialogs(&ctx);
         }
@@ -1662,6 +1667,7 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.agent.close();
         self.settings.flush();
         if let Some(error) = &self.settings.warning {
             eprintln!("Cheat Star preferences: {error}");

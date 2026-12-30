@@ -674,7 +674,7 @@ Other agents need the same program and arguments in their MCP settings. Then sta
 
 The agent then uses the game and the table that are open in the window. Its searches, new entries and active scripts appear there like your own, and **Undo edit** also undoes its changes to the table. It also works while the window is minimized or behind the game.
 
-A line at the bottom shows what the agent is doing. **Stop** disconnects it at once. You can change the level at any time, and Cheat Star starts with **Off** each time. If you make the game read-only again or no longer allow scripts, the agent can also only read.
+A line at the bottom shows what the agent is doing. **Stop** disconnects it at once and ends its searches and Lua code. A single write that has already started may still finish. You can change the level at any time, and Cheat Star starts with **Off** each time. If you make the game read-only again or no longer allow scripts, the agent can also only read.
 
 Only you can choose another game. If a table has unsaved changes, the agent cannot open another one. Active scripts and frozen values stay as they are when the agent leaves, so you can keep using them. Only one window at a time can accept agents.
 
@@ -701,14 +701,15 @@ Only if you choose **Can change the game** in the window, or, without a window, 
 - change the speed of the game;
 - list the classes of Unity games, with their fields, objects and methods. This is here because it starts a helper thread in the game.
 
-The agent can then try its own scripts, and a wrong one can crash the game. Save your game first. Without a window, when the agent disconnects, or opens another game, Cheat Star deactivates active scripts, stops freezing and sets the speed back to normal. Values that were written once stay. If the server is killed instead, scripts and speed stay changed until you restart the game.
+The agent can then try its own scripts, and a wrong one can crash the game. Save your game first. Without a window, when the agent disconnects, or opens another game, Cheat Star deactivates active scripts, stops freezing and sets the speed back to normal. Values that were written once and what Lua code changed directly stay. If the server is killed instead, scripts and speed stay changed until you restart the game.
 
 ### Good to know
 
 - **Games:** without a window, the agent can only open programs under Wine and Proton. For a native Linux game, add its program name after `--mcp`, for example `--process mygame`. You can repeat the option. This keeps the agent away from your browser and other programs.
 - **Permission denied:** many Linux systems do not let one program read another. `sudo sysctl kernel.yama.ptrace_scope=0` allows it until you restart the computer. It then applies to all your programs.
 - **Privacy:** what the agent reads from the game and from tables goes to the company that runs the AI model.
-- **Files:** the agent opens and saves only `.CT` files and never overwrites one.
+- **Files:** the agent opens and saves only `.CT` files and never overwrites one. To repair a table it can also read a `.exe` or `.dll` file of the game. What it saves from the window is a copy: your table there stays unsaved until you save it yourself.
+- **Watching:** to see which code uses a value, the agent pauses the threads of the game for a moment and uses their debug registers. It can do this at **Only read the game** too. Nothing in the game changes, but a game with protection against debuggers may close.
 - **Limits:** an assembled script is not proof that it does what the agent says. Save your game before you try it. Scripts with Lua cannot be checked without activating them, and without Cheat Star's window nobody sees the windows that they open: questions get the default answer or are cancelled. While the agent watches an address, the game is slower and Cheat Star's own window cannot use watchpoints on it.
 - Do not use it in online games.
 

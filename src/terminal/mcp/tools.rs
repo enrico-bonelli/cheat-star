@@ -219,6 +219,9 @@ pub(super) enum Tool {
     ReadClass {
         class: String,
         object: Option<String>,
+        filter: Option<String>,
+        #[serde(default)]
+        offset: usize,
     },
     FindObjects {
         class: String,
@@ -260,13 +263,26 @@ impl Definition {
             "description": about,
             "inputSchema": {"type":"object","properties":self.arguments,"required":self.required,"additionalProperties":false},
             "annotations": {
-                "readOnlyHint": self.effect == Effect::Read,
-                "destructiveHint": self.effect == Effect::Game,
+                "readOnlyHint": self.effect == Effect::Read && !TOUCHES_GAME.contains(&self.name),
+                "destructiveHint": self.effect == Effect::Game || REPLACES.contains(&self.name),
                 "openWorldHint": false,
             },
         })
     }
 }
+
+/// Allowed without the permission to change the game, since they change nothing
+/// in it. But a watch stops its threads for a moment and uses their debug
+/// registers, and connecting ends what was active in the previous game.
+const TOUCHES_GAME: [&str; 4] = [
+    "connect",
+    "start_watch",
+    "start_instruction_watch",
+    "watch_results",
+];
+
+/// Replace or remove parts of the open table, though never of a file.
+const REPLACES: [&str; 4] = ["edit_entry", "delete_entries", "table_lua", "repair_table"];
 
 pub(super) fn definitions() -> Vec<Definition> {
     use Effect::{Game, Read, Table};
@@ -392,14 +408,14 @@ pub(super) fn definitions() -> Vec<Definition> {
         tool(
             "start_watch",
             Read,
-            "Record which instructions write to an address, or use it at all. Then ask the user to change the value in the game and call watch_results. The game is slower while a watch is active.",
+            "Record which instructions write to an address, or use it at all. Then ask the user to change the value in the game and call watch_results. This changes nothing in the game, but it pauses its threads for a moment and uses their debug registers: the game is slower while a watch is active, and games with protection against debuggers may close.",
             json!({"address":address,"access":{"type":"string","enum":["write","access"]},"size":{"type":"integer","enum":[1,2,4,8],"description":"Size of the value in bytes"}}),
             &["address", "access", "size"],
         ),
         tool(
             "start_instruction_watch",
             Read,
-            "Record every address that one instruction uses. If watch_results then shows several, the code is shared, for example by player and enemies: use compare_groups to tell them apart.",
+            "Record every address that one instruction uses. Affects the game like start_watch. If watch_results then shows several, the code is shared, for example by player and enemies: use compare_groups to tell them apart.",
             json!({"address":address}),
             &["address"],
         ),
@@ -415,7 +431,7 @@ pub(super) fn definitions() -> Vec<Definition> {
             Read,
             "Find fields that tell two groups of structures apart, such as the player and the enemies. Give the start of each structure, for example the base values from watch_results. The hint of a result is code to compare the field in a script.",
             json!({"group1":list("Addresses of the structures of one side"),"group2":list("Addresses of the structures of the other side"),
-                "size":{"type":"integer","minimum":1,"maximum":65536,"description":"Bytes to compare, 1024 if missing"},"follow_pointers":flag("Also compare what pointers in the structures lead to")}),
+                "size":{"type":"integer","minimum":1,"maximum":16384,"description":"Bytes to compare, 1024 if missing"},"follow_pointers":flag("Also compare what pointers in the structures lead to")}),
             &["group1", "group2"],
         ),
         tool(
@@ -448,7 +464,7 @@ pub(super) fn definitions() -> Vec<Definition> {
         ),
         tool(
             "open_table",
-            Read,
+            Table,
             "Open an existing .CT table to read or extend it. Runs nothing.",
             json!({"path":text("Path of the .CT file")}),
             &["path"],
@@ -536,7 +552,7 @@ pub(super) fn definitions() -> Vec<Definition> {
         tool(
             "save_table",
             Table,
-            "Save the table to a new .CT file. Existing files are never overwritten.",
+            "Save the table to a new .CT file. Existing files are never overwritten. In the window this is a copy: the user still sees the table as unsaved there.",
             json!({"path":text("Path of the new .CT file")}),
             &["path"],
         ),
@@ -578,7 +594,7 @@ pub(super) fn definitions() -> Vec<Definition> {
         tool(
             "run_lua",
             Game,
-            "Run Lua code with Cheat Engine's functions once, such as print(readInteger('game.exe+10')). Every call starts afresh and does not see the open table.",
+            "Run Lua code with Cheat Engine's functions once, such as print(readInteger('game.exe+10')). Every call starts afresh and does not see the open table. Nothing undoes what the code changes: for changes that should be undone, activate a script.",
             json!({"code":text("Lua code. print shows results")}),
             &["code"],
         ),
@@ -600,7 +616,7 @@ pub(super) fn definitions() -> Vec<Definition> {
             "read_class",
             Game,
             "Show fields and methods of a class, with the values of static fields, and of the others if object is given.",
-            json!({"class":class,"object":text("Address of an object of this class")}),
+            json!({"class":class,"object":text("Address of an object of this class"),"filter":text("Part of the name of a field or method, such as health"),"offset":number("Fields and methods to skip")}),
             &["class"],
         ),
         tool(

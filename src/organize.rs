@@ -72,13 +72,17 @@ impl State {
                     .sum(),
                 Undo::Fields(_, desc, addr) => desc.len() + addr.len(),
                 Undo::TableLua(text) => text.as_ref().map_or(0, String::len),
-                Undo::Table(table, ..) => table
-                    .entries
-                    .iter()
-                    .map(|e| {
-                        std::mem::size_of::<Entry>() + e.script.as_ref().map_or(0, String::len)
-                    })
-                    .sum(),
+                Undo::Table(table, ..) => {
+                    table
+                        .entries
+                        .iter()
+                        .map(|e| {
+                            std::mem::size_of::<Entry>() + e.script.as_ref().map_or(0, String::len)
+                        })
+                        .sum::<usize>()
+                        + table.lua.as_ref().map_or(0, String::len)
+                        + table.comments.as_ref().map_or(0, String::len)
+                }
             };
             if keep == 64 || (keep > 0 && cost > 16 * 1024 * 1024) {
                 break;

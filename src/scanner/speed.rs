@@ -12,6 +12,7 @@ pub(super) struct Speed {
     session: std::sync::Weak<Session>,
     /// `None` until read.
     current: Option<f64>,
+    stale: bool,
     wanted: f64,
     change: Option<f64>,
     worker: crate::desktop::sampling::Pending<f64>,
@@ -20,8 +21,12 @@ pub(super) struct Speed {
 
 impl Speed {
     /// Read the speed again, since something else may have changed it.
-    pub(super) fn forget(&mut self) {
-        self.session = Default::default();
+    pub(super) fn read_again(&mut self) {
+        // A change by the user reads it anyway.
+        if self.change.is_none() {
+            self.worker.invalidate();
+            self.stale = true;
+        }
     }
 
     fn poll(&mut self, ctx: &egui::Context, session: &Arc<Session>) {
@@ -30,7 +35,7 @@ impl Speed {
             (self.current, self.change, self.error) = (None, None, None);
             self.worker.invalidate();
         }
-        if self.current.is_some() && self.change.is_none() {
+        if self.current.is_some() && self.change.is_none() && !self.stale {
             return;
         }
         let change = self.change;
@@ -45,6 +50,7 @@ impl Speed {
         });
         if let Some(result) = result {
             self.change = None;
+            self.stale = false;
             match result {
                 Ok(speed) => {
                     self.current = Some(speed);

@@ -1,6 +1,6 @@
 # Cheat Star · Compatibility matrix
 
-Linux x86_64, 29 December 2026 (version 0.9.3: base 0.7.2 + Phase 2 Steps 1–5, Phase 3 Steps 6–9, Steps 11–12 and releases 0.8.1–0.9.3 — CE Auto Assembler parity, speedhack, 32-bit code caves, Mono/IL2CPP class inspector, structure dissect, accessed addresses and injection templates, persistent live Lua VM, multi-slot `DR0–DR7` watchpoints and opt-in `.CT` script execution in the GUI). Each row concerns only the indicated context. **S** means passed, **B** blocked by the indicated limit, **N** not tested, **—** not applicable. A negative proof passes when the engine refuses the expected operation. The refusal remains a limit for whoever uses the table.
+Linux x86_64, 30 December 2026 (version 0.9.4: base 0.7.2 + Phase 2 Steps 1–5, Phase 3 Steps 6–9, Steps 11–12 and releases 0.8.1–0.9.4 — CE Auto Assembler parity, speedhack, 32-bit code caves, Mono/IL2CPP class inspector, structure dissect, accessed addresses and injection templates, persistent live Lua VM, multi-slot `DR0–DR7` watchpoints and opt-in `.CT` script execution in the GUI). Each row concerns only the indicated context. **S** means passed, **B** blocked by the indicated limit, **N** not tested, **—** not applicable. A negative proof passes when the engine refuses the expected operation. The refusal remains a limit for whoever uses the table.
 
 ## Reproducible cases
 

@@ -647,8 +647,13 @@ impl ScriptRunner {
     }
 
     /// Stop warning about this script in this session.
-    pub(super) fn accept_version(&mut self, script: String) {
-        lock(&self.versions).accepted.insert(script);
+    /// Returns whether this is new.
+    pub(super) fn accept_version(&mut self, script: String) -> bool {
+        lock(&self.versions).accepted.insert(script)
+    }
+
+    pub(super) fn revoke_version(&mut self, script: &str) {
+        lock(&self.versions).accepted.remove(script);
     }
 
     pub(super) fn connected(&self) -> bool {

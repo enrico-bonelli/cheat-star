@@ -103,6 +103,8 @@ pub struct Session<'a, T = u32> {
     pub write_policy: Option<crate::scan::WritePolicy>,
     /// Optional initial symbol bindings carried across interactive script toggles.
     pub symbols: Option<&'a BTreeMap<String, u64>>,
+    /// Stops the run when set, see [`Progress::cancel_flag`].
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1376,7 +1378,10 @@ impl Table {
         let deadline = run_start
             .checked_add(timeout)
             .ok_or_else(|| anyhow::anyhow!("Lua timeout exceeds supported range"))?;
-        let progress = Rc::new(Progress::with_deadline(deadline));
+        let progress = Rc::new(match &options.cancel {
+            Some(cancel) => Progress::with_deadline_and_cancel(deadline, cancel.clone()),
+            None => Progress::with_deadline(deadline),
+        });
         let offline_budget = Rc::new(RefCell::new(Budget::cancellable(&progress)));
         let live_budget = Rc::new(RefCell::new(crate::scan::LiveBudget::default()));
         let keys = responses.map_or(&[][..], |r| r.keys.as_slice());

@@ -263,6 +263,8 @@ enum Command {
 #[derive(Default)]
 struct State {
     allow_write: bool,
+    /// Memory that single values may be written to.
+    policy: WritePolicy,
     target: Option<Target>,
     freezer: Option<Freezer>,
     watcher: Option<AccessWatcher>,
@@ -388,7 +390,8 @@ impl State {
                 let mode = self.access_mode();
                 let fresh = match (pid, image) {
                     (Some(pid), None) => {
-                        let session = Arc::new(Process::by_pid(pid)?.attach_mode(mode)?);
+                        let session = Process::by_pid(pid)?.attach_mode(mode)?;
+                        let session = Arc::new(session.with_write_policy(self.policy));
                         let preserved = match &mut self.target {
                             Some(Target::Linux { launched, .. })
                                 if launched.as_ref().is_some_and(|l| l.pid() == Some(pid)) =>
@@ -1184,6 +1187,7 @@ pub fn session(start: Start) -> Result<()> {
     };
     let mut state = State {
         allow_write,
+        policy: WritePolicy::default(),
         target: Some(target),
         freezer: None,
         watcher: None,
@@ -1233,6 +1237,7 @@ mod tests {
         let session = Arc::new(child.attach().unwrap());
         let mut state = State {
             allow_write: false,
+            policy: WritePolicy::default(),
             target: Some(Target::Linux {
                 session,
                 launched: Some(OwnedChild::FailStop(message)),

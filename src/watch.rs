@@ -287,6 +287,10 @@ impl Watches {
         self.freezer.as_ref().and_then(|f| f.value(key))
     }
 
+    pub fn freeze_error(&self, key: usize) -> Option<String> {
+        self.freezer.as_ref()?.status().errors.get(&key).cloned()
+    }
+
     pub fn frozen_count(&self) -> usize {
         self.freezer.as_deref().map_or(0, Freezer::len)
     }

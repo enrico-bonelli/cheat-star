@@ -7,14 +7,14 @@
 Per avviare la versione portatile, apri un terminale nella cartella del pacchetto. Se hai scaricato entrambi gli archivi e `SHA256SUMS`, verifica i file con `sha256sum -c SHA256SUMS`.
 
 ```sh
-chmod +x Cheat_Star-0.9.3-x86_64.AppImage
-./Cheat_Star-0.9.3-x86_64.AppImage --appimage-extract-and-run
+chmod +x Cheat_Star-0.9.4-x86_64.AppImage
+./Cheat_Star-0.9.4-x86_64.AppImage --appimage-extract-and-run
 ```
 
 Con FUSE puoi anche eseguire il file direttamente. Per aggiungere **Cheat Star** al menu delle applicazioni usa il comando seguente. Installa una copia locale che funziona anche se sposti l’AppImage.
 
 ```sh
-./Cheat_Star-0.9.3-x86_64.AppImage --appimage-extract-and-run --install-desktop
+./Cheat_Star-0.9.4-x86_64.AppImage --appimage-extract-and-run --install-desktop
 ```
 
 Ripeti il comando per aggiornare la copia. Per rimuoverla sostituisci `--install-desktop` con `--uninstall-desktop`. Le preferenze e le tabelle restano sul disco.
@@ -345,7 +345,7 @@ Gli altri agenti richiedono lo stesso programma e gli stessi argomenti nelle lor
 
 L’agente usa allora il gioco e la tabella aperti nella finestra. Le sue ricerche, le nuove voci e gli script attivi compaiono lì come i tuoi, e **Annulla modifica** annulla anche le sue modifiche alla tabella. Funziona anche con la finestra minimizzata o dietro al gioco.
 
-Una riga in basso mostra che cosa sta facendo l’agente. **Ferma** lo scollega subito. Puoi cambiare livello in ogni momento, e Cheat Star parte ogni volta da **Spento**. Se riporti il gioco in sola lettura o non consenti più gli script, anche l’agente può solo leggere.
+Una riga in basso mostra che cosa sta facendo l’agente. **Ferma** lo scollega subito e interrompe le sue ricerche e il suo codice Lua. Una singola scrittura già iniziata può ancora concludersi. Puoi cambiare livello in ogni momento, e Cheat Star parte ogni volta da **Spento**. Se riporti il gioco in sola lettura o non consenti più gli script, anche l’agente può solo leggere.
 
 Solo tu puoi scegliere un altro gioco. Se la tabella ha modifiche non salvate, l’agente non può aprirne un’altra. Gli script attivi e i valori bloccati restano come sono quando l’agente se ne va, così puoi continuare a usarli. Una sola finestra alla volta può accettare agenti.
 
@@ -372,14 +372,15 @@ Solo se scegli **Può modificare il gioco** nella finestra oppure, senza finestr
 - cambiare la velocità del gioco;
 - elencare le classi dei giochi Unity, con campi, oggetti e metodi. È qui perché avvia un thread di supporto nel gioco.
 
-L’agente può allora provare i propri script, e uno sbagliato può far chiudere il gioco. Prima salva la partita. Senza finestra, quando l’agente si disconnette, o apre un altro gioco, Cheat Star disattiva gli script attivi, smette di congelare i valori e riporta la velocità alla normalità. I valori scritti una volta restano. Se invece il server viene terminato a forza, script e velocità restano modificati finché non riavvii il gioco.
+L’agente può allora provare i propri script, e uno sbagliato può far chiudere il gioco. Prima salva la partita. Senza finestra, quando l’agente si disconnette, o apre un altro gioco, Cheat Star disattiva gli script attivi, smette di congelare i valori e riporta la velocità alla normalità. I valori scritti una volta e ciò che il codice Lua ha cambiato direttamente restano. Se invece il server viene terminato a forza, script e velocità restano modificati finché non riavvii il gioco.
 
 ### Da sapere
 
 - **Giochi:** senza finestra, l’agente può aprire solo programmi sotto Wine e Proton. Per un gioco Linux nativo aggiungi il nome del suo programma dopo `--mcp`, per esempio `--process miogioco`. Puoi ripetere l’opzione. Così l’agente resta lontano dal browser e dagli altri programmi.
 - **Permesso negato:** molti sistemi Linux non lasciano che un programma ne legga un altro. `sudo sysctl kernel.yama.ptrace_scope=0` lo consente fino al riavvio del computer, e vale per tutti i tuoi programmi.
 - **Privacy:** ciò che l’agente legge dal gioco e dalle tabelle arriva all’azienda che gestisce il modello AI.
-- **File:** l’agente apre e salva solo file `.CT` e non ne sovrascrive mai uno.
+- **File:** l’agente apre e salva solo file `.CT` e non ne sovrascrive mai uno. Per riparare una tabella può leggere anche un file `.exe` o `.dll` del gioco. Dalla finestra salva una copia: la tua tabella lì resta non salvata finché non la salvi tu.
+- **Osservazione:** per vedere quale codice usa un valore, l’agente ferma per un attimo i thread del gioco e usa i loro registri di debug. Può farlo anche con **Può solo leggere il gioco**. Nel gioco non cambia nulla, ma un gioco protetto dai debugger può chiudersi.
 - **Limiti:** uno script assemblato non dimostra di fare ciò che l’agente afferma. Salva la partita prima di provarlo. Gli script con Lua non si possono controllare senza attivarli, e senza la finestra di Cheat Star nessuno vede le finestre che aprono: le domande ricevono la risposta predefinita o vengono annullate. Mentre l’agente osserva un indirizzo il gioco è più lento e la finestra di Cheat Star non può usarvi i watchpoint.
 - Non usarlo nei giochi online.
 

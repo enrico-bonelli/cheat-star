@@ -479,7 +479,7 @@ impl Scanner {
     /// Something else than this window may have written to the game.
     pub(super) fn game_changed(&mut self) {
         self.visible.invalidate();
-        self.speed.forget();
+        self.speed.read_again();
     }
 
     fn history_menu(&mut self, ui: &mut Ui) {

@@ -1,5 +1,5 @@
 //! Tools that change the running game. Only used with `--allow-write`.
-use super::{MAX_ROWS, Server, What, module_place, page, text_part};
+use super::{MAX_ROWS, Server, What, module_place, page, shorten, text_part};
 use anyhow::{Context, Result, bail, ensure};
 use cheat_star::{
     Address, Table,
@@ -79,6 +79,11 @@ impl Live {
                 self.active.push(entry.key());
             }
         }
+    }
+
+    /// Stop the engine with its timers. Scripts must not be active any more.
+    pub fn stop_engine(&mut self) {
+        self.engine = None;
     }
 
     pub fn messages(&mut self) -> Vec<String> {
@@ -261,8 +266,10 @@ impl Server {
                 "Already {}",
                 if on { "active" } else { "inactive" }
             );
-            let messages = host.change(What::Switch { key, enable, force })?;
-            return Ok(json!({"entry":index,"active":enable,"messages":messages}));
+            let done = host.switch(key, enable, force, self.seen)?;
+            self.seen = done.seen;
+            self.live.set_active(done.active);
+            return Ok(json!({"active_entries":self.active_entries(),"messages":done.messages}));
         }
         let mut todo = Vec::new();
         steps(table, &self.live, index, enable, &mut todo);
@@ -311,6 +318,8 @@ impl Server {
 
     /// Leave the game as it was, apart from single values that were written.
     pub(super) fn restore_game(&mut self) {
+        // A watch holds the threads that scripts may have to stop.
+        self.stop_watching();
         if let Some(freezer) = self.state.freezer.take() {
             freezer.stop();
         }
@@ -403,7 +412,8 @@ impl Server {
             .enumerate()
             .filter_map(|(i, e)| {
                 let mut row = json!({"entry":i,"value":self.frozen(e.key())?});
-                if let Some(error) = errors.get(&e.key()) {
+                let error = errors.get(&e.key());
+                if let Some(error) = error.or_else(|| self.frozen_errors.get(&e.key())) {
                     row["error"] = json!(error);
                 }
                 Some(row)
@@ -427,6 +437,7 @@ impl Server {
             timeout: Some(super::super::lua_timeout()?),
             write_policy: Some(POLICY),
             symbols: Some(&self.state.symbols),
+            cancel: Some(self.progress.cancel_flag()),
             ..Default::default()
         })?;
         let (output, rest) = text_part(&run.output.join("\n"), 0);
@@ -477,7 +488,13 @@ impl Server {
         Ok(answer)
     }
 
-    pub(super) fn read_class(&self, class: &str, object: Option<String>) -> Result<Value> {
+    pub(super) fn read_class(
+        &self,
+        class: &str,
+        object: Option<String>,
+        filter: Option<String>,
+        offset: usize,
+    ) -> Result<Value> {
         let session = self.game()?;
         let object = object.map(|at| self.address(&at)).transpose()?;
         let width = session.pointer_width()?;
@@ -494,7 +511,12 @@ impl Server {
         }
         let mut statics = std::collections::BTreeMap::new();
         let mut rows = Vec::new();
-        for field in mono.fields(id, true)? {
+        let mut places = Vec::new();
+        let filter = filter.unwrap_or_default().to_lowercase();
+        let wanted = |name: &str| name.to_lowercase().contains(&filter);
+        let mut fields = mono.fields(id, true)?;
+        fields.retain(|f| wanted(&f.name));
+        for field in page(&fields, offset) {
             let mut row = json!({"name":field.name,"type":field.type_name});
             let base = if field.is_const() {
                 row["constant"] = json!(true);
@@ -523,23 +545,28 @@ impl Server {
                         kind,
                         bytes: kind.width(),
                     };
-                    let value = session.sample(&[place])?.remove(0);
-                    row["value"] = match value {
-                        Some(text) if field.is_reference() => {
-                            json!(text.parse::<u64>().map_or(text, |at| format!("{at:X}")))
-                        }
-                        other => json!(other),
-                    };
                     row["kind"] = json!(kind);
+                    places.push((rows.len(), field.is_reference(), place));
                 }
             }
             rows.push(row);
         }
-        let hidden = rows.len().saturating_sub(3 * MAX_ROWS);
-        rows.truncate(3 * MAX_ROWS);
-        let methods = mono.methods(id, false)?;
+        let sampled: Vec<Address> = places.iter().map(|(_, _, place)| *place).collect();
+        if !sampled.is_empty() {
+            let values = session.sample(&sampled)?;
+            for ((row, reference, _), value) in places.into_iter().zip(values) {
+                rows[row]["value"] = match value {
+                    Some(text) if reference => {
+                        json!(text.parse::<u64>().map_or(text, |at| format!("{at:X}")))
+                    }
+                    other => json!(other),
+                };
+            }
+        }
+        let mut methods = mono.methods(id, false)?;
+        methods.retain(|m| wanted(&m.name));
         let mut names = Vec::new();
-        for method in methods.iter().take(2 * MAX_ROWS) {
+        for method in page(&methods, offset) {
             let types = mono.signature(method.method).map(|s| s.types());
             names.push(format!("{}({})", method.name, types.unwrap_or_default()));
         }
@@ -547,10 +574,14 @@ impl Server {
             "class": parents.first().map(|c| c.full_name()),
             "parents": parents.iter().skip(1).map(|c| c.full_name()).collect::<Vec<_>>(),
             "fields": rows,
+            "fields_count": fields.len(),
             "methods": names,
+            "methods_count": methods.len(),
         });
-        if hidden > 0 || methods.len() > names_limit() {
-            answer["note"] = json!("Some fields or methods are not shown");
+        shorten(&mut answer);
+        let shown = offset.saturating_add(MAX_ROWS);
+        if shown < fields.len().max(methods.len()) {
+            answer["next_offset"] = json!(shown);
         }
         Ok(answer)
     }
@@ -558,7 +589,10 @@ impl Server {
     pub(super) fn find_objects(&self, class: &str, offset: usize) -> Result<Value> {
         let mut mono = self.game()?.mono(POLICY)?;
         let id = find_class(&mut mono, class)?;
-        let found = mono.instances(id, &|| Ok(()))?;
+        let found = mono.instances(id, &|| {
+            ensure!(!self.progress.cancelled(), "Cancelled");
+            Ok(())
+        })?;
         let rows: Vec<String> = page(&found, offset)
             .iter()
             .map(|at| format!("{at:X}"))
@@ -581,10 +615,6 @@ impl Server {
         answer["address"] = json!(place.unwrap_or_else(|| format!("{at:X}")));
         Ok(answer)
     }
-}
-
-const fn names_limit() -> usize {
-    2 * MAX_ROWS
 }
 
 fn find_class(mono: &mut Mono<'_>, name: &str) -> Result<u64> {
