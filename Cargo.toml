@@ -7,7 +7,7 @@ version = "0.9.4"
 default-run = "cheat-star"
 edition = "2024"
 license = "MIT"
-description = "Native Linux editor for Cheat Engine XML tables"
+description = "Cheat Engine alternative for Linux: memory scanner, debugger and .CT table editor"
 publish = false
 
 # A standalone child for integration tests. Never linked into the editor.

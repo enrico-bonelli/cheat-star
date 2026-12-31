@@ -663,7 +663,7 @@ cmp LICENSE "$dir/LICENSE"
 grep -Fq 'epaint_default_fonts' "$dir/THIRD-PARTY.txt"
 grep -Fq 'iced-x86' "$dir/THIRD-PARTY.txt"
 grep -Fq 'rustix' "$dir/THIRD-PARTY.txt"
-for doc in LICENSE README.md GUIDE.md GUIDA.md COMPATIBILITY.md COMPATIBILITY-IT.md RELEASE.md; do
+for doc in LICENSE README.md CHANGELOG.md GUIDE.md GUIDA.md REFERENCE.md RIFERIMENTO.md COMPATIBILITY.md COMPATIBILITY-IT.md RELEASE.md; do
     cmp "$src/$doc" "$dir/$doc"
 done
 [[ $("$dir/cheat-star" --version) == "Cheat Star $version" ]]
